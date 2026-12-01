@@ -385,8 +385,12 @@ fn the_profiles_base_return_anchor_and_bridge() {
             hex("baf618904e2afb1766a446e2e38d78d46dbd831837878f38b94711de64d1e728")
         );
         assert_eq!((bridge.withdrawals_slot, bridge.genesis_id_slot), (9, 13));
-        // initGenesis comes after J: the next release writes it.
-        assert_eq!(bridge.genesis_id, [0u8; 32]);
+        // initGenesis ran at L = 61 448, inside its window [61 440 ; 62 880], and 1.7.1 writes
+        // what both Base endpoints read back: `genesisId()` equal to this, `anchorBase()` 61 449.
+        assert_eq!(
+            bridge.genesis_id.to_vec(),
+            hex("3cf95eed28d843f93392ce39b105ed351d7e351e8908d9897a6aa461fbfaa34c")
+        );
         assert_eq!(L1_ANCHOR, None);
         assert_eq!(L1_BRIDGE, None);
     }
