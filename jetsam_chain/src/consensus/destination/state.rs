@@ -247,9 +247,12 @@ pub const BASE_RETURN_ANCHOR: Option<L1Anchor> = None;
 /// `DeployCreate2.run()` deploys under `mainnet` (contract `v3-mn61440`,
 /// `bridge_deployment_mainnet.json`, the same on a local fork of Base): CREATE2
 /// address and runtime code hash with its immutables, `withdrawals` at slot 9
-/// and `genesisId` at slot 13. `genesis_id` stays zero (no genesis matches it,
-/// nothing is payable) until `initGenesis` at a height of its window
-/// [61 440 ; 62 880], read back and written by the next release.
+/// and `genesisId` at slot 13. `genesis_id` is the genesis `initGenesis`
+/// installed at L = 61 448, inside its window [61 440 ; 62 880], sent on
+/// 2026-11-30 at 23:30 UTC in Base block 64 455 981 by
+/// 0xb4fae31e219f9e4ac3644a2fdcc2f1840e5c64c3ad8529b6965f9e8715d14cd0
+/// and read back on both Base endpoints — `genesisId()` equal to it and
+/// `anchorBase()` = L + 1 = 61 449. Written here by this release (v1.7.1).
 #[cfg(not(feature = "testnet"))]
 pub const BASE_RETURN_BRIDGE: Option<L1BridgeParams> = Some(L1BridgeParams {
     address: [
@@ -263,7 +266,11 @@ pub const BASE_RETURN_BRIDGE: Option<L1BridgeParams> = Some(L1BridgeParams {
     ],
     withdrawals_slot: 9,
     genesis_id_slot: 13,
-    genesis_id: [0u8; 32],
+    genesis_id: [
+        0x3c, 0xf9, 0x5e, 0xed, 0x28, 0xd8, 0x43, 0xf9, 0x33, 0x92, 0xce, 0x39, 0xb1, 0x05, 0xed,
+        0x35, 0x1d, 0x7e, 0x35, 0x1e, 0x89, 0x08, 0xd9, 0x89, 0x7a, 0x6a, 0xa4, 0x61, 0xfb, 0xfa,
+        0xa3, 0x4c,
+    ],
 });
 /// The test chain's: TN1's test bridge on Base Sepolia (`TN1_READY_BRIDGE.txt`,
 /// computed offline before its deployment: CREATE2 address and runtime code

@@ -1381,14 +1381,29 @@ pub(crate) const PINS_THROUGH_V1_6: [(u64, [u8; 32]); 5] = [
 /// already holds a chain reaching J does not start
 /// ([`V1_7_CROSSING_PIN_REQUIRED`]).
 #[cfg(not(feature = "testnet"))]
-pub const V1_7_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = None;
+pub const V1_7_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = Some((
+    [
+        0x17, 0xad, 0xeb, 0x43, 0xb5, 0x6a, 0x8c, 0xe8, 0x67, 0xdc, 0x59, 0xfb, 0x3b, 0x3d, 0xe7,
+        0x9c, 0xfc, 0x89, 0xd2, 0x48, 0x40, 0x4a, 0xa0, 0xa6, 0x44, 0xa3, 0x53, 0xe6, 0x7e, 0x9b,
+        0x55, 0x5a,
+    ],
+    [
+        0x69, 0x2a, 0x88, 0x91, 0x9b, 0x18, 0x6b, 0xb7, 0xee, 0x0c, 0x4e, 0x1c, 0x6b, 0xfc, 0x88,
+        0xf6, 0xca, 0x52, 0xac, 0x70, 0x15, 0xba, 0x06, 0x84, 0x3d, 0x66, 0x44, 0xe5, 0x88, 0xb6,
+        0x16, 0x5b,
+    ],
+));
 
 /// H-2: the raw wire headers J − 1, J and J + 1 (hex, `jetsam_getHeaderByHeight`,
 /// identical on the four seeds), the source of [`V1_7_CROSSING_PINS`]: the
 /// test `h2_the_public_network_pins_its_v1_7_crossing_exactly_as_declared`
 /// hashes and links them. `None` with the pins.
 #[cfg(not(feature = "testnet"))]
-pub const V1_7_CROSSING_SEED_HEADERS: Option<[&str; 3]> = None;
+pub const V1_7_CROSSING_SEED_HEADERS: Option<[&str; 3]> = Some([
+    "0d2b8b7fbef4a327307d16d5fd10a0d54bcf1e42882f7a7fcec80a01fd778e5d03cb876414d3a3b8c00d91da5916da89c4d6b3742c523159d501349cc4426bb5b398de8e85236748afafb00b4b1f70343a040dbdc680ddd188d3358990814698a9f40d6b00000000ffef000000000000b5d62e858b47b510663140ad4fe2b842403322d8b8ddf3369cca5c5542e5bb4775770901000090015c1b00000000e93eeaaa439cbad04cd477c5e3bdc39418fba5932f7a05e85f393f6fb3e71700000018000000a53e0200000000000279040000000000",
+    "17adeb43b56a8ce867dc59fb3b3de79cfc89d248404aa0a644a353e67e9b555af6324ffd139840f8ad6f567866898e37d424f3f6591bd305c4ed87919d9feeca52d3b8cff92c6e679a7fcdf12245b2eb6a80ba5b390d1f35d5c8a0bf9633341276f50d6b0000000000f00000000000008f2bdf39af91926de8204283e0a01a661ef9292bb30792adb54295c6faa0607d0b3b00000000c00285f2f025cd0f0000a4f66ac52708d4b7f1bdc17f2f4fc15bd1e9f3661c01cf7eac1866cf1600000018000000a83e0200000000000579040000000000",
+    "692a88919b186bb7ee0c4e1c6bfc88f6ca52ac7015ba06843d6644e588b6165b67cb7662462aa0812968cd6b072bfe4da4ccbc24a4e05d70de4e0cd14b2d3cb296a6b0f74596104accd84bd45f37ca1e5e87eaba8d6edfdf7f8dc13664391e45bbf50d6b0000000001f0000000000000b5d62e858b47b510663140ad4fe2b842403322d8b8ddf3369cca5c5542e5bb47ec225e4ec0ba5d70461c00000000e93eabe8999f4ce550384bbde820a4e95f85d7a7a4b2dd0a417ba5aa88fe1600000018000000a93e0200000000000679040000000000",
+]);
 
 #[cfg(not(feature = "testnet"))]
 const MAINNET_PIN_COUNT: usize =
