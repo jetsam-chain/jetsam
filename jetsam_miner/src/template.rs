@@ -1342,16 +1342,17 @@ pub(crate) fn minable_plain_entries(
 }
 
 /// v1.7.2 R: whether a held client or guardian payment may go in the block
-/// at `child_height`: none carrying a `JTMBGC01` where the pins learn
-/// (`check_payment_game_code_markers`, the block rule's) — the pool refuses
-/// it at admission; one held from before, or from a pool without that rule,
-/// would make every template refused.
+/// at `child_height`: none carrying a `JTMBGC01` where the pins learn, nor a
+/// fast-lane or committee-update marker
+/// (`check_client_or_guardian_payment_markers`, the block rule's) — the pool
+/// refuses it at admission; one held from before, or from a pool without
+/// that rule, would make every template refused.
 pub(crate) fn minable_held_payment(
     pages: &[jetsam_tx::TxPage],
     child_height: u64,
     destination_rules: &jetsam_chain::consensus::destination::state::DestinationRules,
 ) -> bool {
-    jetsam_mempool::destination::check_payment_game_code_markers(
+    jetsam_mempool::destination::check_client_or_guardian_payment_markers(
         pages,
         child_height,
         destination_rules,
@@ -1807,6 +1808,41 @@ mod tests {
             assert!(minable_held_payment(&pages, base_height - 1, &learning));
         }
         assert!(minable_held_payment(&[b1_page(Address([0xB6; 32]), 900, 100)], base_height, &learning));
+    }
+
+    /// A held client or guardian payment carrying a fast-lane marker
+    /// (`JTMFCT01`, `JTMFRV01`, from the return over Base) or a committee
+    /// update's (`JTMLCU01`, from J) is never offered: the block rule counts
+    /// them among every user group and asks an object for each.
+    #[test]
+    fn over_base_a_held_payment_carrying_a_fast_lane_or_update_marker_is_never_offered() {
+        use jetsam_chain::consensus::destination::fast::{
+            FAST_CONTRADICTION_MARKER_TAG, FAST_REVOCATION_MARKER_TAG,
+        };
+        let base_height = B1_J + 100;
+        let over_base = jetsam_chain::consensus::destination::state::DestinationRules {
+            activation_height: Some(B1_J),
+            base_return: jetsam_chain::consensus::destination::state::BaseReturnRules {
+                activation_height: Some(base_height),
+                ..dormant_destination().base_return
+            },
+            ..dormant_destination()
+        };
+        let tagged = |tag: [u8; 8]| {
+            let mut owner = [0x33u8; 32];
+            owner[..8].copy_from_slice(&tag);
+            Address(owner)
+        };
+        for (tag, amount) in [
+            (FAST_CONTRADICTION_MARKER_TAG, 0),
+            (FAST_REVOCATION_MARKER_TAG, 0),
+            (FAST_CONTRADICTION_MARKER_TAG, 7),
+            (*b"JTMLCU01", 0),
+        ] {
+            let pages = [b1_page(tagged(tag), amount, 100)];
+            assert!(!minable_held_payment(&pages, base_height, &over_base), "{tag:?} {amount}");
+        }
+        assert!(minable_held_payment(&[b1_page(Address([0xB6; 32]), 900, 100)], base_height, &over_base));
     }
 
     /// B1: the template is judged by the client-object rules of block

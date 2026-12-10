@@ -459,6 +459,13 @@ impl AsyncMempool {
         {
             let st = self.state.lock().await;
             run_admission_checks_with(&intent.pages, &spend, &st, Admission::ObjectPayment)?;
+            // No fast-lane nor committee-update marker: the block counts them.
+            crate::destination::check_client_or_guardian_payment_markers(
+                &intent.pages,
+                st.view.tip_height.saturating_add(1),
+                &st.view.destination_rules,
+            )
+            .map_err(destination_submit_error)?;
         }
         let proof_bytes = intent.authorization_bytes.clone();
         let pages = intent.pages.clone();
@@ -2185,6 +2192,13 @@ fn check_guardian_admission(
         Admission::GuardianPayment
     };
     run_admission_checks_with(&intent.payment.pages, spend, st, admission)?;
+    // No fast-lane nor committee-update marker: the block counts them.
+    crate::destination::check_client_or_guardian_payment_markers(
+        &intent.payment.pages,
+        next_height,
+        &st.view.destination_rules,
+    )
+    .map_err(destination_submit_error)?;
     let funder = |object: &jetsam_chain::consensus::guardian::GuardianObject| {
         (object.kind == GuardianObjectKind::RewardFund)
             .then(|| RewardFund::decode(&object.body).ok().map(|fund| fund.funder))
@@ -5277,6 +5291,50 @@ mod tests {
             .check_client_payment(&early.intent)
             .await
             .expect("pins that do not learn: an ordinary owner");
+    }
+
+    /// The block rule counts the fast lane's markers (`JTMFCT01`, `JTMFRV01`,
+    /// from the return over Base) and the committee update's (`JTMLCU01`,
+    /// from J) among every user group, a v1.5 client object's payment
+    /// included, and asks an object for each: such a payment carrying one
+    /// (zero value too) is refused; the honest payment is still admitted.
+    #[tokio::test]
+    async fn over_base_a_client_payment_carrying_a_fast_lane_or_update_marker_is_refused() {
+        use jetsam_chain::consensus::destination::fast::{
+            FAST_CONTRADICTION_MARKER_TAG, FAST_REVOCATION_MARKER_TAG,
+        };
+        use jetsam_chain::consensus::destination::state::DestinationBlockError as E;
+        let tagged = |tag: [u8; 8]| {
+            let mut owner = [0x33u8; 32];
+            owner[..8].copy_from_slice(&tag);
+            Address(owner)
+        };
+        let refusal = |result: Result<(), super::SubmitError>| match result {
+            Err(super::SubmitError::Consensus(
+                jetsam_chain::consensus::ConsensusError::DestinationBlock(error),
+            )) => Some(error),
+            _ => None,
+        };
+        let tip = BASE_HEIGHT;
+        for (outputs, expected) in [
+            (vec![(tagged(FAST_CONTRADICTION_MARKER_TAG), 0), (BOB, 10)], E::FastObjectsDoNotMatchMarkers),
+            (vec![(BOB, 10), (tagged(FAST_REVOCATION_MARKER_TAG), 0)], E::FastObjectsDoNotMatchMarkers),
+            (vec![(tagged(FAST_CONTRADICTION_MARKER_TAG), 5), (BOB, 10)], E::FastMarkerCarriesValue),
+            (vec![(tagged(*b"JTMLCU01"), 0), (BOB, 10)], E::ObjectsDoNotMatchMarkers),
+        ] {
+            let case = VaultCase::new(tip, PAYER, &outputs);
+            let pool = pool_over(over_base_view(case.view_at(tip, 0), &[]));
+            assert_eq!(
+                refusal(pool.check_client_payment(&case.intent).await),
+                Some(expected),
+                "{outputs:?}"
+            );
+        }
+        let honest = VaultCase::new(tip, PAYER, &[(BOB, 10)]);
+        pool_over(over_base_view(honest.view_at(tip, 0), &[]))
+            .check_client_payment(&honest.intent)
+            .await
+            .expect("the honest payment");
     }
 
     /// v1.7.2 R (security review, HIGH): from the height whose pins learn, the

@@ -979,6 +979,32 @@ pub fn check_payment_game_code_markers(
     })
 }
 
+/// A transaction travelling with no destination object of its own (a v1.5
+/// client object's, a guardian object's payment) offered for the block at
+/// `height`: the fast lane's and game code markers of the block rule
+/// ([`check_plain_fast_markers`]) and, from J on, no committee-update marker
+/// (`JTMLCU01`, value 0 — a value is the vault gate's): the block counts them
+/// among every user group and asks an object for each, so such a payment
+/// carrying one makes every block that carries it refused.
+pub fn check_client_or_guardian_payment_markers(
+    pages: &[TxPage],
+    height: u64,
+    rules: &DestinationRules,
+) -> Result<(), DestinationBlockError> {
+    check_plain_fast_markers(pages, height, rules)?;
+    if rules.active_at(height)
+        && pages
+            .iter()
+            .flat_map(|page| page.body.live_outputs())
+            .any(|(_, output)| {
+                destination_marker_kind(&output.owner) == Some(DestinationMarkerKind::LightClientUpdate)
+            })
+    {
+        return Err(DestinationBlockError::ObjectsDoNotMatchMarkers);
+    }
+    Ok(())
+}
+
 impl DestinationPool {
     /// Hold `intent` — verified at admission ([`verify_destination_intent`]):
     /// no intent that does not verify is ever held, so none replaces a held

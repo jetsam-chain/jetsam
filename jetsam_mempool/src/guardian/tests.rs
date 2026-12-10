@@ -1183,3 +1183,64 @@ async fn from_v1_7_2_a_guardian_payment_carrying_a_game_code_marker_is_refused()
         .await
         .expect("pins that do not learn: an ordinary owner");
 }
+
+/// The block rule counts the fast lane's markers (`JTMFCT01`, `JTMFRV01`,
+/// from the return over Base) among every user group, a guardian object's
+/// payment included, and asks an object for each: such a payment carrying
+/// one (zero value too) is refused at admission, before any proof; the
+/// honest one is admitted. (A `JTMLCU01` beside the guardian marker is the
+/// guardian rule's `MultipleMarkersInTransaction` already.)
+#[tokio::test]
+async fn over_base_a_guardian_payment_carrying_a_fast_lane_marker_is_refused() {
+    use jetsam_chain::consensus::destination::fast::{
+        FAST_CONTRADICTION_MARKER_TAG, FAST_REVOCATION_MARKER_TAG,
+    };
+    use jetsam_chain::consensus::destination::state::DestinationBlockError as E;
+    use jetsam_chain::consensus::vault::VaultRules;
+    let tip = J + 20;
+    let tagged = |tag: [u8; 8]| {
+        let mut owner = [0x33u8; 32];
+        owner[..8].copy_from_slice(&tag);
+        Address(owner)
+    };
+    let mut chain = Chain::new();
+    let cases: Vec<(GuardianIntent, E)> = [
+        ((tagged(FAST_CONTRADICTION_MARKER_TAG), 0), E::FastObjectsDoNotMatchMarkers),
+        ((tagged(FAST_REVOCATION_MARKER_TAG), 0), E::FastObjectsDoNotMatchMarkers),
+        ((tagged(FAST_CONTRADICTION_MARKER_TAG), 5), E::FastMarkerCarriesValue),
+    ]
+    .into_iter()
+    .map(|(output, expected)| {
+        (chain.intent(tip, PAYER, equivocation(0, 1).object(), &[output]), expected)
+    })
+    .collect();
+    let honest = chain.intent(tip, PAYER, equivocation(0, 1).object(), &[]);
+    let pool = || {
+        let mut view = chain.view(tip, Some(dormant()));
+        view.destination_rules = crate::destination::tests::SyntheticBase::rules(
+            &crate::destination::tests::SyntheticL1::load(),
+            VaultRules {
+                activation_height: Some(J),
+                ..VaultRules::current()
+            },
+            J + 1,
+        );
+        AsyncMempool::new(view, MempoolConfig::default().with_guardian_rules(rules()))
+            .with_authorization_verification_executor(Arc::new(|_task| Ok(())))
+    };
+    for (intent, expected) in &cases {
+        let refusing = pool();
+        assert_eq!(
+            match submit(&refusing, intent).await {
+                Err(SubmitError::Consensus(ConsensusError::DestinationBlock(error))) => Some(error),
+                _ => None,
+            },
+            Some(expected.clone()),
+            "{:?}",
+            intent.payment.pages[0].body.outputs[0]
+        );
+        assert!(refusing.guardian_candidates().await.is_empty());
+        assert_eq!(refusing.guardian_signature_checks(), 0, "before any proof");
+    }
+    submit(&pool(), &honest).await.expect("the honest payment");
+}
