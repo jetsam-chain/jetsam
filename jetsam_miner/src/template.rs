@@ -503,6 +503,12 @@ impl TemplateBuilder {
         if client_rules.active_at(child_height) {
             self.mempool.evict_unminable_at(child_height).await;
         }
+        // The child's rules: from the return-over-Base height on, its anchor
+        // and bridge.
+        let destination_rules = child_destination_rules(
+            jetsam_chain::consensus::destination::state::DestinationRules::current(),
+            child_height,
+        );
         let mut offered = crate::client_slot::OfferedClientObjects::default();
         let mut held_payments: Vec<jetsam_tx::PagedSpendIntent> = Vec::new();
         // v1.6: the slot carries a batch, never a v1.5 client.
@@ -519,7 +525,19 @@ impl TemplateBuilder {
                         snapshot.parent_history_step_terminal_bytes.as_deref(),
                         &snapshot.client_registry,
                         &anchor_ok,
-                    ) {
+                    ).filter(|batch| {
+                        // v1.7.2 R: a batch whose payment the block rule
+                        // refuses (a `JTMBGC01`) is forgotten, never offered.
+                        let minable = minable_held_payment(
+                            &batch.payment.pages,
+                            child_height,
+                            &destination_rules,
+                        );
+                        if !minable {
+                            source.forget_batch(&batch.submission);
+                        }
+                        minable
+                    }) {
                         offered.objects.push(
                             jetsam_chain::consensus::client_objects::ClientObject::BatchSubmission(
                                 batch.submission,
@@ -534,7 +552,10 @@ impl TemplateBuilder {
                     &snapshot.client_registry,
                     &client_rules,
                     &anchor_ok,
-                ).filter(|_| !carries_batch_slot) {
+                ).filter(|_| !carries_batch_slot)
+                .filter(|candidate| {
+                    minable_held_payment(&candidate.payment.pages, child_height, &destination_rules)
+                }) {
                     offered.objects.push(
                         jetsam_chain::consensus::client_objects::ClientObject::Submission(
                             candidate.submission,
@@ -545,7 +566,13 @@ impl TemplateBuilder {
                     held_payments.push(candidate.payment);
                 }
                 for (registration, payment) in offered_registrations(
-                    source.held_registrations(&snapshot.client_registry),
+                    source
+                        .held_registrations(&snapshot.client_registry)
+                        .into_iter()
+                        .filter(|(_, payment)| {
+                            minable_held_payment(&payment.pages, child_height, &destination_rules)
+                        })
+                        .collect(),
                     snapshot.client_registry.len(),
                     &client_rules,
                     &batch_rules,
@@ -565,12 +592,6 @@ impl TemplateBuilder {
         // v1.7 destination slot (T2.5): what the branch can use of the
         // destination intents the pool holds, their transactions offered
         // beside the client payments.
-        // The child's rules: from the return-over-Base height on, its anchor
-        // and bridge.
-        let destination_rules = child_destination_rules(
-            jetsam_chain::consensus::destination::state::DestinationRules::current(),
-            child_height,
-        );
         let offer = match &snapshot.destination {
             Some(state) if destination_rules.active_at(child_height) => {
                 let (updates, releases) = self.mempool.destination_candidates().await;
@@ -617,7 +638,17 @@ impl TemplateBuilder {
         let guardian_rules = jetsam_chain::consensus::guardian::GuardianRules::current();
         let guardian_offer = match &snapshot.guardian {
             Some(state) => {
-                let candidates = self.mempool.guardian_candidates().await;
+                // v1.7.2 R: a held guardian payment the block rule refuses
+                // (a `JTMBGC01`) is forgotten, never offered.
+                let (candidates, refused): (Vec<_>, Vec<_>) =
+                    self.mempool.guardian_candidates().await.into_iter().partition(|held| {
+                        minable_held_payment(&held.intent.payment.pages, child_height, &destination_rules)
+                    });
+                if !refused.is_empty() {
+                    self.mempool
+                        .forget_guardian(&refused.iter().map(|held| held.seq).collect::<Vec<_>>())
+                        .await;
+                }
                 let anchor_ok =
                     |anchor: &[u8; 32]| user_epoch_anchors.accepts(*anchor, child_generation);
                 crate::guardian_slot::plan_guardian_offer(
@@ -1310,6 +1341,24 @@ pub(crate) fn minable_plain_entries(
         .collect()
 }
 
+/// v1.7.2 R: whether a held client or guardian payment may go in the block
+/// at `child_height`: none carrying a `JTMBGC01` where the pins learn
+/// (`check_payment_game_code_markers`, the block rule's) — the pool refuses
+/// it at admission; one held from before, or from a pool without that rule,
+/// would make every template refused.
+pub(crate) fn minable_held_payment(
+    pages: &[jetsam_tx::TxPage],
+    child_height: u64,
+    destination_rules: &jetsam_chain::consensus::destination::state::DestinationRules,
+) -> bool {
+    jetsam_mempool::destination::check_payment_game_code_markers(
+        pages,
+        child_height,
+        destination_rules,
+    )
+    .is_ok()
+}
+
 /// The client-object rules of block validation
 /// (`validate_block_client_objects`) applied to the block `inner` makes with
 /// `objects`, against the parent's registry: the very check the commit runs
@@ -1721,6 +1770,43 @@ mod tests {
         );
         assert_eq!(minable_plain_entries(entries(), base_height, &rules, &over_base).len(), 3);
         assert_eq!(minable_plain_entries(entries(), base_height - 1, &rules, &learning).len(), 3);
+    }
+
+    /// v1.7.2 R (security review, MEDIUM): a held client or guardian payment
+    /// carrying a `JTMBGC01` output (value 0 or not) — one admitted before
+    /// the pins learned, or by a pool without the admission rule — is never
+    /// offered from the height whose pins learn: the block rule would refuse
+    /// every template carrying it, and the releases and committee updates
+    /// with it. The honest payment still goes; under pins that do not learn
+    /// it stays an ordinary payment.
+    #[test]
+    fn from_v1_7_2_a_held_payment_carrying_a_game_code_marker_is_never_offered() {
+        use jetsam_chain::consensus::destination::base_read::{
+            BaseParams, BASE_MAINNET_GAME_CODE_TEMPLATE, BASE_MAINNET_V1_7_0,
+        };
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        let base_height = B1_J + 100;
+        let over_base = jetsam_chain::consensus::destination::state::DestinationRules {
+            base_return: jetsam_chain::consensus::destination::state::BaseReturnRules {
+                activation_height: Some(base_height),
+                ..dormant_destination().base_return
+            },
+            ..dormant_destination()
+        };
+        let mut learning = over_base;
+        learning.base_return.base = BaseParams {
+            anchored: true,
+            game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+            ..BASE_MAINNET_V1_7_0
+        };
+        let marker = game_code_marker(&[0x25; 20]);
+        for amount in [0, 7] {
+            let pages = [b1_page(marker, amount, 100)];
+            assert!(!minable_held_payment(&pages, base_height, &learning), "{amount}");
+            assert!(minable_held_payment(&pages, base_height, &over_base));
+            assert!(minable_held_payment(&pages, base_height - 1, &learning));
+        }
+        assert!(minable_held_payment(&[b1_page(Address([0xB6; 32]), 900, 100)], base_height, &learning));
     }
 
     /// B1: the template is judged by the client-object rules of block

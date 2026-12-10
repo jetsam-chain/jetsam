@@ -943,6 +943,42 @@ pub fn check_plain_fast_markers(
     Ok(())
 }
 
+/// v1.7.2 R: the game code markers of the block rule applied to a
+/// transaction that travels with an object other than a game code (a v1.5
+/// client object's, a guardian object's, a committee update's, a release's)
+/// offered for the block at `height`: from the height whose pins learn, the
+/// block counts every `JTMBGC01` output among its user groups and asks one
+/// `BaseGameCode` for each, none carrying value, so such a transaction
+/// carrying one makes every block that carries it refused. Refused with the
+/// block's own error; inert where the pins do not learn.
+pub fn check_payment_game_code_markers(
+    pages: &[TxPage],
+    height: u64,
+    rules: &DestinationRules,
+) -> Result<(), DestinationBlockError> {
+    let learning = rules.base_return.active_at(height)
+        && rules
+            .effective_at(height)
+            .base_return
+            .base
+            .game_code_template
+            .is_some();
+    let mut markers = pages
+        .iter()
+        .flat_map(|page| page.body.live_outputs())
+        .filter(|(_, output)| is_game_code_marker(&output.owner))
+        .map(|(_, output)| output.amount)
+        .peekable();
+    if !learning || markers.peek().is_none() {
+        return Ok(());
+    }
+    Err(if markers.any(|amount| amount != 0) {
+        DestinationBlockError::GameCodeMarkerCarriesValue
+    } else {
+        DestinationBlockError::GameCodeObjectsDoNotMatchMarkers
+    })
+}
+
 impl DestinationPool {
     /// Hold `intent` — verified at admission ([`verify_destination_intent`]):
     /// no intent that does not verify is ever held, so none replaces a held

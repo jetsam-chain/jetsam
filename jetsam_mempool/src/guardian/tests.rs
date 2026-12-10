@@ -1115,3 +1115,71 @@ async fn guardian_payment_paying_the_vault_is_refused_at_admission() {
         .await
         .expect("the same without the vault");
 }
+
+/// v1.7.2 R (security review, MEDIUM): the block rule counts the `JTMBGC01`
+/// outputs of every user group, a guardian object's payment included. One
+/// carrying such a marker (zero value too) is refused at admission from the
+/// height whose pins learn (no block could carry it), before any proof; the
+/// honest payment is still admitted, and under pins that do not learn the
+/// marker is an ordinary owner.
+#[tokio::test]
+async fn from_v1_7_2_a_guardian_payment_carrying_a_game_code_marker_is_refused() {
+    use jetsam_chain::consensus::destination::base_read::{
+        BaseParams, BASE_MAINNET_GAME_CODE_TEMPLATE, BASE_MAINNET_V1_7_0,
+    };
+    use jetsam_chain::consensus::destination::fast::game_code_marker;
+    use jetsam_chain::consensus::destination::state::DestinationBlockError as E;
+    use jetsam_chain::consensus::vault::VaultRules;
+    let tip = J + 20;
+    let over_base = || {
+        crate::destination::tests::SyntheticBase::rules(
+            &crate::destination::tests::SyntheticL1::load(),
+            VaultRules {
+                activation_height: Some(J),
+                ..VaultRules::current()
+            },
+            J + 1,
+        )
+    };
+    let learning = || {
+        let mut rules = over_base();
+        rules.base_return.base = BaseParams {
+            anchored: true,
+            game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+            ..BASE_MAINNET_V1_7_0
+        };
+        rules
+    };
+    let marker = game_code_marker(&[0x25; 20]);
+    let mut chain = Chain::new();
+    let zero = chain.intent(tip, PAYER, equivocation(0, 1).object(), &[(marker, 0)]);
+    let valued = chain.intent(tip, PAYER, equivocation(0, 1).object(), &[(marker, 5)]);
+    let honest = chain.intent(tip, PAYER, equivocation(0, 1).object(), &[]);
+    let pool = |destination: jetsam_chain::consensus::destination::state::DestinationRules| {
+        let mut view = chain.view(tip, Some(dormant()));
+        view.destination_rules = destination;
+        AsyncMempool::new(view, MempoolConfig::default().with_guardian_rules(rules()))
+            .with_authorization_verification_executor(Arc::new(|_task| Ok(())))
+    };
+    for (intent, expected) in [
+        (&zero, E::GameCodeObjectsDoNotMatchMarkers),
+        (&valued, E::GameCodeMarkerCarriesValue),
+    ] {
+        let refusing = pool(learning());
+        assert_eq!(
+            match submit(&refusing, intent).await {
+                Err(SubmitError::Consensus(ConsensusError::DestinationBlock(error))) => Some(error),
+                _ => None,
+            },
+            Some(expected)
+        );
+        assert!(refusing.guardian_candidates().await.is_empty());
+        assert_eq!(refusing.guardian_signature_checks(), 0, "before any proof");
+    }
+    submit(&pool(learning()), &honest)
+        .await
+        .expect("the honest payment");
+    submit(&pool(over_base()), &zero)
+        .await
+        .expect("pins that do not learn: an ordinary owner");
+}

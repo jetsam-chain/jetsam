@@ -791,8 +791,27 @@ pub fn culprits_of(
     };
     // v1.7.2 R: the game code goes alone on the Base side, so whatever the
     // block refuses of it (its rules, its finality update, its proofs, its
-    // marker) is its own.
+    // marker) is its own — but a marker count or value when its payment
+    // carries exactly its one marker, of value 0: the extra marker is then
+    // another transaction's (a held client or guardian payment's).
+    let honest_game_code_marker = offer.game_code.as_ref().is_some_and(|game_code| {
+        let markers: Vec<(Address, u64)> = game_code
+            .payment
+            .pages
+            .iter()
+            .flat_map(|page| page.body.live_outputs().map(|(_, o)| (o.owner, o.amount)))
+            .filter(|(owner, _)| is_game_code_marker(owner))
+            .collect();
+        game_code.marker().is_some_and(|marker| markers == [(marker, 0)])
+    });
+    let someone_elses_marker = honest_game_code_marker
+        && matches!(
+            error,
+            DestinationBlockError::GameCodeObjectsDoNotMatchMarkers
+                | DestinationBlockError::GameCodeMarkerCarriesValue
+        );
     if offer.game_code.is_some()
+        && !someone_elses_marker
         && matches!(
             error,
             DestinationBlockError::GameCodeBeforeActivation
@@ -819,8 +838,9 @@ pub fn culprits_of(
             ..Culprits::default()
         };
     }
-    // A `JTMBGC01` without its object and no game code (left) in the offer:
-    // the payments carrying one (the pool refuses them; defence in depth).
+    // A `JTMBGC01` without its object and no game code (left) in the offer,
+    // or an honest one: the payments carrying one (the pool refuses them;
+    // defence in depth).
     if matches!(error, DestinationBlockError::GameCodeObjectsDoNotMatchMarkers) {
         let carries = |payment: &PagedSpendIntent| {
             payment.pages.iter().any(|page| {

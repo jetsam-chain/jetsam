@@ -1363,6 +1363,9 @@ enum Admission {
     /// with its object and never enters the pool: no marker policy, no
     /// conflict with pool entries (the template builder leaves those out).
     ObjectPayment,
+    /// A game code's transaction (v1.7.2 R): as an object payment, carrying
+    /// its own `JTMBGC01` (its intent's decoding pins it).
+    GameCodePayment,
     /// A release group (T2.5): as an object payment, but its fee is capped
     /// by the vault gate at `R` (D59), so only the consensus minimum is
     /// asked, never the dynamic floor; its shape is
@@ -1469,12 +1472,26 @@ fn run_admission_checks_with(
             ),
         ));
     }
+    // v1.7.2 R: a transaction travelling with an object other than a game
+    // code carries no `JTMBGC01` where the pins learn: the block rule counts
+    // the markers of every user group, a client or guardian payment's too.
+    if !matches!(admission, Admission::Plain | Admission::GameCodePayment) {
+        crate::destination::check_payment_game_code_markers(
+            pages,
+            st.view.tip_height.saturating_add(1),
+            &st.view.destination_rules,
+        )
+        .map_err(destination_submit_error)?;
+    }
     // v1.7 (A2-M2): a transaction paying for an object other than a release
     // is held to the vault rules of a plain one (its own object's marker
     // aside): the vault gate judges its group like any other.
     if matches!(
         admission,
-        Admission::ObjectPayment | Admission::GuardianPayment | Admission::GuardianPayout
+        Admission::ObjectPayment
+            | Admission::GameCodePayment
+            | Admission::GuardianPayment
+            | Admission::GuardianPayout
     ) && st
         .vault_rules
         .active_at(st.view.tip_height.saturating_add(1))
@@ -1893,7 +1910,12 @@ fn check_destination_admission(
                     group: 0,
                 }));
             }
-            run_admission_checks_with(&payment.pages, spend, st, Admission::ObjectPayment)?;
+            let admission = if matches!(intent, DestinationIntent::GameCode(_)) {
+                Admission::GameCodePayment
+            } else {
+                Admission::ObjectPayment
+            };
+            run_admission_checks_with(&payment.pages, spend, st, admission)?;
         }
         DestinationIntent::Release(release) => {
             // D52, D130: the paid set of the block, the branch's but the `n`
@@ -5202,6 +5224,59 @@ mod tests {
         let dormant = VaultCase::new(tip, PAYER, &[(tagged(FAST_CONTRADICTION_MARKER_TAG), 0), (BOB, 10)]);
         let pool = dormant.pool_at(tip, 0);
         dormant.submit(&pool).await.expect("dormant: an ordinary spend");
+    }
+
+    /// v1.7.2 R (security review, MEDIUM): the block rule counts the
+    /// `JTMBGC01` outputs of every user group, a v1.5 client object's
+    /// payment included. One carrying such a marker (zero value too) is
+    /// refused from the height whose pins learn, as a plain transaction is;
+    /// the honest payment is still admitted, and under pins that do not
+    /// learn the marker is an ordinary owner.
+    #[tokio::test]
+    async fn from_v1_7_2_a_client_payment_carrying_a_game_code_marker_is_refused() {
+        use jetsam_chain::consensus::destination::base_read::{
+            BaseParams, BASE_MAINNET_GAME_CODE_TEMPLATE, BASE_MAINNET_V1_7_0,
+        };
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        use jetsam_chain::consensus::destination::state::DestinationBlockError as E;
+        let learning = |mut view: ChainView| {
+            view.destination_rules.base_return.base = BaseParams {
+                anchored: true,
+                game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+                ..BASE_MAINNET_V1_7_0
+            };
+            view
+        };
+        let refusal = |result: Result<(), super::SubmitError>| match result {
+            Err(super::SubmitError::Consensus(
+                jetsam_chain::consensus::ConsensusError::DestinationBlock(error),
+            )) => Some(error),
+            _ => None,
+        };
+        let marker = game_code_marker(&[0x25; 20]);
+        let tip = BASE_HEIGHT + 4;
+        for (outputs, expected) in [
+            (vec![(marker, 0), (BOB, 10)], E::GameCodeObjectsDoNotMatchMarkers),
+            (vec![(BOB, 10), (marker, 5)], E::GameCodeMarkerCarriesValue),
+        ] {
+            let case = VaultCase::new(tip, PAYER, &outputs);
+            let pool = pool_over(learning(over_base_view(case.view_at(tip, 0), &[])));
+            assert_eq!(
+                refusal(pool.check_client_payment(&case.intent).await),
+                Some(expected),
+                "{outputs:?}"
+            );
+        }
+        let honest = VaultCase::new(tip, PAYER, &[(BOB, 10)]);
+        pool_over(learning(over_base_view(honest.view_at(tip, 0), &[])))
+            .check_client_payment(&honest.intent)
+            .await
+            .expect("the honest payment");
+        let early = VaultCase::new(tip, PAYER, &[(marker, 0), (BOB, 10)]);
+        pool_over(over_base_view(early.view_at(tip, 0), &[]))
+            .check_client_payment(&early.intent)
+            .await
+            .expect("pins that do not learn: an ordinary owner");
     }
 
     /// v1.7.2 R (security review, HIGH): from the height whose pins learn, the

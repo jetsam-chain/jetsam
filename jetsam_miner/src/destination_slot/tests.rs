@@ -1850,7 +1850,9 @@ mod fast_lane {
         assert_eq!(offer_with(&state, &rules, releases.clone(), stale), releases);
     }
 
-    /// What a refused block blames of a game code: the game code.
+    /// What a refused block blames of a game code: the game code (its marker
+    /// count or value only when its own payment is at fault:
+    /// `a_game_code_marker_outside_the_offer_never_blames_the_honest_game_code`).
     #[test]
     fn culprits_of_a_game_code() {
         let offer = DestinationOffer {
@@ -1867,8 +1869,6 @@ mod fast_lane {
             DestinationBlockError::TooManyLearnedGameImpls,
             DestinationBlockError::GameCodeBeforeActivation,
             DestinationBlockError::GameCodeNotAlone,
-            DestinationBlockError::GameCodeObjectsDoNotMatchMarkers,
-            DestinationBlockError::GameCodeMarkerCarriesValue,
             DestinationBlockError::MalformedObject {
                 kind: DestinationObjectKind::BaseGameCode,
             },
@@ -1925,8 +1925,8 @@ mod fast_lane {
         };
         let error = DestinationBlockError::GameCodeObjectsDoNotMatchMarkers;
         assert_eq!(culprits_of(&error, &offer, &rules), blamed);
-        // Beside a game code: the game code first, then, still refused, the
-        // payments carrying a marker.
+        // Beside an honest game code (its payment carries its one marker,
+        // value 0): the payments carrying a marker, never the game code.
         let with_game_code = DestinationOffer {
             game_code: Some(game_code_of(NEW_IMPL)),
             ..offer.clone()
@@ -1939,7 +1939,46 @@ mod fast_lane {
             }
         });
         assert_eq!(built, Some(vec![1]));
-        assert_eq!(culprits, Culprits { game_code: true, ..blamed });
+        assert_eq!(culprits, blamed);
+    }
+
+    /// v1.7.2 R (security review, MEDIUM): a `JTMBGC01` the block counts on a
+    /// transaction outside the offer (a held client or guardian payment)
+    /// never blames the honest game code offered beside it: the game code
+    /// stays held. A game code whose own payment carries another marker is
+    /// still blamed.
+    #[test]
+    fn a_game_code_marker_outside_the_offer_never_blames_the_honest_game_code() {
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        let rules = rules().vault;
+        let honest = DestinationOffer {
+            game_code: Some(game_code_of(NEW_IMPL)),
+            ..DestinationOffer::default()
+        };
+        for error in [
+            DestinationBlockError::GameCodeObjectsDoNotMatchMarkers,
+            DestinationBlockError::GameCodeMarkerCarriesValue,
+        ] {
+            assert_eq!(culprits_of(&error, &honest, &rules), Culprits::default(), "{error:?}");
+        }
+        let mut poisoned = game_code_of(NEW_IMPL);
+        poisoned.payment = page(
+            PAYER,
+            5_000,
+            &[(game_code_marker(&NEW_IMPL), 0), (game_code_marker(&[0x25; 20]), 0)],
+            50_000,
+        );
+        let poisoned = DestinationOffer {
+            game_code: Some(poisoned),
+            ..DestinationOffer::default()
+        };
+        assert_eq!(
+            culprits_of(&DestinationBlockError::GameCodeObjectsDoNotMatchMarkers, &poisoned, &rules),
+            Culprits {
+                game_code: true,
+                ..Culprits::default()
+            }
+        );
     }
 }
 
