@@ -20757,6 +20757,8 @@ enum ManifestCandidacy {
 /// * a sender whose chain this node has refused (`PeerChainEvidence`, kept
 ///   across reconnections) offers no candidate;
 /// * a boundary at a pinned height must be the pinned block;
+/// * a boundary at or above a coinbase version tag needs that crossing pinned
+///   (v1.7.2: the HistoryStep terminal does not prove the tag);
 /// * the boundary must claim more work than the local tip (height is not
 ///   authority; the claim itself is checked exactly when the candidate's
 ///   headers are staged);
@@ -20806,6 +20808,17 @@ fn judge_snapshot_manifest(
         if pinned != manifest.tip_hash {
             return ManifestCandidacy::ContradictsPin { height };
         }
+    }
+    // v1.7.2: the install refuses it too (`UnpinnedVersionCrossing`); refused
+    // here, it costs no staging.
+    if !jetsam_chain::consensus::params::snapshot_boundary_crossings_pinned(
+        manifest.tip_height,
+        jetsam_chain::consensus::params::COINBASE_VERSION_TAGS,
+        pins,
+    ) {
+        return ManifestCandidacy::Refuse(
+            "its boundary is past a v1.7.2 version crossing this release does not pin",
+        );
     }
     if !jetsam_chain::work_gt(&manifest.cumulative_chainwork, local_work) {
         return ManifestCandidacy::Refuse("it carries no more work than the local tip");

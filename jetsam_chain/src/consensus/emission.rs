@@ -153,11 +153,17 @@ pub fn max_coinbase_value_from_claimable_fee_sum(
 /// from [`crate::consensus::params::COINBASE_VERSION_TAGS`]; `None` below
 /// the first entry (the rule of v1.7.1, unchanged).
 pub fn coinbase_version_tag_at(height: u64) -> Option<u64> {
+    coinbase_version_tag_in(coinbase_version_tags(), height)
+}
+
+/// The coinbase version tags in force:
+/// [`crate::consensus::params::COINBASE_VERSION_TAGS`].
+pub fn coinbase_version_tags() -> &'static [(u64, u64)] {
     #[cfg(test)]
     if let Some(table) = test_tags::installed() {
-        return coinbase_version_tag_in(table, height);
+        return table;
     }
-    coinbase_version_tag_in(crate::consensus::params::COINBASE_VERSION_TAGS, height)
+    crate::consensus::params::COINBASE_VERSION_TAGS
 }
 
 /// The tag of `table` in force at `height`: its last entry at or below it.

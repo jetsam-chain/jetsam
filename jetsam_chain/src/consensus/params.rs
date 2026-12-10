@@ -1518,6 +1518,26 @@ pub const fn v1_7_crossing_pinned_in(pins: &[(u64, [u8; 32])], j: Option<u64>) -
     before && at
 }
 
+/// v1.7.2 (security review, 10 December 2026): whether a snapshot boundary at
+/// `boundary_height` may be installed under the coinbase version `tags`
+/// ([`COINBASE_VERSION_TAGS`]) and the `pins` ([`HARD_CHECKPOINTS`]). A tag is
+/// a native body rule that the HistoryStep terminal does not prove, and a
+/// snapshot replays no body below its boundary: past a tag's height, the
+/// heavier chain of the nodes left on an older release would install whole.
+/// So a boundary at or above a tag's height needs that crossing pinned (its
+/// blocks `from − 1` and `from`, as [`v1_7_crossing_pinned_in`]); below every
+/// tag nothing is asked, and the native replay above the boundary judges the
+/// tag block by block.
+pub fn snapshot_boundary_crossings_pinned(
+    boundary_height: u64,
+    tags: &[(u64, u64)],
+    pins: &[(u64, [u8; 32])],
+) -> bool {
+    tags.iter()
+        .filter(|(from, _)| *from <= boundary_height)
+        .all(|(from, _)| v1_7_crossing_pinned_in(pins, Some(*from)))
+}
+
 /// H-2: whether a node of this profile needs its v1.7 crossing pinned once its
 /// stored chain reaches J: the public network's. The test chain crossed 8 160
 /// unpinned (one operator, every node redeployed before it, D78) and a private
@@ -1613,6 +1633,28 @@ pub(crate) mod hard_checkpoint_tests {
         assert!(!v1_7_crossing_pinned_in(&[(10, [1; 32]), (96, [3; 32])], Some(96)), "J alone");
         assert!(!v1_7_crossing_pinned_in(&pins, Some(128)), "another J");
         assert!(v1_7_crossing_pinned_in(&[], None));
+    }
+
+    /// v1.7.2 (security review): a snapshot boundary at or above a coinbase
+    /// version tag needs that tag's crossing pinned (both J − 1 and J); below
+    /// every tag, or without tags, nothing is asked.
+    #[test]
+    fn v1_7_2_a_snapshot_boundary_past_a_tag_needs_its_crossing_pinned() {
+        let tags = [(96, 172)];
+        let pinned = [(10, [1; 32]), (95, [2; 32]), (96, [3; 32])];
+        for boundary in [0, 95] {
+            assert!(snapshot_boundary_crossings_pinned(boundary, &tags, &[]), "{boundary}");
+        }
+        for boundary in [96, 97, u64::MAX] {
+            assert!(!snapshot_boundary_crossings_pinned(boundary, &tags, &[]), "{boundary}");
+            assert!(!snapshot_boundary_crossings_pinned(boundary, &tags, &pinned[..2]), "J − 1 alone");
+            assert!(snapshot_boundary_crossings_pinned(boundary, &tags, &pinned), "{boundary}");
+        }
+        assert!(snapshot_boundary_crossings_pinned(u64::MAX, &[], &[]));
+        // A later tag asks its own crossing too, from its own height.
+        let later = [(96, 172), (200, 180)];
+        assert!(snapshot_boundary_crossings_pinned(199, &later, &pinned));
+        assert!(!snapshot_boundary_crossings_pinned(200, &later, &pinned));
     }
 
     /// H-2: the declared crossing joins the pinned list at J − 1 and J, after the pins before it; without a
