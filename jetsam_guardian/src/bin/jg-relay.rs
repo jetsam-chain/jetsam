@@ -187,6 +187,8 @@ struct Relay {
     failed_steps: u32,
     /// E-1 (c): the last sync read every header its nodes announced (none left past MAX_HEADERS_PER_STEP).
     caught_up: bool,
+    /// C1-b: catching up at the last step (`relayer::catching_up`; said when it changes).
+    catch_up: bool,
     /// M-13: the tip id and host time of the chain last kept in `<state_dir>/chain.bin`.
     chain_kept: ([u8; 32], u64),
 }
@@ -981,7 +983,9 @@ impl Relay {
         let at = relayer::mn5_planned_at(l1_now, self.cfg.prover.timeout_secs, self.state.proof_secs);
         // R3-5: no more deposit blocks a point than the signer's max_gas lets its submitCheckpoint carry
         let bound = self.cfg.deposit_blocks_bound();
-        let s = match relayer::plan_submission(self.mn5_rule, &self.chain, &known, &tip_id, &tip_cum_work, &tip_block, &tip_locked, gl, &found, &missing, at, bound) {
+        // C1-a: at most [prover] max_new_headers new blocks a point (a proof bounded in time), unless MN-5 asks more
+        let new_headers = self.cfg.prover.max_new_headers;
+        let s = match relayer::plan_submission_bounded(self.mn5_rule, &self.chain, &known, &tip_id, &tip_cum_work, &tip_block, &tip_locked, gl, &found, &missing, at, bound, new_headers) {
             Ok(s) => s,
             Err(why) => {
                 // WorkRateTooLow: MN-5 since the fork base; the fast cadence takes over (A5-5)
@@ -1186,7 +1190,16 @@ impl Relay {
             }
             return self.submit(gl, anchor_base, tip_id, tip_cum_work, tip_block, tip_locked, l1_now);
         }
-        if due || stalled || fast {
+        // C1-b: while this relayer's chain is more than max_new_headers blocks above the contract's tip, a point as soon as
+        // the last one is accepted, whatever the cadence
+        let catch_up = relayer::catching_up(self.cfg.prover.max_new_headers, self.chain.tip_height(), tip_height);
+        if catch_up != self.catch_up {
+            let (n, at) = (self.cfg.prover.max_new_headers.unwrap_or_default(), self.chain.tip_height());
+            log(&format!("CATCH_UP {}: this relayer's chain is at {at}, the contract's tip at {tip_height} (max_new_headers {n})", if catch_up { "on" } else { "off" }));
+            self.event(json!({"event": "catch_up", "on": catch_up, "chain_tip": at, "bridge_tip": tip_height}));
+            self.catch_up = catch_up;
+        }
+        if due || stalled || fast || catch_up {
             if stalled {
                 self.alert("STALLED", "the contract has stalled (MN-3): a point now");
             }
@@ -1403,6 +1416,9 @@ fn run() -> anyhow::Result<()> {
     let mn5_answer = l1.call(&bridge_hex, &l1::selector("MN5_MAX_ELAPSED()")).map_err(|e| format!("{e:#}"));
     let mn5_rule = relayer::mn5_rule_of(&mn5_answer).map_err(|e| anyhow::anyhow!("the bridge {bridge_hex}: {e}: jg-relay does not start"))?;
     log(mn5_rule.describe());
+    if let Some(n) = cfg.prover.max_new_headers {
+        log(&format!("max_new_headers {n}: at most {n} new blocks a point unless MN-5 asks more (C1-a), a point as soon as the last one is accepted while more are behind (C1-b)"));
+    }
     let archive = Archive::open(&cfg.state_dir.join("archive"))?;
     log(&format!(
         "signer 0x{} ({}), {} checkpoints known, {} bodies archived, {} missing ({} of them unreadable by this build, their bytes kept)",
@@ -1456,6 +1472,7 @@ fn run() -> anyhow::Result<()> {
         alerted_at: HashMap::new(),
         failed_steps: 0,
         caught_up: true,
+        catch_up: false,
         chain_kept: ([0u8; 32], 0),
         cfg,
     };

@@ -483,6 +483,30 @@ pub fn plan_submission(
     l1_at: u64,
     max_deposit_blocks: usize,
 ) -> Result<Submission, NoSubmission> {
+    plan_submission_bounded(rule, chain, known, tip, tip_cum_work_be, bridge_tip_block, bridge_tip_locked_block, gl, found, missing, l1_at, max_deposit_blocks, None)
+}
+
+/// [`plan_submission`] with at most `max_new_headers` new blocks above the parent's tip (C1-a, `[prover]
+/// max_new_headers`): the lowest tip from `parent's tip + max_new_headers` up to the tip [`plan_submission`] plans that
+/// every rule takes (the first one MN-5 takes when it refuses the bound) and from which the rest of the chain up to that
+/// tip passes MN-5 (P2), else the answer of [`plan_submission`] exactly. `None`: [`plan_submission`]. A bounded point is the point [`plan_submission`] plans on the chain cut at its
+/// tip: its proof gives at most that many blocks (its time grows with them), the next points give the rest.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_submission_bounded(
+    rule: Mn5Rule,
+    chain: &Chain,
+    known: &HashMap<[u8; 32], Known>,
+    tip: &[u8; 32],
+    tip_cum_work_be: &[u8; 32],
+    bridge_tip_block: &[u8; 32],
+    bridge_tip_locked_block: &[u8; 32],
+    gl: u64,
+    found: &BTreeMap<u64, Vec<FoundDeposit>>,
+    missing: &[u64],
+    l1_at: u64,
+    max_deposit_blocks: usize,
+    max_new_headers: Option<u64>,
+) -> Result<Submission, NoSubmission> {
     // the parent: the tip, else its nearest ancestor on this chain with our roots
     let mut cursor = *tip;
     let (parent_id, parent, base, omitted) = loop {
@@ -529,67 +553,107 @@ pub fn plan_submission(
             break;
         }
     }
-    let l = chain.locked_height(t).ok_or(NoSubmission::ChainTooShort)?;
-    let fork_depth = parent.cp.height - base;
-    // R4: L never goes back, the tip never goes down; an extension moves L itself
-    if l < parent.cp.locked_height || t < parent.cp.height || (fork_depth == 0 && l == parent.cp.locked_height) {
-        return Err(match first_missing {
-            Some(m) if chain.locked_height(chain.tip_height()).is_some_and(|x| x >= m) => NoSubmission::MissingBody(m),
-            _ if unbounded_t.is_some() => NoSubmission::TooManyDepositBlocks(max_deposit_blocks),
-            _ => NoSubmission::NotAdvancing,
-        });
-    }
-    let fork_depth = u8::try_from(fork_depth).map_err(|_| NoSubmission::NoParentOnThisChain)?;
-    // the parent's tree, then every deposit block of the window ]parent.L ; L] (C1: their heights are public)
-    let deposits = tree_of(found, gl, l, &omitted).0;
-    // F2 (final audit): a child that forks may keep its parent's L (R4 refuses that only to an extension): its
-    // window is empty, never a reversed range (it panics as soon as `found` holds a deposit)
-    let deposit_blocks: Vec<u64> = if l > parent.cp.locked_height {
-        found.range(parent.cp.locked_height + 1..=l).map(|(h, _)| *h).collect()
-    } else {
-        Vec::new()
+    // the point of tip `t`, as the contract judges it (`t` as above: the point of before)
+    let point_at = |t: u64| -> Result<Submission, NoSubmission> {
+        let l = chain.locked_height(t).ok_or(NoSubmission::ChainTooShort)?;
+        let fork_depth = parent.cp.height - base;
+        // R4: L never goes back, the tip never goes down; an extension moves L itself
+        if l < parent.cp.locked_height || t < parent.cp.height || (fork_depth == 0 && l == parent.cp.locked_height) {
+            return Err(match first_missing {
+                Some(m) if chain.locked_height(chain.tip_height()).is_some_and(|x| x >= m) => NoSubmission::MissingBody(m),
+                _ if unbounded_t.is_some() => NoSubmission::TooManyDepositBlocks(max_deposit_blocks),
+                _ => NoSubmission::NotAdvancing,
+            });
+        }
+        let fork_depth = u8::try_from(fork_depth).map_err(|_| NoSubmission::NoParentOnThisChain)?;
+        // the parent's tree, then every deposit block of the window ]parent.L ; L] (C1: their heights are public)
+        let deposits = tree_of(found, gl, l, &omitted).0;
+        // F2 (final audit): a child that forks may keep its parent's L (R4 refuses that only to an extension): its
+        // window is empty, never a reversed range (it panics as soon as `found` holds a deposit)
+        let deposit_blocks: Vec<u64> = if l > parent.cp.locked_height {
+            found.range(parent.cp.locked_height + 1..=l).map(|(h, _)| *h).collect()
+        } else {
+            Vec::new()
+        };
+        let next = honest(chain, gl, t, &deposits).ok_or(NoSubmission::ChainTooShort)?;
+        // R3: strictly heavier than the contract's tip
+        if u256::cmp(&u256::from_be(&next.cum_work), &u256::from_be(tip_cum_work_be)) != std::cmp::Ordering::Greater {
+            return Err(NoSubmission::NotHeavier);
+        }
+        let mut mn = mn_values(chain, base, t).ok_or(NoSubmission::ChainTooShort)?;
+        mn.tip_on_branch = on_new_branch(chain, &parent.cp, fork_depth, t, bridge_tip_block);
+        // N1 (re-audit): the contract restarts its clock only when the branch leaves the tip's locked block
+        mn.locked_on_branch = on_new_branch(chain, &parent.cp, fork_depth, t, bridge_tip_locked_block);
+        // MN-1 (A5-4): a point that does not extend the tip must leave the tip's block behind
+        if (parent_id != *tip || fork_depth != 0) && mn.tip_on_branch {
+            return Err(NoSubmission::MustExtendTip);
+        }
+        if mn.max_timestamp > l1_at + MAX_TS_DRIFT {
+            return Err(NoSubmission::TimestampAhead);
+        }
+        if !mn5_ok(rule, &mn, l1_at) {
+            // T7.7 (A4): an unread body is why when the highest tip the bound alone allows (it locks that body) would pass
+            // MN-5 — the operator's to settle, never a misleading WorkRateTooLow
+            if let Some(m) = first_missing {
+                let free = (t + 1..=chain.tip_height()).rev().find(|u| chain.locked_height(*u).is_some_and(|x| first_over.is_none_or(|o| x < o)));
+                if free.and_then(|u| mn_values(chain, base, u)).is_some_and(|v| mn5_ok(rule, &v, l1_at)) {
+                    return Err(NoSubmission::MissingBody(m));
+                }
+            }
+            // R3-5: the bound is why when the tip the unread bodies alone allow would pass MN-5
+            let bound_is_why = unbounded_t.and_then(|u| mn_values(chain, base, u)).is_some_and(|m| mn5_ok(rule, &m, l1_at));
+            return Err(if bound_is_why { NoSubmission::TooManyDepositBlocks(max_deposit_blocks) } else { NoSubmission::WorkRateTooLow });
+        }
+        Ok(Submission {
+            parent: parent_id,
+            fork_depth,
+            base,
+            next,
+            mn,
+            deposits,
+            bridge_tip_block: *bridge_tip_block,
+            bridge_tip_locked_block: *bridge_tip_locked_block,
+            omitted: omitted.clone(),
+            deposit_blocks,
+        })
     };
-    let next = honest(chain, gl, t, &deposits).ok_or(NoSubmission::ChainTooShort)?;
-    // R3: strictly heavier than the contract's tip
-    if u256::cmp(&u256::from_be(&next.cum_work), &u256::from_be(tip_cum_work_be)) != std::cmp::Ordering::Greater {
-        return Err(NoSubmission::NotHeavier);
-    }
-    let mut mn = mn_values(chain, base, t).ok_or(NoSubmission::ChainTooShort)?;
-    mn.tip_on_branch = on_new_branch(chain, &parent.cp, fork_depth, t, bridge_tip_block);
-    // N1 (re-audit): the contract restarts its clock only when the branch leaves the tip's locked block
-    mn.locked_on_branch = on_new_branch(chain, &parent.cp, fork_depth, t, bridge_tip_locked_block);
-    // MN-1 (A5-4): a point that does not extend the tip must leave the tip's block behind
-    if (parent_id != *tip || fork_depth != 0) && mn.tip_on_branch {
-        return Err(NoSubmission::MustExtendTip);
-    }
-    if mn.max_timestamp > l1_at + MAX_TS_DRIFT {
-        return Err(NoSubmission::TimestampAhead);
-    }
-    if !mn5_ok(rule, &mn, l1_at) {
-        // T7.7 (A4): an unread body is why when the highest tip the bound alone allows (it locks that body) would pass
-        // MN-5 — the operator's to settle, never a misleading WorkRateTooLow
-        if let Some(m) = first_missing {
-            let free = (t + 1..=chain.tip_height()).rev().find(|u| chain.locked_height(*u).is_some_and(|x| first_over.is_none_or(|o| x < o)));
-            if free.and_then(|u| mn_values(chain, base, u)).is_some_and(|v| mn5_ok(rule, &v, l1_at)) {
-                return Err(NoSubmission::MissingBody(m));
+    // C1-a: at most `max_new_headers` new blocks above the parent's tip, unless MN-5 asks more. The rules that may refuse
+    // a tip and take a higher one (R4: L moves; R3: heavier; MN-5: work enough) take every tip above the first they
+    // take: that one is the point. The others only refuse more above (MN-1, MN-4): the point of before, as anything else.
+    // P2 (its audit, 09/12/2026): and the rest of the chain, ]u ; t], passes MN-5 from `u`, the next point's base (an
+    // extension of it, keeping its L): a base placed just before a fall of the difficulty would hold the rest back for
+    // hours, where the point of before takes it whole.
+    if let Some(n) = max_new_headers {
+        let fork_depth = parent.cp.height - base;
+        let takes = |u: u64| {
+            let advances = chain.locked_height(u).is_some_and(|l| l >= parent.cp.locked_height && !(fork_depth == 0 && l == parent.cp.locked_height));
+            let heavier = chain.work_at(u).is_some_and(|w| u256::cmp(&w, &u256::from_be(tip_cum_work_be)) == std::cmp::Ordering::Greater);
+            advances
+                && heavier
+                && u8::try_from(fork_depth).ok().zip(mn_values(chain, base, u)).is_some_and(|(depth, mut mn)| {
+                    mn.locked_on_branch = on_new_branch(chain, &parent.cp, depth, u, bridge_tip_locked_block);
+                    mn5_ok(rule, &mn, l1_at)
+                })
+                && mn_values(chain, u, t).is_some_and(|mut rest| {
+                    rest.locked_on_branch = true;
+                    mn5_ok(rule, &rest, l1_at)
+                })
+        };
+        if let Some(u) = (parent.cp.height.saturating_add(n)..t).find(|u| takes(*u)) {
+            if let Ok(s) = point_at(u) {
+                return Ok(s);
             }
         }
-        // R3-5: the bound is why when the tip the unread bodies alone allow would pass MN-5
-        let bound_is_why = unbounded_t.and_then(|u| mn_values(chain, base, u)).is_some_and(|m| mn5_ok(rule, &m, l1_at));
-        return Err(if bound_is_why { NoSubmission::TooManyDepositBlocks(max_deposit_blocks) } else { NoSubmission::WorkRateTooLow });
     }
-    Ok(Submission {
-        parent: parent_id,
-        fork_depth,
-        base,
-        next,
-        mn,
-        deposits,
-        bridge_tip_block: *bridge_tip_block,
-        bridge_tip_locked_block: *bridge_tip_locked_block,
-        omitted,
-        deposit_blocks,
-    })
+    point_at(t)
+}
+
+/// C1-b (the 41 h outage of 07-08/12/2026): the relayer is catching up while its chain is more than `max_new_headers`
+/// blocks above the contract's tip (`bridge_tip`, its height): a point is started as soon as the last one is accepted,
+/// whatever the cadence (one point a cadence, `max_new_headers` blocks at most each, may never catch up). Never
+/// without the bound.
+pub fn catching_up(max_new_headers: Option<u64>, chain_tip: u64, bridge_tip: u64) -> bool {
+    max_new_headers.is_some_and(|n| chain_tip.saturating_sub(bridge_tip) > n)
 }
 
 // ---------------------------------------------------------------- A5-5: the fast cadence
@@ -1957,6 +2021,13 @@ pub struct ProverConfig {
     /// private rehearsal; the rehearsal may turn it off for synthetic chains.
     #[serde(default = "default_true")]
     pub native_check: bool,
+    /// C1-a (the 41 h outage of 07-08/12/2026): at most this many new blocks above the parent's tip per point, unless
+    /// MN-5 asks more ([`plan_submission_bounded`]): a proof's time grows with the blocks it gives, and one larger than
+    /// `timeout_secs` is given up and asked again larger, for ever. C1-b: while the chain is more than this many blocks
+    /// above the contract's tip, a point is started as soon as the last one is accepted ([`catching_up`]). None (the
+    /// default): no bound, as before.
+    #[serde(default)]
+    pub max_new_headers: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -2097,6 +2168,15 @@ impl RelayConfig {
             prove_ahead
         );
         anyhow::ensure!(prove_ahead < c.cadence_secs, "prove_ahead_secs must stay below the cadence");
+        // C1-b: a bound the chain passes within one cadence would keep the relayer catching up for ever (0 included)
+        if let Some(n) = c.prover.max_new_headers {
+            let block_time = jetsam_chain::consensus::params::BLOCK_TIME_V1_5;
+            anyhow::ensure!(
+                n.saturating_mul(block_time) > c.cadence_secs,
+                "[prover] max_new_headers {n}: {n} blocks of {block_time} s come within the cadence ({} s): a point would be started at every step; raise it, or remove it for no bound",
+                c.cadence_secs
+            );
+        }
         // A-2: a standby point is started at that age; it lands before W_STALL like any other (D-AV3, MN-3)
         if let Some(s) = c.standby_after_secs {
             anyhow::ensure!(s > 0, "standby_after_secs = 0 (remove it for no standby)");
