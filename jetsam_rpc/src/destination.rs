@@ -66,6 +66,11 @@ impl From<jetsam_mempool::destination::DestinationAdmitted> for SubmitDestinatio
                 period: None,
                 n: None,
             },
+            DestinationAdmitted::GameCode => Self {
+                kind: "game_code".into(),
+                period: None,
+                n: None,
+            },
         }
     }
 }
@@ -611,9 +616,10 @@ pub struct DestinationPaymentResponse {
 
 /// The marker a `walletBuildDestinationPayment` carries: 32 bytes (hex) of a
 /// destination object a relay pays for — a committee update (`JTMLCU01`),
-/// a contradiction (`JTMFCT01`) or a revocation (`JTMFRV01`) of the fast lane.
-/// Anything else is refused: the wallet never pays a value-0 output to any
-/// other owner.
+/// a contradiction (`JTMFCT01`) or a revocation (`JTMFRV01`) of the fast lane,
+/// or (v1.7.2 R) a game code (`JTMBGC01`, its zero tail: the marker a valid
+/// block opens). Anything else is refused: the wallet never pays a value-0
+/// output to any other owner.
 pub fn destination_payment_marker(marker: &str) -> Result<Address, String> {
     let bytes = hex::decode(marker.strip_prefix("0x").unwrap_or(marker))
         .map_err(|_| "marker: not hex".to_string())?;
@@ -624,10 +630,14 @@ pub fn destination_payment_marker(marker: &str) -> Result<Address, String> {
     if tag == jetsam_vault_rule::LIGHT_CLIENT_UPDATE_MARKER_TAG
         || tag == jetsam_chain::consensus::destination::fast::FAST_CONTRADICTION_MARKER_TAG
         || tag == jetsam_chain::consensus::destination::fast::FAST_REVOCATION_MARKER_TAG
+        || jetsam_chain::consensus::destination::fast::game_code_marker_implementation(&Address(
+            owner,
+        ))
+        .is_some()
     {
         Ok(Address(owner))
     } else {
-        Err("marker: not a committee update's, a contradiction's or a revocation's".into())
+        Err("marker: not a committee update's, a contradiction's, a revocation's or a game code's".into())
     }
 }
 
@@ -705,6 +715,10 @@ mod fast_lane_tests {
         }
         assert!(destination_payment_marker(&hex::encode([0x4a; 31])).is_err());
         assert!(destination_payment_marker("zz").is_err());
+        // v1.7.2 R: a game code's marker (the implementation, a zero tail).
+        let learned = jetsam_chain::consensus::destination::fast::game_code_marker(&[0x25; 20]);
+        assert_eq!(destination_payment_marker(&hex::encode(learned.0)), Ok(learned));
+        assert!(destination_payment_marker(&hex::encode(tagged(b"JTMBGC01"))).is_err());
     }
 
     #[test]
@@ -780,6 +794,7 @@ mod fast_lane_tests {
             (DestinationAdmitted::FastRelease { n: 1 }, "fast_release"),
             (DestinationAdmitted::FastContradiction { n: 1 }, "fast_contradiction"),
             (DestinationAdmitted::FastRevocation, "fast_revocation"),
+            (DestinationAdmitted::GameCode, "game_code"),
         ] {
             assert_eq!(SubmitDestinationObjectResponse::from(admitted).kind, kind);
         }

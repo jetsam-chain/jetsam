@@ -27,6 +27,10 @@
 //!   read under, and the transaction carrying its `JTMFCT01` marker) and a
 //!   **revocation** (`FastKeyRevocation` with the transaction carrying its
 //!   `JTMFRV01` marker). Unknown kinds while the height is `None`.
+//! * v1.7.2 R: a **game code** (`BaseGameCode` with the finality update it is
+//!   proven under, and the transaction carrying its `JTMBGC01` marker, value
+//!   0): read like the fast lane's kinds; judged by the pins of the next
+//!   block, so refused at admission below v1.7.2's height.
 //!
 //! The pool checks at admission the shapes, the release group against the
 //! vault gate, slots, then — A2-M1, with the committee keys this node holds
@@ -41,17 +45,19 @@
 use std::collections::BTreeMap;
 
 use jetsam_chain::consensus::destination::base_read::{
-    decode_game_proof, decode_output_root_preimage,
+    decode_game_code, decode_game_proof, decode_output_root_preimage,
 };
 use jetsam_chain::consensus::destination::forks::period_of_slot;
 use jetsam_chain::consensus::destination::ssz::{LightClientFinalityUpdate, LightClientUpdate};
 use jetsam_chain::consensus::destination::fast::{
-    fast_marker_kind, fast_release_marker, revocation_marker, FastAttestation, FastContradiction,
-    FastLaneState, FastMarkerKind, FastRevocation,
+    fast_marker_kind, fast_release_marker, game_code_marker, is_game_code_marker,
+    revocation_marker, FastAttestation, FastContradiction, FastLaneState, FastMarkerKind,
+    FastRevocation, MAX_LEARNED_GAME_IMPLS,
 };
 use jetsam_chain::consensus::destination::state::{
     committee_update_marker, verify_committee_update_payload, verify_fast_contradiction,
-    verify_fast_release_intent, verify_fast_revocation, verify_releases_on_base,
+    verify_fast_release_intent, verify_fast_revocation, verify_game_code_intent,
+    verify_releases_on_base,
     verify_releases_on_l1, BaseReleaseObjects, CommitteeKeyCache, CommitteeRef,
     DestinationBlockError, DestinationRules, ReopenedReleases,
 };
@@ -89,6 +95,7 @@ const KIND_RELEASE_OVER_BASE: u8 = 3;
 const KIND_FAST_RELEASE: u8 = 4;
 const KIND_FAST_CONTRADICTION: u8 = 5;
 const KIND_FAST_REVOCATION: u8 = 6;
+const KIND_GAME_CODE: u8 = 7;
 
 /// A committee update with the transaction that pays for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +197,56 @@ impl FastRevocationIntent {
     }
 }
 
+/// v1.7.2 R: a game implementation the fast lane learns, with the finality
+/// update it is proven under and the transaction that carries its marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameCodeIntent {
+    /// The `BaseGameCode` payload.
+    pub payload: Vec<u8>,
+    /// The `LightClientFinalityUpdate` payload it is proven under.
+    pub finality: Vec<u8>,
+    /// Carries its `JTMBGC01` marker (value 0).
+    pub payment: PagedSpendIntent,
+}
+
+impl GameCodeIntent {
+    /// The implementation it teaches.
+    pub fn implementation(&self) -> Option<[u8; 20]> {
+        decode_game_code(&self.payload).ok().map(|p| p.implementation)
+    }
+
+    /// The marker its transaction carries.
+    pub fn marker(&self) -> Option<jetsam_poseidon2b::primitives::Address> {
+        self.implementation().map(|i| game_code_marker(&i))
+    }
+
+    /// Its objects: the finality update, then the `BaseGameCode`.
+    pub fn objects(&self) -> [DestinationObject; 2] {
+        [
+            DestinationObject {
+                kind: DestinationObjectKind::FinalityUpdate,
+                payload: self.finality.clone(),
+            },
+            DestinationObject {
+                kind: DestinationObjectKind::BaseGameCode,
+                payload: self.payload.clone(),
+            },
+        ]
+    }
+}
+
+/// The `JTMBGC01`-tagged outputs of a transaction, with their value.
+fn game_code_outputs(
+    intent: &PagedSpendIntent,
+) -> Vec<(jetsam_poseidon2b::primitives::Address, u64)> {
+    intent
+        .pages
+        .iter()
+        .flat_map(|page| page.body.live_outputs().map(|(_, o)| (o.owner, o.amount)))
+        .filter(|(owner, _)| is_game_code_marker(owner))
+        .collect()
+}
+
 /// The fast lane's markers a transaction's live outputs carry.
 fn fast_markers_of(intent: &PagedSpendIntent) -> Vec<jetsam_poseidon2b::primitives::Address> {
     intent
@@ -283,6 +340,8 @@ pub enum DestinationIntent {
     Release(ReleaseIntent),
     FastContradiction(FastContradictionIntent),
     FastRevocation(FastRevocationIntent),
+    /// v1.7.2 R.
+    GameCode(GameCodeIntent),
 }
 
 /// Why bytes are not a destination intent.
@@ -403,6 +462,12 @@ impl DestinationIntent {
                 out.push(KIND_FAST_REVOCATION);
                 put(&mut out, &r.payload);
                 put(&mut out, &payment(&r.payment)?);
+            }
+            Self::GameCode(g) => {
+                out.push(KIND_GAME_CODE);
+                put(&mut out, &g.payload);
+                put(&mut out, &g.finality);
+                put(&mut out, &payment(&g.payment)?);
             }
         }
         Ok(out)
@@ -527,6 +592,22 @@ impl DestinationIntent {
                     payment,
                 })
             }
+            KIND_GAME_CODE if over_base => {
+                let payload = object_bytes(&mut src)?;
+                decode_game_code(payload).map_err(|_| {
+                    DestinationIntentError::MalformedObject(DestinationObjectKind::BaseGameCode)
+                })?;
+                let finality = object_bytes(&mut src)?;
+                LightClientFinalityUpdate::decode_payload(finality).map_err(|_| {
+                    DestinationIntentError::MalformedObject(DestinationObjectKind::FinalityUpdate)
+                })?;
+                let payment = payment_of(take(&mut src)?)?;
+                Self::GameCode(GameCodeIntent {
+                    payload: payload.to_vec(),
+                    finality: finality.to_vec(),
+                    payment,
+                })
+            }
             other => return Err(DestinationIntentError::UnknownKind(other)),
         };
         if !src.is_empty() {
@@ -542,7 +623,9 @@ impl DestinationIntent {
     /// fast-lane marker (the rest of its shape is the pool's admission); a
     /// contradiction's or a revocation's transaction carries no v1.7 marker
     /// and exactly one fast-lane marker, of its kind (a revocation's opens
-    /// its key; a contradiction's is judged against the branch's record).
+    /// its key; a contradiction's is judged against the branch's record); a
+    /// game code's (v1.7.2 R), no v1.7 nor fast-lane marker and exactly one
+    /// `JTMBGC01`, its implementation's, of value 0.
     fn check_payment_markers(&self) -> Result<(), DestinationIntentError> {
         let markers = |intent: &PagedSpendIntent| -> Vec<jetsam_poseidon2b::primitives::Address> {
             intent
@@ -572,6 +655,11 @@ impl DestinationIntent {
                         fast_markers_of(&r.payment) == [revocation_marker(&rev.key)]
                     })
             }
+            Self::GameCode(g) => {
+                markers(&g.payment).is_empty()
+                    && fast_markers_of(&g.payment).is_empty()
+                    && g.marker().is_some_and(|m| game_code_outputs(&g.payment) == [(m, 0)])
+            }
         };
         if ok {
             Ok(())
@@ -588,6 +676,7 @@ impl DestinationIntent {
             Self::Release(release) => &release.payment,
             Self::FastContradiction(c) => &c.payment,
             Self::FastRevocation(r) => &r.payment,
+            Self::GameCode(g) => &g.payment,
         }
     }
 }
@@ -623,6 +712,8 @@ pub enum DestinationAdmitted {
     FastContradiction { n: u64 },
     /// A revocation of the relay's key.
     FastRevocation,
+    /// v1.7.2 R: a game implementation the fast lane learns.
+    GameCode,
 }
 
 /// What the pool holds: committee updates by the period they bring, releases
@@ -633,6 +724,8 @@ pub struct DestinationPool {
     releases: BTreeMap<u64, ReleaseIntent>,
     contradictions: BTreeMap<u64, FastContradictionIntent>,
     revocation: Option<FastRevocationIntent>,
+    /// v1.7.2 R: one at a time (a learning block carries one).
+    game_code: Option<GameCodeIntent>,
 }
 
 /// Why the pool does not hold an intent it was offered.
@@ -718,6 +811,17 @@ pub fn verify_destination_intent(
         DestinationIntent::FastRevocation(r) => {
             verify_fast_revocation(&r.payload, rules, lane).map(|_| ())
         }
+        // Its marker names the implementation (checked at decoding).
+        DestinationIntent::GameCode(g) => verify_game_code_intent(
+            &g.finality,
+            &g.payload,
+            committees,
+            rules,
+            lane,
+            &CommitteeKeyCache::default(),
+            keys,
+        )
+        .map(|_| ()),
         DestinationIntent::CommitteeUpdate(update) => {
             verify_committee_update_payload(&update.payload, committees, rules, keys).map(|_| ())
         }
@@ -811,12 +915,26 @@ pub fn check_plain_fast_markers(
     if !rules.base_return.active_at(height) {
         return Ok(());
     }
+    // v1.7.2 R: likewise `JTMBGC01`, from the height whose pins learn.
+    let learning = rules
+        .effective_at(height)
+        .base_return
+        .base
+        .game_code_template
+        .is_some();
     for (_, output) in pages.iter().flat_map(|page| page.body.live_outputs()) {
         if fast_marker_kind(&output.owner).is_some() {
             return Err(if output.amount != 0 {
                 DestinationBlockError::FastMarkerCarriesValue
             } else {
                 DestinationBlockError::FastObjectsDoNotMatchMarkers
+            });
+        }
+        if learning && is_game_code_marker(&output.owner) {
+            return Err(if output.amount != 0 {
+                DestinationBlockError::GameCodeMarkerCarriesValue
+            } else {
+                DestinationBlockError::GameCodeObjectsDoNotMatchMarkers
             });
         }
     }
@@ -882,6 +1000,11 @@ impl DestinationPool {
                 self.revocation = Some(r);
                 held
             }
+            DestinationIntent::GameCode(g) => {
+                let held = change(self.game_code.as_ref(), &g);
+                self.game_code = Some(g);
+                held
+            }
         };
         Ok(held)
     }
@@ -896,10 +1019,29 @@ impl DestinationPool {
         self.revocation.as_ref()
     }
 
+    /// v1.7.2 R: the game code held, if any.
+    pub fn game_code(&self) -> Option<&GameCodeIntent> {
+        self.game_code.as_ref()
+    }
+
+    /// v1.7.2 R: forget the game code (a template's block was refused for
+    /// it).
+    pub fn forget_game_code(&mut self) -> usize {
+        usize::from(self.game_code.take().is_some())
+    }
+
     /// Forget the fast lane's intents `lane` makes useless: a revocation of a
-    /// closed key, a contradiction of an `n` without an open record.
+    /// closed key, a contradiction of an `n` without an open record, a game
+    /// code the branch learned already or has no room for.
     pub fn prune_fast(&mut self, lane: &FastLaneState) -> usize {
         let before = self.len();
+        if self.game_code.as_ref().is_some_and(|g| {
+            g.implementation()
+                .map_or(true, |i| lane.learned_game_impls.contains(&i))
+                || lane.learned_game_impls.len() >= MAX_LEARNED_GAME_IMPLS
+        }) {
+            self.game_code = None;
+        }
         if self.revocation.as_ref().is_some_and(|r| {
             FastRevocation::decode_payload(&r.payload).map_or(true, |rev| lane.is_closed(&rev.key))
         }) {
@@ -925,6 +1067,7 @@ impl DestinationPool {
             + self.releases.len()
             + self.contradictions.len()
             + usize::from(self.revocation.is_some())
+            + usize::from(self.game_code.is_some())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -968,6 +1111,9 @@ impl DestinationPool {
         if self.revocation.as_ref().is_some_and(|r| stale(&r.payment)) {
             self.revocation = None;
         }
+        if self.game_code.as_ref().is_some_and(|g| stale(&g.payment)) {
+            self.game_code = None;
+        }
         before - self.len()
     }
 
@@ -999,6 +1145,7 @@ impl DestinationPool {
         self.releases.clear();
         self.contradictions.clear();
         self.revocation = None;
+        self.game_code = None;
     }
 }
 

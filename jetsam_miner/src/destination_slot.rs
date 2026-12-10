@@ -28,6 +28,12 @@
 //! goes first, the releases wait one block); and the mempool's advances and
 //! claim transfers are placed only as the block rule accepts them together
 //! ([`advances_within_rules`]).
+//!
+//! v1.7.2 R (dormant): from the height whose pins learn, a game code the
+//! branch can learn goes alone on the Base side ([`with_game_code`]): its
+//! finality update and its `BaseGameCode`, no release, committee update,
+//! contradiction nor revocation beside it (the block rule's
+//! `GameCodeNotAlone`); those go first, the releases wait one block.
 
 use jetsam_chain::consensus::destination::advance::{release_payee, AdvanceCheck};
 use jetsam_chain::consensus::destination::state::{
@@ -44,7 +50,7 @@ use jetsam_chain::consensus::wire_limits::MAX_DESTINATION_SECTION_BYTES;
 use jetsam_chain::consensus::destination::fast::{fast_marker_kind, FastMarkerKind};
 use jetsam_mempool::destination::{
     check_object_payment_vault, CommitteeUpdateIntent, FastContradictionIntent,
-    FastRevocationIntent, ReleaseIntent,
+    FastRevocationIntent, GameCodeIntent, ReleaseIntent,
 };
 use jetsam_poseidon2b::primitives::Address;
 use jetsam_tx::{PagedSpendIntent, Transaction, TxPage};
@@ -62,6 +68,9 @@ pub struct DestinationOffer {
     pub contradictions: Vec<FastContradictionIntent>,
     /// The cold key's revocation of the relay's key.
     pub revocation: Option<FastRevocationIntent>,
+    /// v1.7.2 R: a game implementation the fast lane learns (alone on the
+    /// Base side).
+    pub game_code: Option<GameCodeIntent>,
 }
 
 impl DestinationOffer {
@@ -70,6 +79,7 @@ impl DestinationOffer {
             && self.releases.is_empty()
             && self.contradictions.is_empty()
             && self.revocation.is_none()
+            && self.game_code.is_none()
     }
 
     /// The section objects the offer makes when all of it is carried: the
@@ -90,6 +100,7 @@ impl DestinationOffer {
             + self.releases.len()
             + self.contradictions.len()
             + usize::from(self.revocation.is_some())
+            + 2 * usize::from(self.game_code.is_some())
     }
 
     /// The transactions the offer brings, committee update first.
@@ -100,6 +111,7 @@ impl DestinationOffer {
             .chain(self.releases.iter().map(|release| &release.payment))
             .chain(self.contradictions.iter().map(|c| &c.payment))
             .chain(self.revocation.iter().map(|r| &r.payment))
+            .chain(self.game_code.iter().map(|g| &g.payment))
     }
 
     /// Their pages as transactions, in [`Self::payments`] order.
@@ -201,6 +213,12 @@ impl DestinationOffer {
                 objects.push(revocation.object());
             }
         }
+        // v1.7.2 R: its finality update and its object, if its marker is there.
+        if let Some(game_code) = &self.game_code {
+            if game_code.marker().is_some_and(|marker| owners.contains(&marker)) {
+                objects.extend(game_code.objects());
+            }
+        }
         DestinationSection { objects }
     }
 
@@ -224,6 +242,7 @@ impl DestinationOffer {
                 .cloned()
                 .collect(),
             revocation: self.revocation.clone().filter(|_| !culprits.revocation),
+            game_code: self.game_code.clone().filter(|_| !culprits.game_code),
         }
     }
 
@@ -393,6 +412,53 @@ pub fn plan_destination_offer_with(
         })
         .collect();
     add_releases(offer, state, rules, height, releases, anchor_ok, budget)
+}
+
+/// v1.7.2 R: `offer` (planned for the block at `height` after a branch in
+/// `state`, `other_objects` already in its section), or instead the game code
+/// `game_code` alone on the Base side when the pins of `height` learn, the
+/// branch has room, its implementation is neither pinned nor learned, its
+/// payment's anchor is minable (`anchor_ok`), and `offer` carries no
+/// committee update, revocation nor contradiction (they go first; the
+/// releases wait one block: the block rule's `GameCodeNotAlone`).
+pub fn with_game_code(
+    offer: DestinationOffer,
+    state: &DestinationState,
+    rules: &DestinationRules,
+    height: u64,
+    game_code: Option<GameCodeIntent>,
+    anchor_ok: &dyn Fn(&[u8; 32]) -> bool,
+    other_objects: usize,
+) -> DestinationOffer {
+    let Some(game_code) = game_code else {
+        return offer;
+    };
+    let base = rules.effective_at(height).base_return.base;
+    let learnable = rules.base_return.active_at(height)
+        && base.game_code_template.is_some()
+        && state.fast.learned_game_impls.len()
+            < jetsam_chain::consensus::destination::fast::MAX_LEARNED_GAME_IMPLS
+        && game_code.implementation().is_some_and(|implementation| {
+            !base.game_impls.contains(&implementation)
+                && !state.fast.learned_game_impls.contains(&implementation)
+        })
+        && anchor_of(&game_code.payment).is_some_and(|a| anchor_ok(&a));
+    if !learnable
+        || offer.committee_update.is_some()
+        || offer.revocation.is_some()
+        || !offer.contradictions.is_empty()
+    {
+        return offer;
+    }
+    let candidate = DestinationOffer {
+        game_code: Some(game_code),
+        ..DestinationOffer::default()
+    };
+    if candidate.fits(MAX_BLOCK_DESTINATION_OBJECTS.saturating_sub(other_objects)) {
+        candidate
+    } else {
+        offer
+    }
 }
 
 /// The committee update of [`plan_destination_offer`]: the one the branch
@@ -660,6 +726,8 @@ pub struct Culprits {
     pub contradictions: Vec<u64>,
     /// The fast lane: whether to forget the revocation.
     pub revocation: bool,
+    /// v1.7.2 R: whether to forget the game code.
+    pub game_code: bool,
 }
 
 /// The objects `error` (from `validate_block_destination` on a block carrying
@@ -719,6 +787,34 @@ pub fn culprits_of(
         revocation: offer.revocation.is_some() && !fast_released,
         ..Culprits::default()
     };
+    // v1.7.2 R: the game code goes alone on the Base side, so whatever the
+    // block refuses of it (its rules, its finality update, its proofs, its
+    // marker) is its own.
+    if offer.game_code.is_some()
+        && matches!(
+            error,
+            DestinationBlockError::GameCodeBeforeActivation
+                | DestinationBlockError::GameCodeNotAlone
+                | DestinationBlockError::GameCodeObjectsDoNotMatchMarkers
+                | DestinationBlockError::GameCodeMarkerInSystemRecord
+                | DestinationBlockError::GameCodeMarkerCarriesValue
+                | DestinationBlockError::GameCodeAlreadyKnown
+                | DestinationBlockError::TooManyLearnedGameImpls
+                | DestinationBlockError::FinalityMissing
+                | DestinationBlockError::LightClient(_)
+                | DestinationBlockError::BridgeAccount(_)
+                | DestinationBlockError::BaseReturn(_)
+                | DestinationBlockError::MalformedObject {
+                    kind: DestinationObjectKind::BaseGameCode
+                        | DestinationObjectKind::FinalityUpdate,
+                }
+        )
+    {
+        return Culprits {
+            game_code: true,
+            ..Culprits::default()
+        };
+    }
     match error {
         DestinationBlockError::NoFastRecord { n }
         | DestinationBlockError::AlreadyContradicted { n }
@@ -840,6 +936,7 @@ impl Culprits {
             }
         }
         self.revocation |= other.revocation;
+        self.game_code |= other.game_code;
     }
 }
 

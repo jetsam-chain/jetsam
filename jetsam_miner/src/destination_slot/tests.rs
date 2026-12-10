@@ -1374,7 +1374,7 @@ mod fast_lane {
         FAST_REVOKE_DST,
     };
     use jetsam_chain::consensus::destination::mpt::keccak256;
-    use jetsam_mempool::destination::{FastContradictionIntent, FastRevocationIntent};
+    use jetsam_mempool::destination::{FastContradictionIntent, FastRevocationIntent, GameCodeIntent};
 
     fn key(label: &str) -> (SecretKey, [u8; 48]) {
         let sk = SecretKey::key_gen(&keccak256(label.as_bytes()), &[]).expect("a test key");
@@ -1736,6 +1736,156 @@ mod fast_lane {
         });
         assert!(without.contradictions.is_empty() && without.revocation.is_none());
         assert_eq!(without.releases.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // v1.7.2 R: the block that teaches the fast lane a game implementation
+    // -----------------------------------------------------------------------
+
+    /// Base mainnet's second implementation (`0x25bc…7f46`).
+    const NEW_IMPL: [u8; 20] = [
+        0x25, 0xbc, 0x6c, 0xc6, 0xb8, 0x73, 0x1d, 0x03, 0x8d, 0x87, 0xc5, 0xca, 0x1c, 0xb7,
+        0x07, 0xf1, 0x6f, 0x92, 0x7f, 0x46,
+    ];
+
+    /// The return over Base armed, its pins learning (v1.7.2's rotation).
+    fn learning_rules() -> DestinationRules {
+        use jetsam_chain::consensus::destination::base_read::{
+            BaseParams, BASE_MAINNET_GAME_CODE_TEMPLATE, BASE_MAINNET_V1_7_0,
+        };
+        let mut rules = base_rules();
+        rules.base_return.base = BaseParams {
+            anchored: true,
+            game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+            ..BASE_MAINNET_V1_7_0
+        };
+        rules
+    }
+
+    /// The intent teaching `implementation`: the real code, nodes that only
+    /// decode, its transaction carrying its marker.
+    pub(super) fn game_code_of(implementation: [u8; 20]) -> GameCodeIntent {
+        use jetsam_chain::consensus::destination::base_read::{
+            encode_game_code, ContractProof, GameCodeProof,
+        };
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        let contract = |slots: usize| ContractProof {
+            account: vec![vec![0xc1; 40]],
+            slots: vec![vec![vec![0xc2; 40]]; slots],
+        };
+        GameCodeIntent {
+            payload: encode_game_code(&GameCodeProof {
+                implementation,
+                code: testdata("game_impl_main_25bc6cc6.bin"),
+                implementation_account: vec![vec![0xc0; 40]],
+                anchor_state_registry: contract(1),
+                dispute_game_factory: contract(2),
+                system_config: contract(1),
+                superchain_config: contract(1),
+            }),
+            finality: finality(),
+            payment: page(PAYER, 5_000, &[(game_code_marker(&implementation), 0), (BOB, 5)], 50_000),
+        }
+    }
+
+    /// The game code goes alone on the Base side (the block rule's
+    /// `GameCodeNotAlone`): its finality update and its object, the releases
+    /// waiting one block; after a committee update, a revocation or
+    /// contradictions, which go first; never below v1.7.2's pins, nor once
+    /// the implementation is pinned or learned, nor past the bound.
+    #[test]
+    fn the_template_offers_a_game_code_alone_on_the_base_side() {
+        let rules = learning_rules();
+        let state = state_at(J + 20);
+        let height = state.tip + 1;
+        let anchor_ok = |anchor: &[u8; 32]| *anchor == ANCHOR;
+        let offer_with = |state: &DestinationState, rules: &DestinationRules, offer: DestinationOffer, intent: GameCodeIntent| {
+            with_game_code(offer, state, rules, height, Some(intent), &anchor_ok, 0)
+        };
+        let releases = plan_destination_offer_with(
+            &state,
+            &rules,
+            height,
+            Vec::new(),
+            vec![base_release(4, 2 * MICRO_PER_JTM, OWNER, 1)],
+            Vec::new(),
+            None,
+            &anchor_ok,
+            0,
+        );
+        assert_eq!(ns(&releases), vec![4]);
+        let offer = offer_with(&state, &rules, releases.clone(), game_code_of(NEW_IMPL));
+        assert_eq!(offer.game_code, Some(game_code_of(NEW_IMPL)));
+        assert!(offer.releases.is_empty(), "the releases wait one block");
+        let section = offer.section_for(&offer.payment_order());
+        assert_eq!(
+            kinds(&section),
+            vec![DestinationObjectKind::FinalityUpdate, DestinationObjectKind::BaseGameCode]
+        );
+        assert_eq!(offer.object_count(), 2);
+        assert_eq!(offer.payment_order().len(), 1);
+        // Its marker not in the block: no object.
+        assert!(offer.section_for(&[]).objects.is_empty());
+        // A revocation goes first.
+        let revoking = DestinationOffer {
+            revocation: Some(revocation()),
+            ..DestinationOffer::default()
+        };
+        assert_eq!(offer_with(&state, &rules, revoking.clone(), game_code_of(NEW_IMPL)), revoking);
+        // Below v1.7.2's pins, or the return not armed: nothing.
+        assert_eq!(offer_with(&state, &base_rules(), releases.clone(), game_code_of(NEW_IMPL)), releases);
+        assert_eq!(offer_with(&state, &super::rules(), DestinationOffer::default(), game_code_of(NEW_IMPL)), DestinationOffer::default());
+        // Pinned, learned, or no room left: nothing.
+        let pinned = rules.base_return.base.game_impls[0];
+        assert_eq!(offer_with(&state, &rules, releases.clone(), game_code_of(pinned)), releases);
+        let mut learned = state.clone();
+        learned.fast.learned_game_impls.push(NEW_IMPL);
+        assert_eq!(offer_with(&learned, &rules, releases.clone(), game_code_of(NEW_IMPL)), releases);
+        let mut full = state.clone();
+        full.fast.learned_game_impls = (1..=8u8).map(|i| [i; 20]).collect();
+        assert_eq!(offer_with(&full, &rules, releases.clone(), game_code_of(NEW_IMPL)), releases);
+        // An anchor the block refuses: it waits.
+        let mut stale = game_code_of(NEW_IMPL);
+        stale.payment.pages[0].body.epoch_anchor = [9u8; 32];
+        assert_eq!(offer_with(&state, &rules, releases.clone(), stale), releases);
+    }
+
+    /// What a refused block blames of a game code: the game code.
+    #[test]
+    fn culprits_of_a_game_code() {
+        let offer = DestinationOffer {
+            game_code: Some(game_code_of(NEW_IMPL)),
+            ..DestinationOffer::default()
+        };
+        let rules = rules().vault;
+        let blamed = Culprits {
+            game_code: true,
+            ..Culprits::default()
+        };
+        for error in [
+            DestinationBlockError::GameCodeAlreadyKnown,
+            DestinationBlockError::TooManyLearnedGameImpls,
+            DestinationBlockError::GameCodeBeforeActivation,
+            DestinationBlockError::GameCodeNotAlone,
+            DestinationBlockError::GameCodeObjectsDoNotMatchMarkers,
+            DestinationBlockError::GameCodeMarkerCarriesValue,
+            DestinationBlockError::MalformedObject {
+                kind: DestinationObjectKind::BaseGameCode,
+            },
+            DestinationBlockError::BridgeAccount(
+                jetsam_chain::consensus::destination::l1_read::L1ReadError::CodeHashMismatch,
+            ),
+        ] {
+            assert_eq!(culprits_of(&error, &offer, &rules), blamed, "{error:?}");
+        }
+        assert!(offer.without(&blamed).is_empty());
+        let (built, culprits) = retry_without_culprits(
+            &offer,
+            &DestinationBlockError::GameCodeAlreadyKnown,
+            &rules,
+            |_| Ok::<_, Option<DestinationBlockError>>(()),
+        );
+        assert_eq!((built, culprits), (None, blamed));
     }
 }
 

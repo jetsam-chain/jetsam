@@ -582,6 +582,7 @@ impl AsyncMempool {
                 DestinationAdmitted::FastContradiction { n: c.n() }
             }
             DestinationIntent::FastRevocation(_) => DestinationAdmitted::FastRevocation,
+            DestinationIntent::GameCode(_) => DestinationAdmitted::GameCode,
         };
         let held = st.destination.hold(intent).map_err(|error| match error {
             HoldError::Full => SubmitError::Full {
@@ -605,7 +606,8 @@ impl AsyncMempool {
                     | DestinationAdmitted::FastRelease { n } => Some(n),
                     DestinationAdmitted::CommitteeUpdate { .. }
                     | DestinationAdmitted::FastContradiction { .. }
-                    | DestinationAdmitted::FastRevocation => None,
+                    | DestinationAdmitted::FastRevocation
+                    | DestinationAdmitted::GameCode => None,
                 },
             });
         }
@@ -632,6 +634,18 @@ impl AsyncMempool {
                 "fast-lane intents forgotten: a template's block was refused for them"
             );
         }
+    }
+
+    /// v1.7.2 R: forget the game code a template's block was refused for.
+    pub async fn forget_game_code(&self) {
+        if self.state.lock().await.destination.forget_game_code() > 0 {
+            tracing::warn!("game-code intent forgotten: a template's block was refused for it");
+        }
+    }
+
+    /// v1.7.2 R: the game code held for the template, if any.
+    pub async fn game_code_candidate(&self) -> Option<crate::destination::GameCodeIntent> {
+        self.state.lock().await.destination.game_code().cloned()
     }
 
     /// Forget the destination intents a template's block was refused for
@@ -1865,7 +1879,8 @@ fn check_destination_admission(
         | DestinationIntent::FastRevocation(crate::destination::FastRevocationIntent {
             payment,
             ..
-        }) => {
+        })
+        | DestinationIntent::GameCode(crate::destination::GameCodeIntent { payment, .. }) => {
             // The fast lane (from the return-over-Base height on): a
             // transaction paying for its object, never from the vault.
             if !st.view.destination_rules.base_return.active_at(next_height) {

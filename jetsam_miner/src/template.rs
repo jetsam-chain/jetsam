@@ -575,9 +575,10 @@ impl TemplateBuilder {
             Some(state) if destination_rules.active_at(child_height) => {
                 let (updates, releases) = self.mempool.destination_candidates().await;
                 let (contradictions, revocation) = self.mempool.fast_candidates().await;
+                let game_code = self.mempool.game_code_candidate().await;
                 let anchor_ok =
                     |anchor: &[u8; 32]| user_epoch_anchors.accepts(*anchor, child_generation);
-                crate::destination_slot::plan_destination_offer_with(
+                let offer = crate::destination_slot::plan_destination_offer_with(
                     state,
                     &destination_rules,
                     child_height,
@@ -585,6 +586,17 @@ impl TemplateBuilder {
                     releases,
                     contradictions,
                     revocation,
+                    &anchor_ok,
+                    0,
+                );
+                // v1.7.2 R: a game code the branch can learn, alone on the
+                // Base side (dormant below v1.7.2's pins).
+                crate::destination_slot::with_game_code(
+                    offer,
+                    state,
+                    &destination_rules,
+                    child_height,
+                    game_code,
                     &anchor_ok,
                     0,
                 )
@@ -970,6 +982,9 @@ impl TemplateBuilder {
             self.mempool
                 .forget_fast_destination(&culprits.contradictions, culprits.revocation)
                 .await;
+            if culprits.game_code {
+                self.mempool.forget_game_code().await;
+            }
         }
         let ((inner, prepared_state_commit), client_slot, destination) = match template_cpu_result {
             Ok(Some(built)) => built,
@@ -1207,7 +1222,7 @@ pub(crate) fn build_with_fallbacks<T>(
 
 /// NO-4, NO-5 (audit 13/11): the block of `txs` with the objects of `offer`
 /// added one at a time — committee update, revocation, contradictions,
-/// releases, in the order the planner made the offer — each kept if the
+/// releases, a game code (v1.7.2 R: alone in its offer), in the order the planner made the offer — each kept if the
 /// block with it is built and accepted. The last block accepted with at
 /// least one object, if any.
 fn payment_by_payment<T>(
@@ -1232,6 +1247,10 @@ fn payment_by_payment<T>(
     for release in &offer.releases {
         let release = release.clone();
         steps.push(Box::new(move |o| o.releases.push(release.clone())));
+    }
+    if let Some(game_code) = &offer.game_code {
+        let game_code = game_code.clone();
+        steps.push(Box::new(move |o| o.game_code = Some(game_code.clone())));
     }
     let mut kept = DestinationOffer::default();
     let mut built = None;
