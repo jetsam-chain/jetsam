@@ -2125,3 +2125,21 @@ fn f6_the_same_loopback_port_twice_is_one_node() {
     let text = relay_toml(&mainnet, 1, "0x1111111111111111111111111111111111111111", cmd).replace("http://127.0.0.1:19721", "http://127.0.0.2:19711");
     assert!(RelayConfig::parse(&text).unwrap_err().to_string().contains("twice"));
 }
+
+/// BODYFIX: while a proof runs, the relayer reads its chain and archives the new bodies every minute off the private
+/// rehearsal (well inside the 8 blocks a node serves a body, ≈ 24 min), every `poll_secs` on it; a prover that answers
+/// at once never calls it.
+#[test]
+fn bodyfix_while_a_proof_runs_the_bodies_are_read_every_minute_off_the_rehearsal() {
+    use jetsam_chain::consensus::params::{BLOCK_TIME_V1_5, RECENT_BLOCK_RETENTION_DEPTH};
+    use std::time::Duration;
+    for p in [crate::Profile::Mainnet, crate::Profile::PublicTestnet, crate::Profile::OtherNetwork] {
+        assert_eq!(while_proving_every(p, 10), Duration::from_secs(60), "{p}");
+    }
+    assert_eq!(while_proving_every(crate::Profile::PrivateRehearsal, 1), Duration::from_secs(1));
+    assert!(4 * WHILE_PROVING_SECS < RECENT_BLOCK_RETENTION_DEPTH * BLOCK_TIME_V1_5);
+    let req = proof_request_for_tests();
+    let mut calls = 0;
+    assert_eq!(MockProver.prove_meanwhile(&req, Duration::ZERO, &mut || calls += 1).unwrap(), crate::checkpoint::mock_proof(&req.public_values).to_vec());
+    assert_eq!(calls, 0);
+}

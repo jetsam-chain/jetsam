@@ -1696,6 +1696,28 @@ pub trait Prover {
     fn prove(&self, req: &ProofRequest) -> anyhow::Result<Vec<u8>>;
     fn prove_claim(&self, req: &ClaimRequest) -> anyhow::Result<Vec<u8>>;
     fn name(&self) -> String;
+    /// BODYFIX: [`Prover::prove`], `meanwhile` called about every `every` while the proof runs (the relayer reads its
+    /// chain and archives the new bodies then: [`while_proving_every`]). A prover that answers at once never calls it.
+    fn prove_meanwhile(&self, req: &ProofRequest, every: std::time::Duration, meanwhile: &mut dyn FnMut()) -> anyhow::Result<Vec<u8>> {
+        let _ = (every, meanwhile);
+        self.prove(req)
+    }
+    /// BODYFIX: [`Prover::prove_claim`], `meanwhile` as for [`Prover::prove_meanwhile`].
+    fn prove_claim_meanwhile(&self, req: &ClaimRequest, every: std::time::Duration, meanwhile: &mut dyn FnMut()) -> anyhow::Result<Vec<u8>> {
+        let _ = (every, meanwhile);
+        self.prove_claim(req)
+    }
+}
+
+/// BODYFIX (the public network, 2026-12-06): a node serves the body of a block for the last 8 blocks only
+/// (`RECENT_BLOCK_RETENTION_DEPTH`, ≈ 24 min), a proof may take longer (`[prover] timeout_secs`): while one runs, the
+/// relayer reads its chain and archives the new bodies every this many seconds.
+pub const WHILE_PROVING_SECS: u64 = 60;
+
+/// BODYFIX: how often the relayer reads its chain and archives the new bodies while a proof runs: every
+/// [`WHILE_PROVING_SECS`], every `poll_secs` on the private rehearsal (its blocks come seconds apart).
+pub fn while_proving_every(profile: crate::Profile, poll_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(if profile.strict() { WHILE_PROVING_SECS } else { poll_secs })
 }
 
 /// TEST ONLY: the simulated proof the private rehearsal's mock verifier accepts. The relayer refuses it
@@ -1799,21 +1821,28 @@ pub struct CommandProver {
 
 impl Prover for CommandProver {
     fn prove(&self, req: &ProofRequest) -> anyhow::Result<Vec<u8>> {
-        self.run(&self.argv, &(self.encode)(req)?, &req.public_values)
+        self.prove_meanwhile(req, std::time::Duration::MAX, &mut || {})
     }
     fn prove_claim(&self, req: &ClaimRequest) -> anyhow::Result<Vec<u8>> {
-        anyhow::ensure!(!self.claim_argv.is_empty(), "no [prover] claim_command: no claim proof from this relayer");
-        self.run(&self.claim_argv, &req.input, &req.public_values)
+        self.prove_claim_meanwhile(req, std::time::Duration::MAX, &mut || {})
     }
     fn name(&self) -> String {
         format!("command {}", self.argv.first().cloned().unwrap_or_default())
+    }
+    fn prove_meanwhile(&self, req: &ProofRequest, every: std::time::Duration, meanwhile: &mut dyn FnMut()) -> anyhow::Result<Vec<u8>> {
+        self.run(&self.argv, &(self.encode)(req)?, &req.public_values, every, meanwhile)
+    }
+    fn prove_claim_meanwhile(&self, req: &ClaimRequest, every: std::time::Duration, meanwhile: &mut dyn FnMut()) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(!self.claim_argv.is_empty(), "no [prover] claim_command: no claim proof from this relayer");
+        self.run(&self.claim_argv, &req.input, &req.public_values, every, meanwhile)
     }
 }
 
 impl CommandProver {
     /// `argv` on `input` (written to `{input}`), the proof read from `{proof}`, the public values it may write
-    /// to `{public_values}` checked against `public_values`.
-    fn run(&self, argv: &[String], input_bytes: &[u8], public_values: &[u8]) -> anyhow::Result<Vec<u8>> {
+    /// to `{public_values}` checked against `public_values`. BODYFIX: `meanwhile` called about every `every` while the
+    /// command runs (the command is never stopped by it; its own failures are its own to log).
+    fn run(&self, argv: &[String], input_bytes: &[u8], public_values: &[u8], every: std::time::Duration, meanwhile: &mut dyn FnMut()) -> anyhow::Result<Vec<u8>> {
         std::fs::create_dir_all(&self.work_dir)?;
         let tag = hex::encode(&crate::keccak256(public_values)[..8]);
         let input = self.work_dir.join(format!("{tag}.input"));
@@ -1834,6 +1863,7 @@ impl CommandProver {
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
         let start = std::time::Instant::now();
+        let mut last = start;
         let status = loop {
             if let Some(s) = child.try_wait()? {
                 break s;
@@ -1843,6 +1873,10 @@ impl CommandProver {
                 let _ = child.kill();
                 let _ = child.wait();
                 anyhow::bail!("prover timed out after {:?}", self.timeout);
+            }
+            if last.elapsed() >= every {
+                meanwhile();
+                last = std::time::Instant::now();
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
