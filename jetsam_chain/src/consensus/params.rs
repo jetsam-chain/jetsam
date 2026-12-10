@@ -675,7 +675,7 @@ pub const V1_7_BASE_RETURN_HEIGHT: Option<u64> = None;
 /// as v1.7.1. Armed, it sits strictly above [`V1_7_BASE_RETURN_HEIGHT`]
 /// (checked at compile time in `base_read`).
 #[cfg(not(feature = "testnet"))]
-pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = None;
+pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = Some(67_680);
 /// The test chain's: chosen at its deployment.
 #[cfg(all(feature = "testnet", not(feature = "rehearsal-v1-7")))]
 pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = None;
