@@ -1875,6 +1875,9 @@ mod fast_lane {
             DestinationBlockError::BridgeAccount(
                 jetsam_chain::consensus::destination::l1_read::L1ReadError::CodeHashMismatch,
             ),
+            // Its L1 root too old for the block (FIXEXT E-1 on a learning block).
+            DestinationBlockError::BaseReadTooOld { l1_time: 1, block_time: 30_000 },
+            DestinationBlockError::L1TimeUnknown,
         ] {
             assert_eq!(culprits_of(&error, &offer, &rules), blamed, "{error:?}");
         }

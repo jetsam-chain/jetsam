@@ -2418,6 +2418,38 @@ fn r_a_block_at_v1_7_2_teaches_the_factorys_new_implementation() {
     assert!(l.check(&learning_block(J2, &l, root, &proof), &parent).is_ok());
 }
 
+/// v1.7.2 R (security review): a learning block reads Base under a recent L1
+/// block, as every other Base read (FIXEXT E-1): an old finalized root would
+/// teach an implementation Base already left.
+#[test]
+fn r_a_learning_block_reads_base_under_an_l1_block_at_most_six_hours_old() {
+    use super::base_return_tests::L1_TIME;
+    use crate::consensus::params::BASE_READ_MAX_AGE_SECONDS;
+    let mut l = learning_lane();
+    l.rules.base_return.fixext_height = Some(J2);
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let (root, proof) = learning_proof(&sepolia_new_code(), SEPOLIA_NEW_IMPL);
+    let at = |timestamp: u64| {
+        let mut b = learning_block(HEIGHT, &learning_lane(), root, &proof);
+        b.header.timestamp = timestamp;
+        b
+    };
+    for timestamp in [L1_TIME + BASE_READ_MAX_AGE_SECONDS, L1_TIME, L1_TIME - 600] {
+        assert!(l.check(&at(timestamp), &parent).is_ok(), "{timestamp}");
+    }
+    let stale = L1_TIME + BASE_READ_MAX_AGE_SECONDS + 1;
+    assert_eq!(
+        l.check(&at(stale), &parent),
+        Err(DestinationBlockError::BaseReadTooOld {
+            l1_time: L1_TIME,
+            block_time: stale,
+        })
+    );
+    // FIXEXT not armed at the height: as before.
+    l.rules.base_return.fixext_height = Some(HEIGHT + 1);
+    assert!(l.check(&at(stale), &parent).is_ok());
+}
+
 #[test]
 fn r_nothing_is_learned_below_v1_7_2() {
     let l = learning_lane();

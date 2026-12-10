@@ -2725,8 +2725,9 @@ pub fn validate_block_destination(
         }
     }
     // FIXEXT E-1: Base read under a recent L1 block (its judgment about the
-    // present, as Base's portal reads it), whatever the lane.
-    if proving && over_base && rules.base_return.fixext_active_at(height) {
+    // present, as Base's portal reads it), whatever the lane; v1.7.2 R: a
+    // learning block too (an old root would teach an implementation Base left).
+    if (proving || game_code.is_some()) && over_base && rules.base_return.fixext_active_at(height) {
         check_base_read_age(finality_update.expect("checked above"), block.header.timestamp)?;
     }
     if over_base {
