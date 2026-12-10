@@ -2125,3 +2125,299 @@ fn f6_the_same_loopback_port_twice_is_one_node() {
     let text = relay_toml(&mainnet, 1, "0x1111111111111111111111111111111111111111", cmd).replace("http://127.0.0.1:19721", "http://127.0.0.2:19711");
     assert!(RelayConfig::parse(&text).unwrap_err().to_string().contains("twice"));
 }
+
+/// BODYFIX: while a proof runs, the relayer reads its chain and archives the new bodies every minute off the private
+/// rehearsal (well inside the 8 blocks a node serves a body, ≈ 24 min), every `poll_secs` on it; a prover that answers
+/// at once never calls it.
+#[test]
+fn bodyfix_while_a_proof_runs_the_bodies_are_read_every_minute_off_the_rehearsal() {
+    use jetsam_chain::consensus::params::{BLOCK_TIME_V1_5, RECENT_BLOCK_RETENTION_DEPTH};
+    use std::time::Duration;
+    for p in [crate::Profile::Mainnet, crate::Profile::PublicTestnet, crate::Profile::OtherNetwork] {
+        assert_eq!(while_proving_every(p, 10), Duration::from_secs(60), "{p}");
+    }
+    assert_eq!(while_proving_every(crate::Profile::PrivateRehearsal, 1), Duration::from_secs(1));
+    assert!(4 * WHILE_PROVING_SECS < RECENT_BLOCK_RETENTION_DEPTH * BLOCK_TIME_V1_5);
+    let req = proof_request_for_tests();
+    let mut calls = 0;
+    assert_eq!(MockProver.prove_meanwhile(&req, Duration::ZERO, &mut || calls += 1).unwrap(), crate::checkpoint::mock_proof(&req.public_values).to_vec());
+    assert_eq!(calls, 0);
+}
+
+// ---------------------------------------------------------------- C1-a, C1-b (the 41 h outage of 07-08/12/2026)
+
+/// C1-a: the bound of the study (`[prover] max_new_headers = 120`, ≈ 39 min of proof on the home RTX 3060).
+const N_MAX: u64 = 120;
+/// The default signer's deposit-blocks bound (R3-5): no limit in these tests.
+const NO_GAS_BOUND: usize = 2_500;
+
+/// [`plan_submission_bounded`] with the contract's tip, its block and its locked block as known.
+#[allow(clippy::too_many_arguments)]
+fn plan_n(
+    rule: Mn5Rule,
+    c: &Chain,
+    known: &HashMap<[u8; 32], Known>,
+    tip: &[u8; 32],
+    found: &BTreeMap<u64, Vec<FoundDeposit>>,
+    missing: &[u64],
+    at: u64,
+    max_deposit_blocks: usize,
+    max_new_headers: Option<u64>,
+) -> Result<Submission, NoSubmission> {
+    let k = &known[tip];
+    plan_submission_bounded(rule, c, known, tip, &k.cp.cum_work, &k.cp.tip_block_id, &k.cp.locked_block_id, GL, found, missing, at, max_deposit_blocks, max_new_headers)
+}
+
+/// The point `s` once the contract took it at `at` (its tree and its list known, as the relayer records its own).
+fn accepted(s: &Submission, c: &Chain, at: u64) -> Known {
+    Known { cp: s.next, parent: s.parent, accepted_at: at, headers: Known::context_from(&s.next, c), ours: true, omitted: Some(s.omitted.clone()), deposit_blocks: Some(s.deposit_blocks.clone()) }
+}
+
+/// C1-a (07-08/12/2026: after 41 h without a point, every point asked for every block since the last one, 798 and
+/// more, a proof longer than the relayer waits, given up, asked again larger): 800 blocks behind, a point gives
+/// `max_new_headers` new blocks, its L moves, and the next points take the rest, `max_new_headers` at a time, up to
+/// the chain's tip.
+#[test]
+fn c1a_800_blocks_behind_a_point_gives_max_new_headers_blocks_and_the_next_ones_the_rest() {
+    let c = testkit::chain(GL + 800, 1);
+    let (gid, g) = genesis_known(&c);
+    let mut known = HashMap::from([(gid, g)]);
+    // 40 h after the parent's block: MN-5 measures 6 h at most (v3-mn5, the deployed bridge's rule)
+    let at = ts(&c, GL + 800) + 60;
+    let none = BTreeMap::new();
+    // without the bound, as before: every block up to the chain's tip
+    let whole = plan_n(Mn5Rule::V3Mn5, &c, &known, &gid, &none, &[], at, NO_GAS_BOUND, None).unwrap();
+    assert_eq!(whole.next.height, GL + 800);
+    // bounded: T = the parent's tip + max_new_headers, L moves (T − 8: equal blocks)
+    let s = plan_n(Mn5Rule::V3Mn5, &c, &known, &gid, &none, &[], at, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+    assert_eq!((s.parent, s.fork_depth, s.base), (gid, 0, GL));
+    assert_eq!((s.next.height, s.next.locked_height), (GL + N_MAX, GL + N_MAX - 8));
+    assert_eq!(s.next, honest(&c, GL, GL + N_MAX, &s.deposits).unwrap(), "the honest values of that tip");
+    assert_eq!(s.mn, Mn { tip_on_branch: true, locked_on_branch: true, ..mn_values(&c, GL, GL + N_MAX).unwrap() });
+    assert!(mn5_ok(Mn5Rule::V3Mn5, &s.mn, at));
+    // the next points, each on the last one accepted, until the chain's tip
+    let mut tips = vec![s.next.height];
+    let (mut tip, mut l) = (s.next.id(), s.next.locked_height);
+    known.insert(tip, accepted(&s, &c, at));
+    while known[&tip].cp.height < c.tip_height() {
+        let s = plan_n(Mn5Rule::V3Mn5, &c, &known, &tip, &none, &[], at, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+        assert_eq!((s.parent, s.fork_depth), (tip, 0));
+        assert!(s.next.locked_height > l, "L moves at every point");
+        assert!(s.next.height - known[&tip].cp.height <= N_MAX);
+        l = s.next.locked_height;
+        tips.push(s.next.height);
+        tip = s.next.id();
+        known.insert(tip, accepted(&s, &c, at));
+    }
+    assert_eq!(tips, vec![130, 250, 370, 490, 610, 730, 810]);
+}
+
+/// C1-a: MN-5 asks the work the base's target produces in the time since the base (`v3-mn5`: 6 h at most, 30 blocks
+/// of the base's work for a point that keeps the tip's locked block). After a fall of the difficulty to a quarter,
+/// the `max_new_headers` blocks carry exactly that: taken. After a fall to an eighth they do not: the tip is raised to
+/// the first one MN-5 takes (240 blocks). Under the rule of before (no cap, 4/10), 40 h after the base: 321 blocks.
+#[test]
+fn c1a_when_mn5_refuses_the_bounded_tip_the_tip_is_raised_to_the_first_one_it_takes() {
+    for (rule, bits, first) in [(Mn5Rule::V3Mn5, 18u32, GL + N_MAX), (Mn5Rule::V3Mn5, 17, GL + 240), (Mn5Rule::V3Tn1, 20, GL + 321)] {
+        let mut c = testkit::chain(GL, 1);
+        testkit::extend(&mut c, 800, 1, bits);
+        let (gid, g) = genesis_known(&c);
+        let known = HashMap::from([(gid, g)]);
+        let at = ts(&c, GL + 800) + 60;
+        let s = plan_n(rule, &c, &known, &gid, &BTreeMap::new(), &[], at, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+        assert_eq!(s.next.height, first, "{rule:?}, difficulty 2^{bits}");
+        assert!(mn5_ok(rule, &s.mn, at));
+        // the first: one block less fails MN-5
+        let below = Mn { locked_on_branch: true, ..mn_values(&c, GL, first - 1).unwrap() };
+        assert!(!mn5_ok(rule, &below, at), "{rule:?}, difficulty 2^{bits}: {} is not the first tip MN-5 takes", first);
+    }
+}
+
+/// C1-a: a bounded point lists every deposit block of its window `]parent.L ; L]` and none above it (the next point
+/// lists those), its tree holding every deposit up to its L.
+#[test]
+fn c1a_a_bounded_point_lists_every_deposit_block_of_its_window() {
+    let c = testkit::chain(GL + 800, 1);
+    let (gid, g) = genesis_known(&c);
+    let mut known = HashMap::from([(gid, g)]);
+    let at = ts(&c, GL + 800) + 60;
+    let found = found_of(&[dep(50, 1, JTM), dep(100, 2, 2 * JTM), dep(100, 3, 3 * JTM), dep(122, 4, JTM), dep(123, 5, JTM), dep(200, 6, JTM), dep(700, 7, JTM)]);
+    let s = plan_n(Mn5Rule::V3Mn5, &c, &known, &gid, &found, &[], at, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+    assert_eq!((s.next.locked_height, s.deposit_blocks.clone()), (122, vec![50, 100, 122]));
+    assert_eq!((s.deposits.len() as u64, s.next.deposit_count), (4, 4));
+    assert_eq!(s.deposits, tree_of(&found, GL, 122, &[]).0);
+    known.insert(s.next.id(), accepted(&s, &c, at));
+    let s2 = plan_n(Mn5Rule::V3Mn5, &c, &known, &s.next.id(), &found, &[], at, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+    assert_eq!((s2.next.locked_height, s2.deposit_blocks.clone(), s2.next.deposit_count), (242, vec![123, 200], 6));
+}
+
+/// C1-a with the unread bodies and the deposit blocks' bound (R3-5): the bounded tip is never above the tip they allow
+/// (an unread body inside the window lowers it as before; one above the window does not stop the catch-up), and where
+/// no point is possible, the answer is the one of before.
+#[test]
+fn c1a_unread_bodies_and_the_deposit_blocks_bound_still_lower_the_bounded_tip() {
+    let c = testkit::chain(GL + 800, 1);
+    let (gid, g) = genesis_known(&c);
+    let known = HashMap::from([(gid, g)]);
+    let at = ts(&c, GL + 800) + 60;
+    let none = BTreeMap::new();
+    let p = |found: &BTreeMap<u64, Vec<FoundDeposit>>, missing: &[u64], gas: usize, n: Option<u64>| plan_n(Mn5Rule::V3Mn5, &c, &known, &gid, found, missing, at, gas, n);
+    // an unread body above the window: the catch-up goes on below it
+    assert_eq!(p(&none, &[400], NO_GAS_BOUND, Some(N_MAX)).unwrap().next.height, GL + N_MAX);
+    assert_eq!(p(&none, &[400], NO_GAS_BOUND, None).unwrap().next.locked_height, 399, "without the bound: the highest L below it");
+    // inside the window: lowered under it, as without the bound
+    let s = p(&none, &[100], NO_GAS_BOUND, Some(N_MAX)).unwrap();
+    assert_eq!((s.next.height, s.next.locked_height), (107, 99));
+    assert_eq!(Ok(s), p(&none, &[100], NO_GAS_BOUND, None));
+    // right above the parent's L: no point, MissingBody, with or without the bound
+    assert_eq!(p(&none, &[GL + 1], NO_GAS_BOUND, Some(N_MAX)), Err(NoSubmission::MissingBody(GL + 1)));
+    assert_eq!(p(&none, &[GL + 1], NO_GAS_BOUND, None), Err(NoSubmission::MissingBody(GL + 1)));
+    // R3-5, a deposit in every block: 50 a point is the lower bound (L 60, T 68), as without max_new_headers
+    let every = found_of(&(GL + 1..=GL + 800).map(|h| dep(h, h as u8, JTM)).collect::<Vec<_>>());
+    let s = p(&every, &[], 50, Some(N_MAX)).unwrap();
+    assert_eq!((s.next.height, s.next.locked_height, s.deposit_blocks.clone()), (68, 60, (11..=60).collect::<Vec<u64>>()));
+    assert_eq!(Ok(s), p(&every, &[], 50, None));
+    // 200 a point: the bounded tip's window (112 deposit blocks) is within it
+    let s = p(&every, &[], 200, Some(N_MAX)).unwrap();
+    assert_eq!((s.next.height, s.deposit_blocks.clone()), (GL + N_MAX, (11..=122).collect::<Vec<u64>>()));
+    // five a point: T 23 fails MN-5 (13 blocks, 30 asked), the tip the unread bodies alone allow passes it: said so
+    assert_eq!(p(&every, &[], 5, Some(N_MAX)), Err(NoSubmission::TooManyDepositBlocks(5)));
+    assert_eq!(p(&every, &[], 5, None), Err(NoSubmission::TooManyDepositBlocks(5)));
+    // none at all within the bound (0)
+    assert_eq!(p(&every, &[], 0, Some(N_MAX)), Err(NoSubmission::TooManyDepositBlocks(0)));
+    assert_eq!(p(&every, &[], 0, None), Err(NoSubmission::TooManyDepositBlocks(0)));
+}
+
+/// C1-a: raising the tip for MN-5 never goes past an unread body. After a fall of the difficulty to an eighth (MN-5
+/// takes 250 first) with the body of 200 unread, no point below it passes MN-5 and the chain alone would: MissingBody,
+/// as without the bound (the operator's to settle), never a point that locks the unread body.
+#[test]
+fn c1a_the_tip_raised_for_mn5_never_locks_an_unread_body() {
+    let mut c = testkit::chain(GL, 1);
+    testkit::extend(&mut c, 800, 1, 17);
+    let (gid, g) = genesis_known(&c);
+    let known = HashMap::from([(gid, g)]);
+    let at = ts(&c, GL + 800) + 60;
+    let p = |missing: &[u64], n: Option<u64>| plan_n(Mn5Rule::V3Mn5, &c, &known, &gid, &BTreeMap::new(), missing, at, NO_GAS_BOUND, n);
+    assert_eq!(p(&[200], Some(N_MAX)), Err(NoSubmission::MissingBody(200)));
+    assert_eq!(p(&[200], None), Err(NoSubmission::MissingBody(200)));
+    assert_eq!(p(&[], Some(N_MAX)).unwrap().next.height, 250, "once read");
+}
+
+/// C1-a: the bound counts from the parent's tip (the nearest ancestor of the contract's tip on this chain with this
+/// relayer's roots), never from the contract's tip.
+#[test]
+fn c1a_the_bound_counts_from_the_parents_tip() {
+    let c = testkit::chain(GL + 800, 1);
+    let (gid, g) = genesis_known(&c);
+    let (aid, a) = known_at(&c, 30, gid, &[], 100);
+    // another relayer's child of A on a branch that left this chain at 32 (its L, 34, is not on it)
+    let cb = fork_of(&c, 32, 10, 9);
+    let bcp = honest(&cb, GL, 42, &[]).unwrap();
+    let b = Known { cp: bcp, parent: aid, accepted_at: 200, headers: Known::context_from(&bcp, &c), ours: false, omitted: None, deposit_blocks: None };
+    let known = HashMap::from([(gid, g), (aid, a), (bcp.id(), b)]);
+    let at = ts(&c, GL + 800) + 60;
+    let s = plan_n(Mn5Rule::V3Mn5, &c, &known, &bcp.id(), &BTreeMap::new(), &[], at, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+    assert_eq!((s.parent, s.fork_depth, s.base), (aid, 0, 30));
+    assert_eq!(s.next.height, 30 + N_MAX);
+    assert!(!s.mn.tip_on_branch && !s.mn.locked_on_branch, "a switch: the tip's block and its L are not on this chain");
+}
+
+/// C1-a: without `max_new_headers`, or when the chain is within it, the plan is the one of before, exactly; with it,
+/// a bounded point is exactly the point the relayer of before plans on the chain cut at its tip, never above the one
+/// of before (or below newest blocks MN-4 refuses, dated ahead of the L1 clock), and where there is none the answer is
+/// the one of before.
+#[test]
+fn c1a_a_bounded_point_is_the_one_of_before_on_the_chain_cut_at_its_tip() {
+    let mut c = testkit::chain(GL, 1);
+    testkit::extend(&mut c, 300, 1, 20);
+    testkit::extend(&mut c, 300, 1, 17);
+    let (gid, g) = genesis_known(&c);
+    let known = HashMap::from([(gid, g.clone())]);
+    let found = found_of(&[dep(50, 1, JTM), dep(300, 2, JTM), dep(450, 3, JTM)]);
+    let mut planned = 0;
+    for rule in [Mn5Rule::V3Mn5, Mn5Rule::V3Tn1] {
+        for at in [ts(&c, 610) + 60, ts(&c, GL) + 1_000, ts(&c, GL) + 13_000, ts(&c, 400)] {
+            for missing in [vec![], vec![200], vec![GL + 1], vec![500]] {
+                for gas in [NO_GAS_BOUND, 1, 0] {
+                    let before = |chain: &Chain| plan_submission(rule, chain, &known, &gid, &g.cp.cum_work, &g.cp.tip_block_id, &g.cp.locked_block_id, GL, &found, &missing, at, gas);
+                    let was = before(&c);
+                    for n in [600, 601, 10_000] {
+                        assert_eq!(plan_n(rule, &c, &known, &gid, &found, &missing, at, gas, Some(n)), was, "within the bound: as before");
+                    }
+                    for n in [1, 8, 9, 50, N_MAX, 333] {
+                        match plan_n(rule, &c, &known, &gid, &found, &missing, at, gas, Some(n)) {
+                            Ok(s) => {
+                                let mut cut = c.clone();
+                                cut.truncate_above(s.next.height);
+                                assert_eq!(before(&cut), Ok(s.clone()), "{rule:?} at {at} missing {missing:?} gas {gas} n {n}");
+                                match &was {
+                                    Ok(w) => assert!(s.next.height <= w.next.height),
+                                    // MN-4 refuses the newest blocks of the chain, dated ahead of the L1 clock: not those
+                                    // of a bounded point below them
+                                    Err(e) => assert_eq!((e, s.mn.max_timestamp <= at + MAX_TS_DRIFT), (&NoSubmission::TimestampAhead, true)),
+                                }
+                                planned += 1;
+                            }
+                            Err(e) => assert_eq!(Err(e), was, "{rule:?} at {at} missing {missing:?} gas {gas} n {n}: no bounded point, the answer of before"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(planned > 100, "{planned} bounded points");
+}
+
+/// C1-a: `[prover] max_new_headers` is optional (absent: no bound, as before); 0, or a bound the chain passes within
+/// one cadence (C1-b would plan at every step), is refused at start.
+#[test]
+fn c1a_max_new_headers_is_optional_and_never_below_one_cadence_of_blocks() {
+    let mainnet = hex::encode(crate::MAINNET_NETWORK);
+    let bridge = "0x1111111111111111111111111111111111111111";
+    let cmd = "[prover]\nmode = \"command\"\ncommand = [\"/bin/prove\", \"{input}\", \"{proof}\"]\n";
+    let parse = |extra: &str| RelayConfig::parse(&relay_toml(&mainnet, 1, bridge, extra));
+    assert_eq!(parse(cmd).unwrap().prover.max_new_headers, None);
+    assert_eq!(parse(&format!("cadence_secs = 5400\n{cmd}timeout_secs = 5400\nprove_ahead_secs = 3900\nmax_new_headers = 120\n")).unwrap().prover.max_new_headers, Some(120));
+    let e = |extra: &str| parse(extra).unwrap_err().to_string();
+    assert!(e(&format!("{cmd}max_new_headers = 0\n")).contains("max_new_headers"));
+    // the default cadence, 6 600 s: 36 blocks of 180 s pass within it, 37 do not
+    assert!(e(&format!("{cmd}max_new_headers = 36\n")).contains("max_new_headers"));
+    assert_eq!(parse(&format!("{cmd}max_new_headers = 37\n")).unwrap().prover.max_new_headers, Some(37));
+    assert!(e(&format!("{cmd}max_new_headrs = 120\n")).contains("unknown field"), "deny_unknown_fields");
+}
+
+/// C1-b: catching up while the chain is more than `max_new_headers` blocks above the contract's tip, never without the
+/// bound.
+#[test]
+fn c1b_catching_up_while_the_chain_is_more_than_max_new_headers_above_the_contracts_tip() {
+    assert!(catching_up(Some(N_MAX), 810, 10));
+    assert!(catching_up(Some(N_MAX), 131, 10));
+    assert!(!catching_up(Some(N_MAX), 130, 10), "exactly max_new_headers: one point takes them all");
+    assert!(!catching_up(Some(N_MAX), 10, 10));
+    assert!(!catching_up(Some(N_MAX), 5, 10), "the contract's tip above this relayer's chain");
+    assert!(!catching_up(None, 810, 10), "no bound: the cadence of before");
+}
+
+/// C1-a, P2 of its audit (09/12/2026): a bounded point never leaves a base the rest of the chain cannot pass MN-5 from.
+/// 120 blocks, then 100 at an eighth of the difficulty (the hashrate gone, ASERT followed): from the last heavy block as
+/// its base, the next point would need 25 of its blocks' work at that L1 time (30 at the 6 h cap), 200 to 240 light
+/// blocks, 7 h of chain more; the point of before takes the 220 blocks whole. The tip is raised to 131, the first light
+/// block, from which the rest passes: the next point, a proof later, takes it.
+#[test]
+fn c1a_a_bounded_point_never_leaves_a_base_the_rest_cannot_pass_mn5_from() {
+    let mut c = testkit::chain(GL, 1);
+    testkit::extend(&mut c, 120, 1, 20);
+    testkit::extend(&mut c, 100, 1, 17);
+    let (gid, g) = genesis_known(&c);
+    let mut known = HashMap::from([(gid, g)]);
+    let at = ts(&c, GL + 220) + 60;
+    let none = BTreeMap::new();
+    let rest = |base: u64| mn5_ok(Mn5Rule::V3Mn5, &Mn { locked_on_branch: true, ..mn_values(&c, base, GL + 220).unwrap() }, at);
+    assert!(!rest(GL + N_MAX) && rest(GL + N_MAX + 1), "from the last heavy block the rest fails MN-5, from the first light one it passes");
+    let s = plan_n(Mn5Rule::V3Mn5, &c, &known, &gid, &none, &[], at, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+    assert_eq!(s.next.height, GL + N_MAX + 1, "the first light block, never the last heavy one");
+    known.insert(s.next.id(), accepted(&s, &c, at));
+    let next = plan_n(Mn5Rule::V3Mn5, &c, &known, &s.next.id(), &none, &[], at + 2_400, NO_GAS_BOUND, Some(N_MAX)).unwrap();
+    assert_eq!(next.next.height, GL + 220, "the rest, a proof later");
+}

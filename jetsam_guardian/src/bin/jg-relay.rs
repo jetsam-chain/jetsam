@@ -13,6 +13,7 @@
 //!   RELFIX2 (D171): a body a source served for the block (its header checked) that this build cannot read is
 //!   UNREADABLE, blocking alike: its bytes kept (`<state_dir>/archive/unreadable/`), read again at every start and
 //!   every retry with this build's rules (an upgraded jg-relay reads them, the nodes may have pruned them);
+//!   BODYFIX: read the same way while a proof runs (a point's or a claim's), every minute (`relayer::while_proving_every`);
 //! * every checkpoint the contract accepted (`CheckpointAccepted`: anyone may submit), with its context
 //!   when it is on this chain;
 //! * a point every `cadence_secs` (D-AV3), started `prove_ahead_secs` early (A5-6, 900 s by default), at
@@ -43,6 +44,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -155,7 +157,10 @@ struct Relay {
     chain: Chain,
     archive: Archive,
     state: State,
-    prover: Box<dyn Prover>,
+    /// BODYFIX: shared, so that the relayer reads its chain and archives the new bodies while it proves.
+    prover: Rc<dyn Prover>,
+    /// BODYFIX: how often it does, while a proof runs (`relayer::while_proving_every`).
+    while_proving_every: Duration,
     events: PathBuf,
     /// N2: (deposit blocks read, points known) at the last rebuild of the trees: rebuilt again only when
     /// one of them changed (C1: a rebuild from a point's list is one root per point not rebuilt yet).
@@ -182,6 +187,8 @@ struct Relay {
     failed_steps: u32,
     /// E-1 (c): the last sync read every header its nodes announced (none left past MAX_HEADERS_PER_STEP).
     caught_up: bool,
+    /// C1-b: catching up at the last step (`relayer::catching_up`; said when it changes).
+    catch_up: bool,
     /// M-13: the tip id and host time of the chain last kept in `<state_dir>/chain.bin`.
     chain_kept: ([u8; 32], u64),
 }
@@ -563,6 +570,20 @@ impl Relay {
         }
     }
 
+    /// BODYFIX (the public network, 2026-12-06: 64145, 64148, 64172): while a proof runs, the chain and the bodies read
+    /// as every step reads them (`sync`, then `read_bodies`: the same sources and checks, MISSING and its alert as
+    /// before), and the archive index kept. A node serves a body 8 blocks only (≈ 24 min), less than a proof may take:
+    /// the bodies of the blocks that came meanwhile were lost before. A failure is logged, the proof goes on.
+    fn while_proving(&mut self) {
+        match self.sync() {
+            Ok(_) => self.read_bodies(),
+            Err(e) => log(&format!("while proving: {e:#}")),
+        }
+        if let Err(e) = self.archive.save() {
+            log(&format!("ARCHIVE INDEX NOT SAVED: {e:#}"));
+        }
+    }
+
     /// `CheckpointAccepted` since the last read: every checkpoint anyone submitted, its id recomputed; up to
     /// `l1_confirmations` blocks below the L1's latest (A5-9: a short L1 reorganization never makes the relayer
     /// learn a point that is gone). E-1: never up to a block the endpoint does not serve itself, and a window whose
@@ -924,7 +945,9 @@ impl Relay {
                 return Ok(());
             }
         }
-        let proof = match self.prover.prove_claim(&req) {
+        // BODYFIX: the chain and the new bodies read meanwhile
+        let (prover, every) = (Rc::clone(&self.prover), self.while_proving_every);
+        let proof = match prover.prove_claim_meanwhile(&req, every, &mut || self.while_proving()) {
             Ok(p) => p,
             Err(e) => {
                 log(&format!("ALERT claim-direct {h} {tx} waits: {e:#}"));
@@ -960,7 +983,9 @@ impl Relay {
         let at = relayer::mn5_planned_at(l1_now, self.cfg.prover.timeout_secs, self.state.proof_secs);
         // R3-5: no more deposit blocks a point than the signer's max_gas lets its submitCheckpoint carry
         let bound = self.cfg.deposit_blocks_bound();
-        let s = match relayer::plan_submission(self.mn5_rule, &self.chain, &known, &tip_id, &tip_cum_work, &tip_block, &tip_locked, gl, &found, &missing, at, bound) {
+        // C1-a: at most [prover] max_new_headers new blocks a point (a proof bounded in time), unless MN-5 asks more
+        let new_headers = self.cfg.prover.max_new_headers;
+        let s = match relayer::plan_submission_bounded(self.mn5_rule, &self.chain, &known, &tip_id, &tip_cum_work, &tip_block, &tip_locked, gl, &found, &missing, at, bound, new_headers) {
             Ok(s) => s,
             Err(why) => {
                 // WorkRateTooLow: MN-5 since the fork base; the fast cadence takes over (A5-5)
@@ -1021,8 +1046,12 @@ impl Relay {
             // the program itself, natively: no proof is asked for a transition it refuses or commits otherwise
             relayer::check_native(&req)?;
         }
+        // BODYFIX: its context as the chain it is planned on holds it (that chain is read on while the proof runs)
+        let headers = Known::context_from(&s.next, &self.chain);
         let started = std::time::Instant::now();
-        let proof = self.prover.prove(&req)?;
+        // BODYFIX: the chain and the new bodies read meanwhile
+        let (prover, every) = (Rc::clone(&self.prover), self.while_proving_every);
+        let proof = prover.prove_meanwhile(&req, every, &mut || self.while_proving())?;
         let proving = started.elapsed().as_secs();
         self.state.proof_secs = Some(planned.elapsed().as_secs());
         // A5-4, N1: the proof names the tip it was made against (its block and its locked block); another
@@ -1068,7 +1097,7 @@ impl Relay {
                 cp: s.next,
                 parent: s.parent,
                 accepted_at: r.block_timestamp,
-                headers: Known::context_from(&s.next, &self.chain),
+                headers,
                 ours: true,
                 omitted: Some(s.omitted.clone()),
                 deposit_blocks: Some(s.deposit_blocks.clone()),
@@ -1161,7 +1190,16 @@ impl Relay {
             }
             return self.submit(gl, anchor_base, tip_id, tip_cum_work, tip_block, tip_locked, l1_now);
         }
-        if due || stalled || fast {
+        // C1-b: while this relayer's chain is more than max_new_headers blocks above the contract's tip, a point as soon as
+        // the last one is accepted, whatever the cadence
+        let catch_up = relayer::catching_up(self.cfg.prover.max_new_headers, self.chain.tip_height(), tip_height);
+        if catch_up != self.catch_up {
+            let (n, at) = (self.cfg.prover.max_new_headers.unwrap_or_default(), self.chain.tip_height());
+            log(&format!("CATCH_UP {}: this relayer's chain is at {at}, the contract's tip at {tip_height} (max_new_headers {n})", if catch_up { "on" } else { "off" }));
+            self.event(json!({"event": "catch_up", "on": catch_up, "chain_tip": at, "bridge_tip": tip_height}));
+            self.catch_up = catch_up;
+        }
+        if due || stalled || fast || catch_up {
             if stalled {
                 self.alert("STALLED", "the contract has stalled (MN-3): a point now");
             }
@@ -1361,10 +1399,10 @@ fn run() -> anyhow::Result<()> {
         genesis.get_or_insert(g);
         nodes.push(c);
     }
-    let prover: Box<dyn Prover> = match cfg.prover.mode.as_str() {
-        "mock" => Box::new(MockProver),
-        "signed-test" => Box::new(signed_test_prover(&cfg, &l1, &tx)?),
-        _ => Box::new(CommandProver {
+    let prover: Rc<dyn Prover> = match cfg.prover.mode.as_str() {
+        "mock" => Rc::new(MockProver),
+        "signed-test" => Rc::new(signed_test_prover(&cfg, &l1, &tx)?),
+        _ => Rc::new(CommandProver {
             argv: cfg.prover.command.clone(),
             claim_argv: cfg.prover.claim_command.clone(),
             work_dir: cfg.state_dir.join("proofs"),
@@ -1378,6 +1416,9 @@ fn run() -> anyhow::Result<()> {
     let mn5_answer = l1.call(&bridge_hex, &l1::selector("MN5_MAX_ELAPSED()")).map_err(|e| format!("{e:#}"));
     let mn5_rule = relayer::mn5_rule_of(&mn5_answer).map_err(|e| anyhow::anyhow!("the bridge {bridge_hex}: {e}: jg-relay does not start"))?;
     log(mn5_rule.describe());
+    if let Some(n) = cfg.prover.max_new_headers {
+        log(&format!("max_new_headers {n}: at most {n} new blocks a point unless MN-5 asks more (C1-a), a point as soon as the last one is accepted while more are behind (C1-b)"));
+    }
     let archive = Archive::open(&cfg.state_dir.join("archive"))?;
     log(&format!(
         "signer 0x{} ({}), {} checkpoints known, {} bodies archived, {} missing ({} of them unreadable by this build, their bytes kept)",
@@ -1417,6 +1458,7 @@ fn run() -> anyhow::Result<()> {
         archive,
         state,
         prover,
+        while_proving_every: relayer::while_proving_every(profile, cfg.poll_secs),
         events,
         trees_at: None,
         read_to_time: 0,
@@ -1430,6 +1472,7 @@ fn run() -> anyhow::Result<()> {
         alerted_at: HashMap::new(),
         failed_steps: 0,
         caught_up: true,
+        catch_up: false,
         chain_kept: ([0u8; 32], 0),
         cfg,
     };

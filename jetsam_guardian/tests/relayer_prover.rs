@@ -99,6 +99,44 @@ fn a_proof_of_other_public_values_a_failure_an_empty_proof_or_a_timeout_is_no_pr
     assert!(!marker.exists(), "the timed-out prover was killed");
 }
 
+/// BODYFIX: while the command runs, `meanwhile` is called about every `every` (`jg-relay` reads its chain and archives
+/// the new bodies then), for a point's proof and for a claim's; the proof is the command's as before, and a command
+/// past its timeout is still killed at its timeout.
+#[test]
+fn bodyfix_meanwhile_is_called_about_every_interval_while_the_command_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = script(dir.path(), "slow2", "sleep 2; printf PROOF > \"$2\"");
+    let mut calls = 0;
+    let p = prover(dir.path(), slow.clone(), Duration::from_secs(30));
+    let proof = p.prove_meanwhile(&request(), Duration::from_millis(300), &mut || calls += 1).unwrap();
+    assert_eq!(proof, b"PROOF");
+    assert!((3..=8).contains(&calls), "about every 300 ms of a 2 s proof: {calls} calls");
+    // a claim's proof, the same way
+    let mut p = prover(dir.path(), "/nonexistent".into(), Duration::from_secs(30));
+    p.claim_argv = vec![slow, "{input}".into(), "{proof}".into(), "{public_values}".into()];
+    let deposit = jetsam_guardian::fill::FoundDeposit { height: 1, group: 0, block_id: [1; 32], txid: [2; 32], recipient: [3; 20], amount: 4, block_ts: 5 };
+    let claim = jetsam_guardian::relayer::ClaimRequest { deposit, tx_root: [6; 32], input: b"CLAIM".to_vec(), public_values: vec![7; 192] };
+    let mut claim_calls = 0;
+    assert_eq!(p.prove_claim_meanwhile(&claim, Duration::from_millis(300), &mut || claim_calls += 1).unwrap(), b"PROOF");
+    assert!((3..=8).contains(&claim_calls), "{claim_calls} calls");
+    // a slow `meanwhile` does not hold a timed-out command: killed, no proof
+    let marker = dir.path().join("still-ran");
+    let late = script(dir.path(), "late", &format!("sleep 4; touch {}", marker.display()));
+    let start = std::time::Instant::now();
+    let mut late_calls = 0;
+    let e = prover(dir.path(), late, Duration::from_secs(1))
+        .prove_meanwhile(&request(), Duration::from_millis(100), &mut || {
+            late_calls += 1;
+            std::thread::sleep(Duration::from_millis(300));
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("timed out"), "{e}");
+    assert!(late_calls >= 1 && start.elapsed() < Duration::from_secs(3), "{late_calls} calls, {:?}", start.elapsed());
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!marker.exists(), "the timed-out prover was killed");
+}
+
 #[test]
 fn arguments_are_substituted_never_interpreted_by_a_shell() {
     let dir = tempfile::tempdir().unwrap();
