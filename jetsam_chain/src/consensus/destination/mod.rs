@@ -69,6 +69,7 @@ const TAG_OUTPUT_ROOT_PREIMAGE: u8 = 6;
 const TAG_FAST_GAME_ATTESTATION: u8 = 7;
 const TAG_FAST_CONTRADICTION: u8 = 8;
 const TAG_FAST_KEY_REVOCATION: u8 = 9;
+const TAG_BASE_GAME_CODE: u8 = 10;
 
 /// What a destination object is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -100,6 +101,11 @@ pub enum DestinationObjectKind {
     /// The fast lane: the cold key closes the relay's ([`fast::FastRevocation`]).
     /// Decoded only once armed.
     FastKeyRevocation,
+    /// v1.7.2 R: a game implementation the fast lane learns, with its code
+    /// and its proofs under the finalized L1 root
+    /// ([`base_read::encode_game_code`]). Decoded only by a build whose
+    /// v1.7.2 height is armed.
+    BaseGameCode,
     /// A guardian object (codes 0x20..=0x26), judged by
     /// [`crate::consensus::guardian`].
     Guardian(GuardianObjectKind),
@@ -117,6 +123,7 @@ impl DestinationObjectKind {
             Self::FastGameAttestation => TAG_FAST_GAME_ATTESTATION,
             Self::FastContradiction => TAG_FAST_CONTRADICTION,
             Self::FastKeyRevocation => TAG_FAST_KEY_REVOCATION,
+            Self::BaseGameCode => TAG_BASE_GAME_CODE,
             Self::Guardian(kind) => kind.section_code(),
         }
     }
@@ -132,6 +139,7 @@ impl DestinationObjectKind {
             TAG_FAST_GAME_ATTESTATION => Some(Self::FastGameAttestation),
             TAG_FAST_CONTRADICTION => Some(Self::FastContradiction),
             TAG_FAST_KEY_REVOCATION => Some(Self::FastKeyRevocation),
+            TAG_BASE_GAME_CODE => Some(Self::BaseGameCode),
             code => match GuardianObjectKind::from_section_code(code) {
                 Some(kind) => Some(Self::Guardian(kind)),
                 None => None,
@@ -142,7 +150,7 @@ impl DestinationObjectKind {
 
 impl DestinationObjectKind {
     /// The objects of the return over Base (tags 5 and 6) and of its fast
-    /// lane (7, 8 and 9).
+    /// lane (7, 8, 9 and, v1.7.2 R, 10).
     pub const fn is_base_return(self) -> bool {
         matches!(
             self,
@@ -151,6 +159,7 @@ impl DestinationObjectKind {
                 | Self::FastGameAttestation
                 | Self::FastContradiction
                 | Self::FastKeyRevocation
+                | Self::BaseGameCode
         )
     }
 }
@@ -164,6 +173,15 @@ pub fn base_objects_on_the_wire() -> bool {
         .base_return
         .activation_height
         .is_some()
+}
+
+/// v1.7.2 R: whether this build decodes the `BaseGameCode` object (tag 10):
+/// only once its v1.7.2 height is armed (its Base pins learn at some
+/// height). A build without it reads tag 10 as an unknown tag.
+pub fn game_code_on_the_wire() -> bool {
+    let rules = state::DestinationRules::current();
+    rules.base_return.activation_height.is_some()
+        && rules.base_return.base.learning_height().is_some()
 }
 
 /// One object of the section: its kind and its canonical payload.
@@ -231,6 +249,9 @@ pub fn decode_destination_section(src: &mut &[u8]) -> Result<DestinationSection,
         let tag = *take(src, 1)?.first().expect("one byte requested");
         let kind = DestinationObjectKind::from_tag(tag).ok_or(WireError::BadMarker)?;
         if kind.is_base_return() && !base_objects_on_the_wire() {
+            return Err(WireError::BadMarker);
+        }
+        if kind == DestinationObjectKind::BaseGameCode && !game_code_on_the_wire() {
             return Err(WireError::BadMarker);
         }
         let len = u32::from_le_bytes(take(src, 4)?.try_into().expect("four bytes")) as usize;

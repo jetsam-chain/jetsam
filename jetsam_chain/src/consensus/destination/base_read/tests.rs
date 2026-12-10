@@ -1041,7 +1041,18 @@ fn synthetic_game(knobs: Knobs) -> (Root, GameProof) {
 pub(crate) fn synthetic_game_at(
     knobs: Knobs,
     root_claim: Option<Root>,
+    times: (u64, u64, u64),
+) -> (Root, GameProof) {
+    synthetic_game_of(knobs, root_claim, times, BASE_SEPOLIA.game_impls[0])
+}
+
+/// [`synthetic_game_at`] for a game cloned from `implementation` (v1.7.2 R:
+/// a learned one).
+pub(crate) fn synthetic_game_of(
+    knobs: Knobs,
+    root_claim: Option<Root>,
     (created, resolved, retirement): (u64, u64, u64),
+    implementation: Address,
 ) -> (Root, GameProof) {
     let c = sep_valid();
     let p = BASE_SEPOLIA;
@@ -1109,7 +1120,7 @@ pub(crate) fn synthetic_game_at(
         },
         Synthetic {
             address: game,
-            code_hash: keccak256(&clone_code(&p.game_impls[0], &args)),
+            code_hash: keccak256(&clone_code(&implementation, &args)),
             storage: game_storage,
         },
         Synthetic {
@@ -2058,4 +2069,309 @@ fn v1_7_2_is_dormant_while_its_height_is_unset() {
         assert!(!BASE_SEPOLIA.at(u64::MAX).anchored);
         assert!(BASE_MAINNET.rotations.is_empty() && BASE_SEPOLIA.rotations.is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.2 R: the fast lane learns a game implementation once (2026-12-10)
+// ---------------------------------------------------------------------------
+//
+// Vectors (public chain data, captured 2026-12-10 with `eth_getCode` and
+// `eth_getProof` on public RPCs): the four codes of the type-621
+// implementations, Base mainnet's `0xc08b…5a70` (pinned) and `0x25bc…7f46`
+// (`gameImpls(621)` since 07/12), Base Sepolia's `0x4234…50af` (pinned) and
+// `0xbd53…ea19` (its current one); `base_main_l1_game_code.json`: L1 block
+// 26 600 425 (finalized), the account of `0x25bc…7f46`, the factory's
+// `gameImpls[621]` (slot `keccak(621 ‖ 101)`, = `eth_call gameImpls(621)`)
+// and the four proxies' EIP-1967 slots.
+
+fn game_code_bin(name: &str) -> Vec<u8> {
+    std::fs::read(testdata(name)).expect("fixture")
+}
+
+fn main_game_code() -> Value {
+    fixture("base_main_l1_game_code.json")
+}
+
+/// The real proof of `0x25bc…7f46` and its code.
+fn real_game_code_proof(c: &Value) -> GameCodeProof {
+    let p = &c["proofs"];
+    GameCodeProof {
+        implementation: address(&c["impl"]),
+        code: game_code_bin("game_impl_main_25bc6cc6.bin"),
+        implementation_account: nodes(&p["impl"]["accountProof"]),
+        anchor_state_registry: contract(&p["asr"]),
+        dispute_game_factory: contract(&p["factory"]),
+        system_config: contract(&p["system_config"]),
+        superchain_config: contract(&p["superchain_config"]),
+    }
+}
+
+/// Base mainnet's pins as in force from v1.7.2's height on.
+const LEARNING_MAINNET: BaseParams = BaseParams {
+    anchored: true,
+    game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+    ..BASE_MAINNET_V1_7_0
+};
+
+#[test]
+fn v1_7_2_r_the_game_impls_slot_is_the_factorys() {
+    let c = main_game_code();
+    assert_eq!(game_impls_slot(621), word(&c["truth"]["gameImpls_slot"]));
+    // and the word there is `gameImpls(621)` as the factory answers it
+    let p = &c["proofs"]["factory"]["storageProof"][0];
+    assert_eq!(word(&p["key"]), game_impls_slot(621));
+    assert_eq!(word(&p["value"]), word(&c["truth"]["eth_call_gameImpls_621"]));
+}
+
+#[test]
+fn v1_7_2_r_the_new_implementation_is_the_pinned_one_but_seven_program_constants() {
+    for (template, pinned, new) in [
+        (
+            BASE_MAINNET_GAME_CODE_TEMPLATE,
+            "game_impl_main_c08b8ffa.bin",
+            "game_impl_main_25bc6cc6.bin",
+        ),
+        (
+            BASE_SEPOLIA_GAME_CODE_TEMPLATE,
+            "game_impl_sep_4234216f.bin",
+            "game_impl_sep_bd53275a.bin",
+        ),
+    ] {
+        let (pinned, new) = (game_code_bin(pinned), game_code_bin(new));
+        assert_ne!(keccak256(&pinned), keccak256(&new));
+        assert_eq!(masked_code_hash(&pinned, &template), Some(template.masked_hash));
+        assert_eq!(masked_code_hash(&new, &template), Some(template.masked_hash));
+        // Every masked payload follows a PUSH32 in both codes.
+        for at in template.masked {
+            assert_eq!(pinned[at - 1], 0x7f);
+            assert_eq!(new[at - 1], 0x7f);
+        }
+        // A byte inside a masked payload changes nothing ...
+        let mut inside = new.clone();
+        inside[template.masked[3] + 5] ^= 0xff;
+        assert_eq!(masked_code_hash(&inside, &template), Some(template.masked_hash));
+        // ... one byte of the registry immutable (a PUSH32 payload too, at
+        // 14 sites: never masked) breaks it, as one byte anywhere else.
+        let mut rewired = new.clone();
+        rewired[2091] ^= 1;
+        assert_ne!(masked_code_hash(&rewired, &template), Some(template.masked_hash));
+        let mut factory = new.clone();
+        factory[2441] ^= 1;
+        assert_ne!(masked_code_hash(&factory, &template), Some(template.masked_hash));
+        // Another length is no code of the template.
+        assert_eq!(masked_code_hash(&new[1..], &template), None);
+    }
+    // The immutables at 2091 and 2441 are the registry and the factory.
+    let new = game_code_bin("game_impl_main_25bc6cc6.bin");
+    assert_eq!(new[2091..2111], BASE_MAINNET.anchor_state_registry);
+    assert_eq!(new[2441..2461], BASE_MAINNET.dispute_game_factory);
+    let new = game_code_bin("game_impl_sep_bd53275a.bin");
+    assert_eq!(new[2091..2111], BASE_SEPOLIA.anchor_state_registry);
+}
+
+#[test]
+fn v1_7_2_r_learns_the_factorys_current_implementation_from_a_real_l1_proof() {
+    let c = main_game_code();
+    let proof = real_game_code_proof(&c);
+    assert_eq!(
+        verify_game_code(l1_root(&c), &LEARNING_MAINNET, &proof),
+        Ok(h20("25bc6cc6b8731d038d87c5ca1cb707f16f927f46"))
+    );
+}
+
+#[test]
+fn v1_7_2_r_a_real_learning_is_refused_without_the_template_or_with_another_code() {
+    let c = main_game_code();
+    let proof = real_game_code_proof(&c);
+    // v1.7.1's pins carry no template: nothing is learned below v1.7.2.
+    assert_eq!(
+        verify_game_code(l1_root(&c), &BASE_MAINNET_V1_7_0, &proof),
+        Err(BaseGameError::NoGameCodeTemplate)
+    );
+    // Code bytes that are not the account's.
+    let mut other = proof.clone();
+    other.code[100] ^= 1;
+    assert_eq!(
+        verify_game_code(l1_root(&c), &LEARNING_MAINNET, &other),
+        Err(BaseGameError::GameCodeHashMismatch)
+    );
+    // Another implementation under the same proof: its account is not there.
+    let mut other = proof.clone();
+    other.implementation = h20("c08b8ffaf04abb1d7013b74a0e57eccbd7fa5a70");
+    other.code = game_code_bin("game_impl_main_c08b8ffa.bin");
+    assert!(verify_game_code(l1_root(&c), &LEARNING_MAINNET, &other).is_err());
+    // A proxy Base upgraded.
+    let params = BaseParams {
+        system_config_impl: [7; 20],
+        ..LEARNING_MAINNET
+    };
+    assert_eq!(
+        verify_game_code(l1_root(&c), &params, &proof),
+        Err(BaseGameError::UnknownImplementation(BaseContract::SystemConfig))
+    );
+}
+
+#[test]
+fn v1_7_2_r_the_real_learning_fits_a_section_with_its_finality_update() {
+    use crate::consensus::wire_limits::MAX_DESTINATION_SECTION_BYTES;
+    let c = main_game_code();
+    let payload = encode_game_code(&real_game_code_proof(&c));
+    assert_eq!(decode_game_code(&payload), Ok(real_game_code_proof(&c)));
+    // A finality update (real Gloas one ≈ 2.1 KB; 4 KiB allowed) and the
+    // section's headers.
+    let section = 2 + 5 + 4_096 + 5 + payload.len();
+    assert!(
+        section <= MAX_DESTINATION_SECTION_BYTES,
+        "{section} > {MAX_DESTINATION_SECTION_BYTES}"
+    );
+}
+
+#[test]
+fn v1_7_2_r_the_game_code_object_is_canonical() {
+    let c = main_game_code();
+    let proof = real_game_code_proof(&c);
+    let bytes = encode_game_code(&proof);
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(decode_game_code(&trailing), Err(BaseCodecError::TrailingBytes));
+    for cut in [0, 10, 20 + 2 + 100, bytes.len() - 1] {
+        assert!(decode_game_code(&bytes[..cut]).is_err(), "{cut}");
+    }
+    // A code longer than EIP-170 allows is refused before any allocation.
+    let mut long = bytes[..20].to_vec();
+    long.extend_from_slice(&((MAX_GAME_CODE_BYTES + 1) as u16).to_le_bytes());
+    assert_eq!(decode_game_code(&long), Err(BaseCodecError::CodeTooLong));
+}
+
+/// A synthetic L1 holding the implementation `implementation` of code `code`,
+/// the factory naming `current` as `gameImpls[621]`, and the four proxies
+/// at `params`' pins: its root and the learning's proof.
+pub(crate) fn synthetic_game_code(
+    params: &BaseParams,
+    implementation: Address,
+    code: &[u8],
+    current: Address,
+) -> (Root, GameCodeProof) {
+    let contracts = [
+        Synthetic {
+            address: implementation,
+            code_hash: keccak256(code),
+            storage: vec![(w_u64(0), w_u64(1))], // a trie needs a word
+        },
+        Synthetic {
+            address: params.anchor_state_registry,
+            code_hash: [0xa5; 32],
+            storage: vec![(IMPLEMENTATION_SLOT, w_addr(&params.anchor_state_registry_impl))],
+        },
+        Synthetic {
+            address: params.dispute_game_factory,
+            code_hash: [0xa5; 32],
+            storage: vec![
+                (game_impls_slot(params.game_type), w_addr(&current)),
+                (IMPLEMENTATION_SLOT, w_addr(&params.dispute_game_factory_impl)),
+            ],
+        },
+        Synthetic {
+            address: params.system_config,
+            code_hash: [0xa5; 32],
+            storage: vec![(IMPLEMENTATION_SLOT, w_addr(&params.system_config_impl))],
+        },
+        Synthetic {
+            address: params.superchain_config,
+            code_hash: [0x33; 32],
+            storage: vec![(IMPLEMENTATION_SLOT, w_addr(&params.superchain_config_impl))],
+        },
+    ];
+    let asked: Vec<Vec<Root>> = contracts
+        .iter()
+        .map(|c| c.storage.iter().map(|(s, _)| *s).collect())
+        .collect();
+    let (root, mut proofs) = synthetic_state(&contracts, &asked);
+    let superchain_config = proofs.pop().expect("5");
+    let system_config = proofs.pop().expect("4");
+    let dispute_game_factory = proofs.pop().expect("3");
+    let anchor_state_registry = proofs.pop().expect("2");
+    let implementation_account = proofs.pop().expect("1").account;
+    (
+        root,
+        GameCodeProof {
+            implementation,
+            code: code.to_vec(),
+            implementation_account,
+            anchor_state_registry,
+            dispute_game_factory,
+            system_config,
+            superchain_config,
+        },
+    )
+}
+
+/// Base Sepolia's current implementation and its code.
+pub(crate) const SEPOLIA_NEW_IMPL: Address = h20("bd53275ae41202c3eca97cbb1bdb7c8db5b4ea19");
+
+pub(crate) fn sepolia_new_code() -> Vec<u8> {
+    game_code_bin("game_impl_sep_bd53275a.bin")
+}
+
+const LEARNING_SEPOLIA: BaseParams = BaseParams {
+    anchored: true,
+    game_code_template: Some(BASE_SEPOLIA_GAME_CODE_TEMPLATE),
+    ..BASE_SEPOLIA_V1_7_0
+};
+
+#[test]
+fn v1_7_2_r_learning_needs_the_factorys_current_implementation() {
+    let p = LEARNING_SEPOLIA;
+    let code = sepolia_new_code();
+    let (root, proof) = synthetic_game_code(&p, SEPOLIA_NEW_IMPL, &code, SEPOLIA_NEW_IMPL);
+    assert_eq!(verify_game_code(root, &p, &proof), Ok(SEPOLIA_NEW_IMPL));
+    // The factory names another one (a former implementation, or none).
+    for current in [p.game_impls[0], [0u8; 20]] {
+        let (root, proof) = synthetic_game_code(&p, SEPOLIA_NEW_IMPL, &code, current);
+        assert_eq!(
+            verify_game_code(root, &p, &proof),
+            Err(BaseGameError::NotTheCurrentImplementation)
+        );
+    }
+}
+
+#[test]
+fn v1_7_2_r_learning_refuses_a_code_rewired_outside_the_seven_sites() {
+    let p = LEARNING_SEPOLIA;
+    let mut code = sepolia_new_code();
+    code[2091] ^= 1; // the registry immutable: a fake registry
+    let (root, proof) = synthetic_game_code(&p, SEPOLIA_NEW_IMPL, &code, SEPOLIA_NEW_IMPL);
+    assert_eq!(verify_game_code(root, &p, &proof), Err(BaseGameError::NotTheTemplate));
+}
+
+#[test]
+fn v1_7_2_r_the_fast_lane_reads_a_clone_of_a_learned_implementation() {
+    let p = BASE_SEPOLIA;
+    let (root, proof) = synthetic_game_of(PROPOSED, None, (CREATED, RESOLVED, RETIREMENT), SEPOLIA_NEW_IMPL);
+    // Unlearned: not a clone of a pinned implementation.
+    assert_eq!(read_game_facts(root, &p, &proof), Err(BaseGameError::UnknownGameCode));
+    assert_eq!(
+        read_game_facts_learned(root, &p, &[], &proof),
+        Err(BaseGameError::UnknownGameCode)
+    );
+    // Learned: read and judged as a pinned one's.
+    let facts = read_game_facts_learned(root, &p, &[SEPOLIA_NEW_IMPL], &proof).expect("reads");
+    assert_eq!(facts.game_impl, SEPOLIA_NEW_IMPL);
+    let t = CREATED + 1;
+    assert!(judge_game_fast_learned(&facts, t, &p, &[SEPOLIA_NEW_IMPL]).is_ok());
+    assert_eq!(
+        judge_game_fast_learned(&facts, t, &p, &[]),
+        Err(BaseGameError::UnknownGameCode)
+    );
+    assert_eq!(judge_game_fast(&facts, t, &p), Err(BaseGameError::UnknownGameCode));
+}
+
+#[test]
+fn v1_7_2_r_learning_is_dormant_while_its_height_is_unset() {
+    if crate::consensus::params::V1_7_2_ACTIVATION_HEIGHT.is_none() {
+        assert_eq!(BASE_MAINNET.at(u64::MAX).game_code_template, None);
+        assert_eq!(BASE_SEPOLIA.at(u64::MAX).game_code_template, None);
+    }
+    assert_eq!(BASE_MAINNET_V1_7_0.game_code_template, None);
+    assert_eq!(BASE_SEPOLIA_V1_7_0.game_code_template, None);
 }
