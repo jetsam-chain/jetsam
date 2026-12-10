@@ -2497,6 +2497,44 @@ mod reopened {
         w.check(&block_with(&[]), &parent).expect("coinbase only: accepted");
     }
 
+    /// v1.7.2 R (security review, HIGH), the premise: under learning pins
+    /// the block rule refuses a block whose plain transaction carries a
+    /// `JTMBGC01` output without its object (or with value); the same block
+    /// without it passes, so the template built from what the pool and the
+    /// miner keep (`check_plain_fast_markers`) is accepted. Under pins that
+    /// do not learn the rule does not read the tag.
+    #[test]
+    fn a_plain_transaction_carrying_a_game_code_marker_makes_a_learning_block_refused() {
+        use jetsam_chain::consensus::destination::base_read::BASE_SEPOLIA_GAME_CODE_TEMPLATE;
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        let mut w = world();
+        let parent = w.parent(&[], &[]);
+        let marker = game_code_marker(&[0x25; 20]);
+        let block_with = |w: &World, outputs: &[(Address, u64)]| {
+            let mut block = w.block(&parent, &DestinationOffer::default());
+            block
+                .transactions
+                .extend(page(PAYER, 2_000, outputs, 50_000).pages.iter().map(|p| Transaction::new(p.body.clone())));
+            block
+        };
+        let zero = vec![(marker, 0), (BOB, 5)];
+        w.check(&block_with(&w, &zero), &parent).expect("pins that do not learn: an ordinary owner");
+        w.rules.base_return.base.game_code_template = Some(BASE_SEPOLIA_GAME_CODE_TEMPLATE);
+        for (outputs, expected) in [
+            (zero, DestinationBlockError::GameCodeObjectsDoNotMatchMarkers),
+            (vec![(marker, 5), (BOB, 5)], DestinationBlockError::GameCodeMarkerCarriesValue),
+        ] {
+            assert_eq!(w.check(&block_with(&w, &outputs), &parent).err(), Some(expected.clone()));
+            let pages: Vec<TxPage> = page(PAYER, 2_000, &outputs, 50_000).pages;
+            assert_eq!(
+                jetsam_mempool::destination::check_plain_fast_markers(&pages, parent.tip + 1, &w.rules).err(),
+                Some(expected),
+                "the pool's predicate says what the rule says"
+            );
+        }
+        w.check(&block_with(&w, &[(BOB, 5)]), &parent).expect("the plain spend alone: accepted");
+    }
+
     /// D130: the fast release of 3 paid BOB's 7 JTM; Base's final state holds
     /// OWNER's 5 (a contradiction, on the branch). The template offers
     /// OWNER's slow release of 3, and the block it builds passes the block

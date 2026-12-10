@@ -1677,6 +1677,52 @@ mod tests {
         assert_eq!(minable_plain_entries(entries(), base_height, &rules, &dormant_destination()).len(), 3);
     }
 
+    /// v1.7.2 R (security review, HIGH): a plain entry carrying a `JTMBGC01`
+    /// output (value 0 or not) the pool still holds is never offered from the
+    /// height whose pins learn (the block rule asks a `BaseGameCode` for
+    /// each: every template carrying it would be refused and the miner fall
+    /// back to coinbase-only blocks); the plain entries beside it still go.
+    /// Under pins that do not learn it stays a plain transaction.
+    #[test]
+    fn from_v1_7_2_the_template_never_offers_a_plain_entry_carrying_a_game_code_marker() {
+        use jetsam_chain::consensus::destination::base_read::{
+            BaseParams, BASE_MAINNET_GAME_CODE_TEMPLATE, BASE_MAINNET_V1_7_0,
+        };
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        let rules = b1_rules();
+        let base_height = B1_J + 100;
+        let over_base = jetsam_chain::consensus::destination::state::DestinationRules {
+            base_return: jetsam_chain::consensus::destination::state::BaseReturnRules {
+                activation_height: Some(base_height),
+                ..dormant_destination().base_return
+            },
+            ..dormant_destination()
+        };
+        let mut learning = over_base;
+        learning.base_return.base = BaseParams {
+            anchored: true,
+            game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+            ..BASE_MAINNET_V1_7_0
+        };
+        let marker = game_code_marker(&[0x25; 20]);
+        let entries = || {
+            vec![
+                selected(b1_page(marker, 0, 100)),
+                selected(b1_page(Address([0xB6; 32]), 900, 100)),
+                selected(b1_page(marker, 7, 100)),
+            ]
+        };
+        let plain_id = entries()[1].logical_txid;
+        let kept = minable_plain_entries(entries(), base_height, &rules, &learning);
+        assert_eq!(
+            kept.iter().map(|entry| entry.logical_txid).collect::<Vec<_>>(),
+            vec![plain_id],
+            "the plain entry still goes"
+        );
+        assert_eq!(minable_plain_entries(entries(), base_height, &rules, &over_base).len(), 3);
+        assert_eq!(minable_plain_entries(entries(), base_height - 1, &rules, &learning).len(), 3);
+    }
+
     /// B1: the template is judged by the client-object rules of block
     /// validation before anything is proved: a block at J carrying a marker
     /// without its object is refused there (as the commit refuses it after

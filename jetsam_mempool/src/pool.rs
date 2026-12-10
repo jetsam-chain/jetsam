@@ -5204,6 +5204,69 @@ mod tests {
         dormant.submit(&pool).await.expect("dormant: an ordinary spend");
     }
 
+    /// v1.7.2 R (security review, HIGH): from the height whose pins learn, the
+    /// block rule counts every `JTMBGC01` output among its user groups and
+    /// asks one `BaseGameCode` for it, never with value. A plain transaction
+    /// carrying one (zero value too) would make every template refused, and
+    /// the miner would fall back to coinbase-only blocks: refused at
+    /// admission, evicted when the view moves to learning pins; an ordinary
+    /// spend where the pins do not learn, as before. A plain one beside it is
+    /// admitted and kept.
+    #[tokio::test]
+    async fn from_v1_7_2_a_plain_transaction_carrying_a_game_code_marker_is_refused() {
+        use crate::event::{EvictReason, MempoolEvent};
+        use jetsam_chain::consensus::destination::base_read::{
+            BaseParams, BASE_MAINNET_GAME_CODE_TEMPLATE, BASE_MAINNET_V1_7_0,
+        };
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        use jetsam_chain::consensus::destination::state::DestinationBlockError as E;
+        let learning = |mut view: ChainView| {
+            view.destination_rules.base_return.base = BaseParams {
+                anchored: true,
+                game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+                ..BASE_MAINNET_V1_7_0
+            };
+            view
+        };
+        let refusal = |result: Result<jetsam_poseidon2b::primitives::TxBodyHash, super::SubmitError>| match result {
+            Err(super::SubmitError::Consensus(
+                jetsam_chain::consensus::ConsensusError::DestinationBlock(error),
+            )) => Some(error),
+            _ => None,
+        };
+        let marker = game_code_marker(&[0x25; 20]);
+        let tip = BASE_HEIGHT + 4;
+        for (outputs, expected) in [
+            (vec![(marker, 0), (BOB, 10)], E::GameCodeObjectsDoNotMatchMarkers),
+            (vec![(BOB, 10), (marker, 5)], E::GameCodeMarkerCarriesValue),
+        ] {
+            let case = VaultCase::new(tip, PAYER, &outputs);
+            let pool = pool_over(learning(over_base_view(case.view_at(tip, 0), &[])));
+            assert_eq!(refusal(case.submit(&pool).await), Some(expected), "{outputs:?}");
+            assert_eq!(pool.len().await, 0);
+        }
+        // Admitted under pins that do not learn; evicted when the view learns,
+        // a plain spend of another payer beside it kept.
+        let early = VaultCase::new(tip, PAYER, &[(marker, 0), (BOB, 10)]);
+        let pool = pool_over(over_base_view(early.view_at(tip, 0), &[]));
+        let mut events = pool.subscribe();
+        let hash = early.submit(&pool).await.expect("pins that do not learn: an ordinary spend");
+        pool.on_new_block(&[], tip + 1, learning(over_base_view(early.view_at(tip + 1, 0), &[])))
+            .await;
+        assert_eq!(pool.len().await, 0, "no block of learning pins carries it");
+        let mut evicted = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let MempoolEvent::TxEvicted { hash, reason } = event {
+                evicted.push((hash, reason));
+            }
+        }
+        assert_eq!(evicted, vec![(hash, EvictReason::FastLaneRule)]);
+        let plain = VaultCase::new(tip + 1, PAYER, &[(BOB, 10)]);
+        let pool = pool_over(learning(over_base_view(plain.view_at(tip + 1, 0), &[])));
+        plain.submit(&pool).await.expect("a plain spend: admitted");
+        assert_eq!(pool.len().await, 1);
+    }
+
     /// D101, D107, D114: from the return-over-Base height on, the pool admits
     /// a release proven over Base (game proof, output root preimage, bridge
     /// under the Base root, all verified as the block does) paying what V2
