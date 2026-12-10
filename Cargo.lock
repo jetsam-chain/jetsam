@@ -518,7 +518,7 @@ checksum = "32637268377fc7b10a8c6d51de3e7fba1ce5dd371a96e342b34e6078db558e7f"
 
 [[package]]
 name = "bench_prover"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "bincode",
  "hex",
@@ -3004,7 +3004,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jetsam-extminer"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam-ivc-core"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "bincode",
  "jetsam_core",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam-ivc-prover"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "bincode",
  "getrandom 0.2.17",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_block"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam_chain",
  "jetsam_core",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_bridge_program"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam_bridge_towerwalk",
  "jetsam_vault_rule",
@@ -3067,11 +3067,11 @@ dependencies = [
 
 [[package]]
 name = "jetsam_bridge_towerwalk"
-version = "1.7.1"
+version = "1.7.2"
 
 [[package]]
 name = "jetsam_bridge_xtest"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam_bridge_program",
  "jetsam_bridge_towerwalk",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_chain"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "bincode",
  "blst",
@@ -3110,14 +3110,14 @@ dependencies = [
 
 [[package]]
 name = "jetsam_client_agent"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam-ivc-core",
 ]
 
 [[package]]
 name = "jetsam_client_agent_batch"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam-ivc-core",
  "jetsam-ivc-prover",
@@ -3127,7 +3127,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_core"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "rand 0.8.6",
  "rayon",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_fri"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam_core",
  "jetsam_poseidon2b",
@@ -3148,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_fri_binius"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam_core",
  "jetsam_fri",
@@ -3162,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_gkr"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "bincode",
  "hex",
@@ -3181,7 +3181,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_guardian"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_gui"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "blake3",
  "hex",
@@ -3237,7 +3237,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_mempool"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "blst",
  "jetsam_chain",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_miner"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3280,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_node"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_p2p"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_poseidon2b"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "bech32",
  "hex",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_recursive"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "bincode",
  "jetsam-ivc-core",
@@ -3387,7 +3387,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_rpc"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "anyhow",
  "hex",
@@ -3413,7 +3413,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_soundness"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam-ivc-core",
  "jetsam_fri_binius",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_tx"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam_core",
  "jetsam_poseidon2b",
@@ -3436,7 +3436,7 @@ dependencies = [
 
 [[package]]
 name = "jetsam_vault_rule"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "jetsam_bridge_towerwalk",
 ]

@@ -67,7 +67,12 @@ resolver = "2"
 # and 61440 with the seed headers they were read from, and the bridge genesis
 # installed on Base at locked height 61448. Mandatory before the bridge opens
 # at 62880, and it retires --accept-v1-7-crossing.
-version = "1.7.1"
+# 1.7.2 is a hard fork at height 67680 on the public network: the slow return
+# reads the anchor game of Base's AnchorStateRegistry, the fast lane learns a
+# rotated game implementation once, and every coinbase from 67680 carries the
+# 1.7.2 tag (ceiling - 172 uJTM), so a node left on an older release follows a
+# branch of its own instead of silently splitting the network later.
+version = "1.7.2"
 edition = "2021"
 license = "Apache-2.0"
 
