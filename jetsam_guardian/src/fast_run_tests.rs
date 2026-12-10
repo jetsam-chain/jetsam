@@ -1588,3 +1588,221 @@ fn m7_the_l1_rpc_serves_the_block_the_finality_update_names() {
     let e = check_l1_block(&OneBlock([8u8; 32]), 16, &[7u8; 32]).unwrap_err().to_string();
     assert!(e.contains("another block"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// v1.7.2 R: fast-run teaches the fast lane a game implementation Base rotated to
+// ---------------------------------------------------------------------------
+//
+// `base_main_l1_game_code.json` (the consensus's vector): Base mainnet's factory naming `0x25bc…7f46`
+// (`gameImpls(621)`) under the L1 block 26 600 425, its code `game_impl_main_25bc6cc6.bin`, served here as an
+// L1 RPC would serve them.
+
+mod game_code {
+    use super::*;
+    use jetsam_chain::consensus::destination::base_read::{
+        verify_game_code, BaseParams, BASE_MAINNET_GAME_CODE_TEMPLATE, BASE_MAINNET_V1_7_0,
+    };
+    use jetsam_chain::consensus::destination::fast::{game_code_marker, MAX_LEARNED_GAME_IMPLS};
+    use jetsam_chain::consensus::destination::state::DestinationRules;
+    use std::cell::RefCell;
+
+    const LEARNING: BaseParams = BaseParams {
+        anchored: true,
+        game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
+        ..BASE_MAINNET_V1_7_0
+    };
+
+    fn chain_file(name: &str) -> Vec<u8> {
+        std::fs::read(format!(
+            "{}/../jetsam_chain/src/consensus/destination/testdata/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture")
+    }
+
+    fn fixture() -> Value {
+        serde_json::from_slice(&chain_file("base_main_l1_game_code.json")).expect("json")
+    }
+
+    fn a20(v: &Value) -> [u8; 20] {
+        hex20(v.as_str().expect("hex")).expect("20 bytes")
+    }
+
+    fn rules_with(base: BaseParams) -> DestinationRules {
+        let mut rules = DestinationRules::CONSENSUS;
+        rules.base_return.base = base;
+        rules
+    }
+
+    fn l1_of(c: &Value) -> FinalizedExecution {
+        FinalizedExecution {
+            beacon_slot: 0,
+            block_number: c["l1"]["number"].as_u64().expect("number"),
+            block_hash: crate::base_capture::hex32_of(c["l1"]["hash"].as_str().unwrap()).unwrap(),
+            state_root: crate::base_capture::hex32_of(c["l1"]["stateRoot"].as_str().unwrap()).unwrap(),
+            timestamp: Some(c["l1"]["timestamp"].as_u64().expect("time")),
+        }
+    }
+
+    /// An L1 RPC serving the vector at its block only; it keeps what it was asked, in order.
+    struct GameCodeL1 {
+        c: Value,
+        asked: RefCell<Vec<(String, String)>>,
+    }
+
+    impl GameCodeL1 {
+        fn new() -> Self {
+            Self { c: fixture(), asked: RefCell::new(Vec::new()) }
+        }
+    }
+
+    impl BaseRpc for GameCodeL1 {
+        fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+            let c = &self.c;
+            let tag = format!("0x{:x}", c["l1"]["number"].as_u64().unwrap());
+            let last = params.as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
+            anyhow::ensure!(last == tag, "{method} at {last}, not the finalized block {tag}");
+            let first = |p: &Value| p.as_str().unwrap().to_lowercase();
+            let (target, answer) = match method {
+                "eth_call" => {
+                    let to = first(&params[0]["to"]);
+                    assert_eq!(to, first(&c["proofs"]["factory"]["address"]), "only the factory is called");
+                    // gameImpls(uint32) of 621
+                    let data = first(&params[0]["data"]);
+                    assert!(data.ends_with(&format!("{:064x}", 621)), "{data}");
+                    (to, c["truth"]["eth_call_gameImpls_621"].clone())
+                }
+                "eth_getCode" => {
+                    assert_eq!(first(&params[0]), first(&c["impl"]));
+                    (first(&params[0]), json!(format!("0x{}", hex::encode(chain_file("game_impl_main_25bc6cc6.bin")))))
+                }
+                "eth_getProof" => {
+                    let address = first(&params[0]);
+                    let reply = c["proofs"].as_object().unwrap().values().find(|p| first(&p["address"]) == address);
+                    (address, reply.cloned().ok_or_else(|| anyhow!("no proof of {}", first(&params[0])))?)
+                }
+                other => bail!("{other}: not served"),
+            };
+            self.asked.borrow_mut().push((method.to_string(), target));
+            Ok(answer)
+        }
+    }
+
+    /// A node: its wallet pays a marker, it keeps what it is handed.
+    struct LearningNode {
+        submitted: RefCell<Vec<Vec<u8>>>,
+        pay_to: Option<Address>,
+    }
+
+    impl crate::light_feed::FeedNode for LearningNode {
+        fn committees(&self) -> anyhow::Result<(Option<u64>, Vec<u64>)> {
+            unreachable!("a game code reads no committee")
+        }
+        fn pay_marker(&self, marker: &[u8; 32]) -> anyhow::Result<jetsam_tx::PagedSpendIntent> {
+            Ok(payment_carrying(self.pay_to.unwrap_or(Address(*marker))))
+        }
+        fn submit(&self, intent: &[u8]) -> anyhow::Result<Value> {
+            self.submitted.borrow_mut().push(intent.to_vec());
+            Ok(json!({"kind": "game_code"}))
+        }
+    }
+
+    /// The proof is read in the order consensus reads it: the code and the implementation's account, the
+    /// registry, `SystemConfig`, `SuperchainConfig` (their EIP-1967 slot), the factory (`gameImpls[621]`, then
+    /// EIP-1967); consensus accepts it under the L1 root.
+    #[test]
+    fn v1_7_2_r_the_relay_reads_a_game_code_proof_consensus_accepts() {
+        let rpc = GameCodeL1::new();
+        let c = rpc.c.clone();
+        let l1 = l1_of(&c);
+        let implementation = a20(&c["impl"]);
+        assert_eq!(crate::fast_release::factory_game_impl(&rpc, &LEARNING, l1.block_number).expect("read"), implementation);
+        rpc.asked.borrow_mut().clear();
+        let proof = crate::fast_release::read_game_code_proof(&rpc, &LEARNING, &implementation, l1.block_number).expect("built");
+        assert_eq!(verify_game_code(l1.state_root, &LEARNING, &proof), Ok(implementation));
+        let p = |name: &str| (String::from("eth_getProof"), c["proofs"][name]["address"].as_str().unwrap().to_lowercase());
+        assert_eq!(
+            *rpc.asked.borrow(),
+            vec![
+                (String::from("eth_getCode"), c["impl"].as_str().unwrap().to_lowercase()),
+                p("impl"),
+                p("asr"),
+                p("system_config"),
+                p("superchain_config"),
+                p("factory"),
+            ]
+        );
+    }
+
+    /// One pass: Base's factory names an implementation neither pinned nor learned — its intent (the code and
+    /// its proofs under the finalized block, the finality update, the wallet's payment of its one `JTMBGC01`) is
+    /// checked as the node checks it (but the BLS) and handed in, then not again before
+    /// `CONTRADICTION_RESEND_SECS`; nothing once learned, pinned, or where the pins do not learn; an alert once
+    /// the branch learned the most it may; a payment not carrying its marker is never handed in.
+    #[test]
+    fn v1_7_2_r_fast_run_teaches_a_rotated_implementation_once() {
+        let rpc = GameCodeL1::new();
+        let c = rpc.c.clone();
+        let l1 = l1_of(&c);
+        let implementation = a20(&c["impl"]);
+        let finality = world().finality;
+        let rules = rules_with(LEARNING);
+        let node = LearningNode { submitted: RefCell::new(Vec::new()), pay_to: None };
+        let mut sent = BTreeMap::new();
+        let said = game_code_pass(&rpc, &node, &rules, &finality, &l1, &[], &mut sent, T).expect("a pass");
+        assert!(said.as_deref().is_some_and(|s| s.starts_with("SENT the game code")), "{said:?}");
+        let submitted = node.submitted.borrow().clone();
+        assert_eq!(submitted.len(), 1);
+        let DestinationIntent::GameCode(intent) = DestinationIntent::decode_with(&submitted[0], true).expect("decodes") else {
+            panic!("a game code");
+        };
+        assert_eq!(intent.implementation(), Some(implementation));
+        assert_eq!(intent.marker(), Some(game_code_marker(&implementation)));
+        assert_eq!(intent.finality, finality);
+        assert_eq!(
+            check_game_code_intent(&submitted[0], &finality, &l1, &rules, &[]).expect("as the node checks it"),
+            implementation
+        );
+        // Handed in: not again before its resend delay; again after it.
+        assert_eq!(game_code_pass(&rpc, &node, &rules, &finality, &l1, &[], &mut sent, T + 1).expect("a pass"), None);
+        assert_eq!(node.submitted.borrow().len(), 1);
+        assert!(game_code_pass(&rpc, &node, &rules, &finality, &l1, &[], &mut sent, T + CONTRADICTION_RESEND_SECS)
+            .expect("a pass")
+            .is_some());
+        assert_eq!(node.submitted.borrow().len(), 2);
+        // Learned: nothing read beyond gameImpls, nothing sent.
+        rpc.asked.borrow_mut().clear();
+        let mut fresh = BTreeMap::new();
+        assert_eq!(game_code_pass(&rpc, &node, &rules, &finality, &l1, &[implementation], &mut fresh, T).expect("a pass"), None);
+        assert_eq!(rpc.asked.borrow().len(), 1);
+        // Pinned, or pins that do not learn (below v1.7.2): nothing.
+        const PINNED: [[u8; 20]; 1] = [[0x25, 0xbc, 0x6c, 0xc6, 0xb8, 0x73, 0x1d, 0x03, 0x8d, 0x87, 0xc5, 0xca, 0x1c, 0xb7, 0x07, 0xf1, 0x6f, 0x92, 0x7f, 0x46]];
+        let pinned = rules_with(BaseParams { game_impls: &PINNED, ..LEARNING });
+        assert_eq!(game_code_pass(&rpc, &node, &pinned, &finality, &l1, &[], &mut fresh, T).expect("a pass"), None);
+        rpc.asked.borrow_mut().clear();
+        assert_eq!(game_code_pass(&rpc, &node, &rules_with(BASE_MAINNET_V1_7_0), &finality, &l1, &[], &mut fresh, T).expect("a pass"), None);
+        assert!(rpc.asked.borrow().is_empty(), "nothing read where the pins do not learn");
+        // The bound reached: an alert, nothing sent.
+        let full: Vec<[u8; 20]> = (1..=MAX_LEARNED_GAME_IMPLS as u8).map(|i| [i; 20]).collect();
+        let said = game_code_pass(&rpc, &node, &rules, &finality, &l1, &full, &mut fresh, T).expect("a pass");
+        assert!(said.as_deref().is_some_and(|s| s.starts_with("ALERT FAST GAME_CODE")), "{said:?}");
+        assert_eq!(node.submitted.borrow().len(), 2);
+        // A payment carrying another owner than its marker: refused before it is handed in.
+        let wrong = LearningNode { submitted: RefCell::new(Vec::new()), pay_to: Some(Address([0x77; 32])) };
+        assert!(game_code_pass(&rpc, &wrong, &rules, &finality, &l1, &[], &mut fresh, T).is_err());
+        assert!(wrong.submitted.borrow().is_empty());
+        assert!(fresh.is_empty());
+    }
+
+    /// The node's learned set as `getFastLane` serves it (none from a node that serves none).
+    #[test]
+    fn v1_7_2_r_the_learned_set_is_read_from_get_fast_lane() {
+        let lane = json!({"records": [], "learned_game_impls": ["25bc6cc6b8731d038d87c5ca1cb707f16f927f46", "0x1111111111111111111111111111111111111111"]});
+        assert_eq!(
+            learned_game_impls_of(&lane).expect("read"),
+            vec![a20(&fixture()["impl"]), [0x11; 20]]
+        );
+        assert_eq!(learned_game_impls_of(&json!({"records": []})).expect("read"), Vec::<[u8; 20]>::new());
+        assert!(learned_game_impls_of(&json!({"learned_game_impls": ["0x12"]})).is_err());
+    }
+}

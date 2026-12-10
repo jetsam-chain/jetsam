@@ -598,3 +598,26 @@ fn the_fast_release_intent_is_the_one_the_mempool_reads() {
     // Before the return-over-Base height is armed, no node reads it.
     assert!(DestinationIntent::decode_with(&bytes, false).is_err());
 }
+
+/// v1.7.2 R: the real proposed game read as the clone of an implementation the branch learned (here Sepolia's,
+/// unpinned for the test) is taken by `game_under_learned`, as consensus takes it; not without it, nor where the
+/// pins do not learn.
+#[test]
+fn v1_7_2_r_a_game_of_a_learned_implementation_is_read_only_where_the_pins_learn() {
+    use jetsam_chain::consensus::destination::base_read::{BaseParams, BASE_SEPOLIA_GAME_CODE_TEMPLATE};
+    let c = fast_fixture();
+    let (secret, public) = throwaway_key("fast-release-test").expect("key");
+    let (proof, l1, d) = (real_proof(&c), real_l1(&c), domain());
+    let attestation = sign(&statement_of(&c, &d), &secret);
+    let implementation = BASE_SEPOLIA.game_impls[0];
+    let unpinned = BaseParams { game_impls: &[], ..BASE_SEPOLIA };
+    let learning = BaseParams { game_code_template: Some(BASE_SEPOLIA_GAME_CODE_TEMPLATE), ..unpinned };
+    let pinned = game_under(&l1, &BASE_SEPOLIA, &proof, &attestation, &d, Some(&public));
+    assert!(pinned.is_ok());
+    let under = |params: &BaseParams, learned: &[[u8; 20]]| {
+        game_under_learned(&l1, params, learned, &proof, &attestation, &d, Some(&public))
+    };
+    assert_eq!(under(&learning, &[implementation]), pinned);
+    assert!(matches!(under(&learning, &[]), Err(AssemblyRefusal::Game(_))));
+    assert!(matches!(under(&unpinned, &[implementation]), Err(AssemblyRefusal::Game(_))), "pins that do not learn");
+}

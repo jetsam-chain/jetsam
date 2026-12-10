@@ -36,9 +36,9 @@ use anyhow::{anyhow, bail, Context};
 use serde_json::{json, Value};
 
 use jetsam_chain::consensus::destination::base_read::{
-    anchor_proof_slots, encode_game_proof, encode_output_root_preimage, game_proof_slots, judge_game_fast,
-    open_output_root, read_game_facts, BaseGameError, BaseParams, BaseReturnError, ContractProof,
-    GameProof, OutputRootPreimage, ValidGame,
+    anchor_proof_slots, encode_game_proof, encode_output_root_preimage, game_impls_slot, game_proof_slots,
+    judge_game_fast_learned, open_output_root, read_game_facts_learned, BaseGameError, BaseParams,
+    BaseReturnError, ContractProof, GameCodeProof, GameProof, OutputRootPreimage, ValidGame,
 };
 use jetsam_chain::consensus::destination::fast::{
     fast_release_marker, verify_attestation, FastAttestation, FastSignatureError, FastStatement,
@@ -155,9 +155,25 @@ pub fn game_under(
     domain: &StatementDomain,
     release_key: Option<&[u8; 48]>,
 ) -> Result<ValidGame, AssemblyRefusal> {
+    game_under_learned(l1, params, &[], proof, attestation, domain, release_key)
+}
+
+/// v1.7.2 R: [`game_under`] where the game may also clone one of `learned`
+/// (the branch's learned set), only where `params` learn, as consensus reads
+/// a fast game (`read_game_facts_learned`, `judge_game_fast_learned`).
+pub fn game_under_learned(
+    l1: &FinalizedExecution,
+    params: &BaseParams,
+    learned: &[[u8; 20]],
+    proof: &GameProof,
+    attestation: &FastAttestation,
+    domain: &StatementDomain,
+    release_key: Option<&[u8; 48]>,
+) -> Result<ValidGame, AssemblyRefusal> {
+    let learned: &[[u8; 20]] = if params.game_code_template.is_some() { learned } else { &[] };
     let l1_time = l1.timestamp.ok_or(AssemblyRefusal::NoL1Time)?;
-    let facts = read_game_facts(l1.state_root, params, proof).map_err(AssemblyRefusal::Game)?;
-    let game = judge_game_fast(&facts, l1_time, params).map_err(AssemblyRefusal::Game)?;
+    let facts = read_game_facts_learned(l1.state_root, params, learned, proof).map_err(AssemblyRefusal::Game)?;
+    let game = judge_game_fast_learned(&facts, l1_time, params, learned).map_err(AssemblyRefusal::Game)?;
     let expected = FastStatement {
         network: domain.network,
         l1_chain_id: domain.l1_chain_id,
@@ -249,6 +265,19 @@ pub fn assemble(
     attestation: &FastAttestation,
     rules: &DestinationRules,
 ) -> Result<FastReleaseObjects, AssemblyRefusal> {
+    assemble_learned(finality, proof, capture, burn, attestation, rules, &[])
+}
+
+/// v1.7.2 R: [`assemble`], the game read by [`game_under_learned`].
+pub fn assemble_learned(
+    finality: &[u8],
+    proof: &GameProof,
+    capture: &Capture,
+    burn: &Burn,
+    attestation: &FastAttestation,
+    rules: &DestinationRules,
+    learned: &[[u8; 20]],
+) -> Result<FastReleaseObjects, AssemblyRefusal> {
     let update = LightClientFinalityUpdate::decode_payload(finality)
         .map_err(|_| AssemblyRefusal::FinalityPayload)?;
     let l1 = finalized_execution(&update).map_err(AssemblyRefusal::FinalityExecution)?;
@@ -260,9 +289,10 @@ pub fn assemble(
         base_chain_id: fast.base_chain_id,
         bridge: bridge.address,
     };
-    let game = game_under(
+    let game = game_under_learned(
         &l1,
         &rules.base_return.base,
+        learned,
         proof,
         attestation,
         &domain,
@@ -611,6 +641,62 @@ pub fn read_anchor_proof(l1: &dyn BaseRpc, params: &BaseParams, block: u64) -> a
         system_config: prove(&params.system_config, &slots.system_config)?,
         superchain_config: prove(&params.superchain_config, &slots.superchain_config)?,
         args,
+    })
+}
+
+/// v1.7.2 R: the factory's implementation of the pinned type at the L1 block
+/// `block` (`gameImpls(uint32)`).
+pub fn factory_game_impl(l1: &dyn BaseRpc, params: &BaseParams, block: u64) -> anyhow::Result<[u8; 20]> {
+    let mut game_type = [0u8; 32];
+    game_type[28..].copy_from_slice(&params.game_type.to_be_bytes());
+    let answer = crate::fast::call(
+        l1,
+        &params.dispute_game_factory,
+        "gameImpls(uint32)",
+        &[game_type],
+        &format!("0x{block:x}"),
+    )?;
+    let word = answer.get(..32).ok_or_else(|| anyhow!("gameImpls(uint32): answer too short"))?;
+    if word[..12] != [0u8; 12] {
+        bail!("gameImpls(uint32): not an address");
+    }
+    Ok(word[12..].try_into().expect("20"))
+}
+
+/// v1.7.2 R: what teaches the fast lane `implementation` under the L1 block
+/// `block` (`verify_game_code`): its code (`eth_getCode`) and account, then
+/// the registry, `SystemConfig` and `SuperchainConfig` (their EIP-1967
+/// slot), the factory (`gameImpls[game_type]`, then EIP-1967), each by
+/// `eth_getProof` at that block.
+pub fn read_game_code_proof(
+    l1: &dyn BaseRpc,
+    params: &BaseParams,
+    implementation: &[u8; 20],
+    block: u64,
+) -> anyhow::Result<GameCodeProof> {
+    use jetsam_chain::consensus::destination::base_read::IMPLEMENTATION_SLOT;
+    let tag = format!("0x{block:x}");
+    let at = |address: &[u8; 20]| format!("0x{}", hex::encode(address));
+    let code = l1.rpc("eth_getCode", json!([at(implementation), tag]))?;
+    let code = crate::base_capture::hex_bytes(code.as_str().ok_or_else(|| anyhow!("eth_getCode: not a string"))?)?;
+    let prove = |address: &[u8; 20], keys: &[[u8; 32]]| -> anyhow::Result<ContractProof> {
+        let keys_hex: Vec<String> = keys.iter().map(|k| format!("0x{}", hex::encode(k))).collect();
+        contract_proof_of(&l1.rpc("eth_getProof", json!([at(address), keys_hex, tag]))?, address, keys)
+    };
+    let implementation_account = prove(implementation, &[])?.account;
+    let anchor_state_registry = prove(&params.anchor_state_registry, &[IMPLEMENTATION_SLOT])?;
+    let system_config = prove(&params.system_config, &[IMPLEMENTATION_SLOT])?;
+    let superchain_config = prove(&params.superchain_config, &[IMPLEMENTATION_SLOT])?;
+    let dispute_game_factory =
+        prove(&params.dispute_game_factory, &[game_impls_slot(params.game_type), IMPLEMENTATION_SLOT])?;
+    Ok(GameCodeProof {
+        implementation: *implementation,
+        code,
+        implementation_account,
+        anchor_state_registry,
+        dispute_game_factory,
+        system_config,
+        superchain_config,
     })
 }
 

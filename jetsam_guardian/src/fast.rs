@@ -176,6 +176,22 @@ pub fn judge(
     ancestors: &[AncestorView],
     domain: &StatementDomain,
 ) -> Result<FastStatement, Refusal> {
+    judge_learned(game, params, &[], bases, ancestors, domain)
+}
+
+/// v1.7.2 R: [`judge`] where the factory's implementation may also be one of
+/// `learned` — the branch's learned set as the node serves it (`getFastLane`),
+/// the very set consensus reads a fast game's clone by — and only where
+/// `params` learn (`game_code_template`), as consensus.
+pub fn judge_learned(
+    game: &GameView,
+    params: &BaseParams,
+    learned: &[[u8; 20]],
+    bases: &[BaseHeaderView],
+    ancestors: &[AncestorView],
+    domain: &StatementDomain,
+) -> Result<FastStatement, Refusal> {
+    let learned: &[[u8; 20]] = if params.game_code_template.is_some() { learned } else { &[] };
     // On the L1, at the finalized block.
     if game.index >= game.count_at_finalized {
         return Err(Refusal::NotCreatedInAFinalizedBlock {
@@ -186,7 +202,7 @@ pub fn judge(
     if game.game_type != params.game_type {
         return Err(Refusal::OtherType(game.game_type));
     }
-    if !params.game_impls.contains(&game.factory_impl) {
+    if !params.game_impls.contains(&game.factory_impl) && !learned.contains(&game.factory_impl) {
         return Err(Refusal::UnknownImplementation(game.factory_impl));
     }
     if game.status != GAME_STATUS_IN_PROGRESS {

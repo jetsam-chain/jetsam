@@ -671,6 +671,130 @@ pub fn contradiction_intent(
 }
 
 // ---------------------------------------------------------------------------
+// v1.7.2 R: teaching the fast lane a game implementation Base rotated to
+// ---------------------------------------------------------------------------
+
+/// The branch's learned game implementations as `getFastLane` serves them
+/// (`learned_game_impls`, 20 bytes hex each; none from a node that serves
+/// none: it learns none).
+pub fn learned_game_impls_of(v: &Value) -> anyhow::Result<Vec<[u8; 20]>> {
+    v["learned_game_impls"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|i| hex20(i.as_str().unwrap_or_default()).map_err(|e| anyhow!("getFastLane: a learned implementation: {e:#}")))
+        .collect()
+}
+
+/// The intent teaching `proof`'s implementation under `finality`, paid by `payment` (its `JTMBGC01`).
+pub fn game_code_intent(
+    finality: &[u8],
+    proof: &jetsam_chain::consensus::destination::base_read::GameCodeProof,
+    payment: jetsam_tx::PagedSpendIntent,
+) -> anyhow::Result<Vec<u8>> {
+    DestinationIntent::GameCode(jetsam_mempool::destination::GameCodeIntent {
+        payload: jetsam_chain::consensus::destination::base_read::encode_game_code(proof),
+        finality: finality.to_vec(),
+        payment,
+    })
+    .encode()
+    .map_err(|e| anyhow!("the intent: {e}"))
+}
+
+/// The game-code intent `bytes` checked as the node checks it
+/// (`verify_game_code_intent`) but the finality update's BLS signature, which
+/// the relay cannot check without the committee's keys: decoded as the node
+/// decodes it (one `JTMBGC01`, its implementation's, value 0), its finality
+/// update `finality` (whose finalized block is `l1`); `rules`' pins learn;
+/// the implementation neither pinned nor in `learned` (the branch's set), the
+/// branch with room; `verify_game_code` under `l1`'s root. The implementation.
+pub fn check_game_code_intent(
+    bytes: &[u8],
+    finality: &[u8],
+    l1: &FinalizedExecution,
+    rules: &jetsam_chain::consensus::destination::state::DestinationRules,
+    learned: &[[u8; 20]],
+) -> anyhow::Result<[u8; 20]> {
+    use jetsam_chain::consensus::destination::base_read::{decode_game_code, verify_game_code};
+    use jetsam_chain::consensus::destination::fast::MAX_LEARNED_GAME_IMPLS;
+    let DestinationIntent::GameCode(intent) =
+        DestinationIntent::decode_with(bytes, true).map_err(|e| anyhow!("a node would not decode it: {e}"))?
+    else {
+        bail!("not a game code");
+    };
+    if intent.finality != finality {
+        bail!("another finality update than the one read");
+    }
+    let base = &rules.base_return.base;
+    if base.game_code_template.is_none() {
+        bail!("these pins learn nothing (below v1.7.2)");
+    }
+    let proof = decode_game_code(&intent.payload).map_err(|e| anyhow!("the game code: {e:?}"))?;
+    if base.game_impls.contains(&proof.implementation) || learned.contains(&proof.implementation) {
+        bail!("0x{} is pinned or learned already", hex::encode(proof.implementation));
+    }
+    if learned.len() >= MAX_LEARNED_GAME_IMPLS {
+        bail!("the branch learned {MAX_LEARNED_GAME_IMPLS} implementations already");
+    }
+    verify_game_code(l1.state_root, base, &proof).map_err(|e| anyhow!("the game code under the L1 root: {e:?}"))
+}
+
+/// One pass of the learning (`rules`: the pins of the node's next block): when
+/// Base's factory names, at the finalized L1 block `l1` (of `finality`), an
+/// implementation neither pinned nor in `learned` (the branch's), its proof is
+/// read, checked natively, paid by the node's wallet (its `JTMBGC01`), the
+/// intent checked as the node checks it ([`check_game_code_intent`]) and
+/// handed in, then not again before [`CONTRADICTION_RESEND_SECS`] (`sent`:
+/// when each was handed in). What to say, if anything. Nothing where the pins
+/// learn nothing; an alert when the branch has no room left.
+#[allow(clippy::too_many_arguments)]
+pub fn game_code_pass(
+    l1_rpc: &dyn BaseRpc,
+    node: &dyn crate::light_feed::FeedNode,
+    rules: &jetsam_chain::consensus::destination::state::DestinationRules,
+    finality: &[u8],
+    l1: &FinalizedExecution,
+    learned: &[[u8; 20]],
+    sent: &mut BTreeMap<[u8; 20], u64>,
+    now: u64,
+) -> anyhow::Result<Option<String>> {
+    use jetsam_chain::consensus::destination::base_read::verify_game_code;
+    use jetsam_chain::consensus::destination::fast::{game_code_marker, MAX_LEARNED_GAME_IMPLS};
+    let params = &rules.base_return.base;
+    if params.game_code_template.is_none() {
+        return Ok(None);
+    }
+    let current = crate::fast_release::factory_game_impl(l1_rpc, params, l1.block_number)?;
+    if params.game_impls.contains(&current) || learned.contains(&current) {
+        return Ok(None);
+    }
+    if learned.len() >= MAX_LEARNED_GAME_IMPLS {
+        return Ok(Some(format!(
+            "ALERT FAST GAME_CODE Base's factory names 0x{} and the branch learned {MAX_LEARNED_GAME_IMPLS} implementations \
+             already: the fast lane waits for a release of the nodes",
+            hex::encode(current)
+        )));
+    }
+    if sent.get(&current).is_some_and(|at| now < at.saturating_add(CONTRADICTION_RESEND_SECS)) {
+        return Ok(None);
+    }
+    let proof = crate::fast_release::read_game_code_proof(l1_rpc, params, &current, l1.block_number)?;
+    verify_game_code(l1.state_root, params, &proof)
+        .map_err(|e| anyhow!("Base's factory names 0x{}, not learnable: {e:?}", hex::encode(current)))?;
+    let payment = node.pay_marker(&game_code_marker(&current).0)?;
+    let intent = game_code_intent(finality, &proof, payment)?;
+    check_game_code_intent(&intent, finality, l1, rules, learned)?;
+    let admitted = node.submit(&intent)?;
+    sent.insert(current, now);
+    Ok(Some(format!(
+        "SENT the game code of 0x{} (Base's factory's implementation at L1 block {}): {admitted}",
+        hex::encode(current),
+        l1.block_number
+    )))
+}
+
+// ---------------------------------------------------------------------------
 // The cold key's revocation
 // ---------------------------------------------------------------------------
 
@@ -1456,6 +1580,8 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let mut refusals: BTreeMap<u64, u64> = BTreeMap::new();
     let mut failed_ticks = 0u64;
     let mut rotation = 0usize;
+    // v1.7.2 R: when this process handed in each game code (handed in again CONTRADICTION_RESEND_SECS later)
+    let mut game_codes_sent: BTreeMap<[u8; 20], u64> = BTreeMap::new();
     let tick = || {
         // F-2: every Base RPC that said its chain, the first one rotating from tick to tick (one that hangs or lies on
         // its head is not the first for ever); the burns from all of them
@@ -1526,6 +1652,29 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
             .map_err(|e| anyhow!("{e:?}"))?;
         // M-7: the L1 RPC and the beacon name the same finalized block
         check_l1_block(&l1, l1_block.block_number, &l1_block.state_root)?;
+        // 1b. v1.7.2 R: the implementations the branch learned (its tip's: the set its next block reads a fast game
+        //     by), and the one Base's factory names now taught if the branch has not learned it, by the pins of the
+        //     node's next block. A failure is said; the pass goes on (with the set read, else none).
+        let mut learned_read: Option<Vec<[u8; 20]>> = None;
+        let learning = (|| -> anyhow::Result<Option<String>> {
+            use crate::light_feed::FeedNode;
+            let node = node.get(|n| &n.client)?;
+            let learned = learned_game_impls_of(&node.client.call("getFastLane", json!([]))?)?;
+            learned_read = Some(learned.clone());
+            let tip = node.client.call("getVaultState", json!([]))?["tip_height"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("getVaultState: tip_height"))?;
+            let pins = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.base;
+            let learn_rules = crate::slow_release::slow_rules_at(&rules, &pins, tip.saturating_add(1));
+            let feed: &dyn FeedNode = node;
+            game_code_pass(&l1, feed, &learn_rules, &finality, &l1_block, &learned, &mut game_codes_sent, crate::now_unix())
+        })();
+        match learning {
+            Ok(Some(line)) => say(&line),
+            Ok(None) => {}
+            Err(e) => say(&format!("ALERT FAST GAME_CODE {e:#} (tried again at the next pass)")),
+        }
+        let learned = learned_read.unwrap_or_default();
         let count = crate::fast::game_count(&l1, &params, l1_block.block_number)?;
         if lock(&state).proposal_anchor.is_none() && count > 0 {
             let anchor = crate::fast::read_game(&l1, &params, count - 1, l1_block.block_number)?.l2_block;
@@ -1587,7 +1736,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                         say(&format!("ALERT FAST the parents not kept in {}: {e:#}", parents_file.display()));
                     }
                 })?;
-                let statement = match crate::fast::judge(&game, &params, &views, &ancestors, &domain) {
+                let statement = match crate::fast::judge_learned(&game, &params, &learned, &views, &ancestors, &domain) {
                     Ok(s) => s,
                     Err(why) => {
                         say(&format!("game #{index} not signed: {why}"));
@@ -1639,7 +1788,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                             continue;
                         }
                         let held: BTreeSet<u32> = fast_held_slots(&lock(&state), burn.n).into_iter().chain(taken_now.iter().copied()).chain(slow_held.iter().copied()).collect();
-                        match crate::fast_release::assemble(&finality, &proof, &capture, &burn, &attestation, &rules)
+                        match crate::fast_release::assemble_learned(&finality, &proof, &capture, &burn, &attestation, &rules, &learned)
                             .map_err(|why| anyhow!("{why}"))
                             .and_then(|objects| crate::fast_release::release_with_free(&node.client, &rules, &objects, &burn, None, &held))
                         {

@@ -553,6 +553,10 @@ pub struct FastLaneResponse {
     /// The horizon of a fast release, in blocks.
     pub reconcile_blocks: u64,
     pub records: Vec<FastRecordInfo>,
+    /// v1.7.2 R: the game implementations the branch learned (20 bytes hex,
+    /// in chain order); empty below v1.7.2 (and from a node of before).
+    #[serde(default)]
+    pub learned_game_impls: Vec<String>,
 }
 
 /// The `getFastLane` answer for the tip's destination state `state`.
@@ -583,6 +587,9 @@ pub fn fast_lane_of(
         closed_keys,
         deficit: lane.map_or(0, |l| l.deficit()),
         reconcile_blocks: fast.reconcile_blocks,
+        learned_game_impls: lane
+            .map(|l| l.learned_game_impls.iter().map(hex::encode).collect())
+            .unwrap_or_default(),
         records: lane
             .map(|l| {
                 l.records
@@ -780,6 +787,14 @@ mod fast_lane_tests {
         assert_eq!(lane.records.len(), 1);
         assert_eq!(lane.records[0].owner, hex::encode([0xa1; 32]));
         assert_eq!(lane.reconcile_blocks, 14_400);
+        // v1.7.2 R: the implementations the branch learned, in chain order
+        // (the relay judges their clones by them).
+        assert!(lane.learned_game_impls.is_empty());
+        state.fast.learned_game_impls = vec![[0x25; 20], [0x26; 20]];
+        assert_eq!(
+            fast_lane_of(Some(&state), 120, &rules).learned_game_impls,
+            vec![hex::encode([0x25; 20]), hex::encode([0x26; 20])]
+        );
         // This build below its height (the test chain's is armed at 8 982,
         // the others dormant): not active, nothing remembered; the build's
         // key as it has it (none but on the test chain).

@@ -770,3 +770,22 @@ fn f7_the_fast_secret_is_never_read_through_a_link() {
     let e = load_fast_secret(&link).err().expect("refused through a link").to_string();
     assert!(e.contains("link") || e.contains("refused"), "{e}");
 }
+
+/// v1.7.2 R: the relay signs a game whose factory implementation the branch learned (`judge_learned`, the node's
+/// `getFastLane`), only where the pins learn; `judge` (no learned set) and pins that do not learn refuse it.
+#[test]
+fn v1_7_2_r_a_clone_of_a_learned_implementation_is_signed_only_where_the_pins_learn() {
+    use jetsam_chain::consensus::destination::base_read::{BaseParams, BASE_SEPOLIA_GAME_CODE_TEMPLATE};
+    let learning = BaseParams { game_code_template: Some(BASE_SEPOLIA_GAME_CODE_TEMPLATE), ..BASE_SEPOLIA };
+    let mut game = real_game();
+    game.factory_impl = [0xbd; 20];
+    let with = |params: &BaseParams, learned: &[[u8; 20]]| {
+        judge_learned(&game, params, learned, &bases(), &ancestors(), &domain())
+    };
+    let refused = Err(Refusal::UnknownImplementation([0xbd; 20]));
+    assert_eq!(with(&learning, &[]), refused);
+    assert_eq!(with(&learning, &[[0x11; 20]]), refused);
+    assert_eq!(with(&BASE_SEPOLIA, &[[0xbd; 20]]), refused, "pins that do not learn");
+    assert_eq!(judge(&game, &learning, &bases(), &ancestors(), &domain()), refused);
+    assert_eq!(with(&learning, &[[0xbd; 20]]), verdict(&real_game(), &bases(), &ancestors()));
+}
