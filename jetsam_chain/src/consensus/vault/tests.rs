@@ -2537,6 +2537,30 @@ fn release_shape_ok_refuses_the_fast_lane_tags() {
     assert!(release_shape_ok(&tagged(*b"JTMF0000"), MICRO_PER_JTM, &rules));
 }
 
+/// v1.7.2 R, as RC-8: from v1.7.2's height on the block rule refuses every
+/// user output carrying the `JTMBGC01` tag with value
+/// (`GameCodeMarkerCarriesValue`), so a burn owned by one is never payable;
+/// node policy refuses it before that height too (the height is no input of
+/// the predicate). A `JTMBGC` prefix that is not the tag stays ordinary.
+#[test]
+fn release_shape_ok_refuses_the_game_code_tag() {
+    use crate::consensus::destination::fast::{game_code_marker, GAME_CODE_MARKER_TAG};
+    let rules = rules();
+    for owner in [tagged(GAME_CODE_MARKER_TAG), game_code_marker(&[0x25; 20])] {
+        assert!(
+            !release_shape_ok(&owner, MICRO_PER_JTM, &rules),
+            "{owner:?}: never payable"
+        );
+        let r = release(1, owner, MICRO_PER_JTM);
+        assert_eq!(
+            check_release_group(&pages(release_group(100, &r, 0, FEE)), &r, &rules, 0),
+            Err(VaultError::ReleaseShape { group: 0 }),
+            "{owner:?}: refused at admission"
+        );
+    }
+    assert!(release_shape_ok(&tagged(*b"JTMBGC02"), MICRO_PER_JTM, &rules));
+}
+
 /// RC-5 (audit 13/11), the premise: a release travels in one group, in one
 /// block. A group of 1 020 vault inputs fits a template (the builder's own
 /// predicate, which the mempool admits groups by); a group of 1 021 is no

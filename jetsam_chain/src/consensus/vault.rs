@@ -1028,13 +1028,16 @@ pub fn check_plain_vault_transaction(
 /// porte R's causes 1-6): not the vault, not one of the 13 marker tags
 /// (destination, guardians, clients) nor the fast lane's two (RC-8: from the
 /// return over Base on, the block rule refuses any output carrying one with
-/// value), not one of the guardians' two pools, and `RELEASE_FEE ≤ amount ≤`
+/// value) nor v1.7.2 R's `JTMBGC01` (refused with value from v1.7.2's height
+/// on, here at every height, as RC-8), not one of the guardians' two pools,
+/// and `RELEASE_FEE ≤ amount ≤`
 /// the window cap. The mempool refuses a release of any other shape at
 /// admission (T2.5); the robots and the CLI check with it. `rules` are those
 /// of the block (D123: [`VaultRules::at`] its height). Node policy: no block
 /// rule reads it (the advance rule reads [`payee_shape_ok`]).
 pub fn release_shape_ok(owner: &Address, amount: u64, rules: &VaultRules) -> bool {
     crate::consensus::destination::fast::fast_marker_kind(owner).is_none()
+        && !crate::consensus::destination::fast::is_game_code_marker(owner)
         && payee_shape_ok(owner, amount, rules)
 }
 
