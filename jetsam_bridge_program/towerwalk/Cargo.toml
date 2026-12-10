@@ -1,6 +1,7 @@
 [package]
 name = "jetsam_bridge_towerwalk"
-version.workspace = true
+# Pinned to the version of the guests deployed on Base: see jetsam_bridge_program/core/Cargo.toml.
+version = "1.7.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false

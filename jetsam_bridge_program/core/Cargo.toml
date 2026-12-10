@@ -1,6 +1,9 @@
 [package]
 name = "jetsam_bridge_program"
-version.workspace = true
+# Pinned, not the workspace's: this crate is compiled into the bridge's SP1 guests, and its version
+# enters cargo's crate id there, hence the guest ELF (and, as 1.7.1 showed, its vkey). 1.7.0 is the
+# version the guests deployed on Base were built with. Same pin in towerwalk and jetsam_vault_rule.
+version = "1.7.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
