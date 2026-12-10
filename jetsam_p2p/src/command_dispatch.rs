@@ -198,6 +198,7 @@ fn classify(command: &NetworkCommand) -> CommandClass {
         | BootstrapComplete
         | RefusedBranchPeers { .. }
         | ProbingPeers { .. }
+        | NetworkHeightKnown { .. }
         | PeerCount { .. }
         | PeerVersions { .. }
         | AdvanceSnapshotGeneration { .. }

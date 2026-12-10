@@ -12404,6 +12404,8 @@ async fn handle_p2p_events(
     // The verdicts last handed to the P2P layer, which keeps
     // those peers out of its neighbour slots and seed replacement.
     let mut refused_branch_peers_sent = std::collections::HashSet::new();
+    // v1.7.2: the network height last handed to the P2P layer's gate.
+    let mut network_height_sent = 0u64;
     // T3.10b: the probes of the refused branches (`branch_observer_node`).
     let mut branch_probes = jetsam_node::branch_observer_node::BranchProbes::new(branch_observer);
     match peer_chain_evidence.load_verdicts(
@@ -19025,6 +19027,19 @@ async fn handle_p2p_events(
                     .is_ok()
             {
                 refused_branch_peers_sent = refused_branch_peers;
+            }
+            // v1.7.2: the outdated-peer gate reads the height the network is
+            // known to have reached (validated headers, commits), so a fresh
+            // node applies it too and drops the peers it kept while low.
+            let network_height = highest_announced.max(canonical_tip_changes.borrow().height);
+            if network_height != network_height_sent
+                && p2p_cmd
+                    .try_send(jetsam_p2p::NetworkCommand::NetworkHeightKnown {
+                        height: network_height,
+                    })
+                    .is_ok()
+            {
+                network_height_sent = network_height;
             }
             // T3.10b: the refused branches are probed and recorded; a probed
             // peer's connection is kept meanwhile (`ProbingPeers`).

@@ -194,6 +194,29 @@ async fn spawn_hostile_peer(agent: String) -> (PeerId, u16) {
     (peer, port)
 }
 
+/// While v1.7.2 is dormant, telling the reactor the network passed any height
+/// disconnects no outdated peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_network_height_drops_no_peer_while_v1_7_2_is_dormant() {
+    assert!(jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT.is_none());
+    let (outdated_peer, port) = spawn_hostile_peer("jetsam/1.7.1 (v1.6=5760)".into()).await;
+    let node_dir = tempfile::tempdir().unwrap();
+    let node = start(node_dir.path(), free_port()).await;
+    let mut events = node.subscribe();
+    node.dial(format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap())
+        .await;
+    connected_peer(&mut events, Some(outdated_peer)).await;
+    verified_entry(&node, outdated_peer).await;
+
+    node.cmd_tx
+        .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height: u64::MAX })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(verified_entry(&node, outdated_peer).await.connected);
+    assert_eq!(P2PNetwork::peer_count_via(&node.cmd_tx).await, Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hostile_version_is_bounded_and_changes_nothing_about_admission() {
     // Control characters, an ANSI escape, non-ASCII, and far more than any

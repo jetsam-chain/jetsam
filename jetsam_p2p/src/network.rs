@@ -3342,6 +3342,11 @@ pub enum NetworkCommand {
     /// connection to each is kept while the probe lasts, at most 8 peers and
     /// 10 minutes per verdict; none of them holds a neighbour slot.
     ProbingPeers { peers: Vec<PeerId> },
+    /// v1.7.2: the highest height this node knows the network has reached
+    /// (its committed tip or best natively validated header). Read by the
+    /// outdated-peer gate in place of the bare local tip, so a fresh node
+    /// applies it too; connected peers it now refuses are dropped.
+    NetworkHeightKnown { height: u64 },
     /// Get current peer count.
     PeerCount {
         reply: tokio::sync::oneshot::Sender<usize>,
@@ -4475,7 +4480,7 @@ async fn run_swarm(
                 &mut pending_history_step_requests,
                 &mut automatic_peers,
                 &sync_paths,
-                &observed_peer_versions,
+                &mut observed_peer_versions,
             )
             .await;
         }
@@ -5017,7 +5022,7 @@ async fn run_swarm(
                         &mut pending_history_step_requests,
                         &mut automatic_peers,
                         &sync_paths,
-                        &observed_peer_versions,
+                        &mut observed_peer_versions,
                     )
                     .await,
                     // Handled by the client-object transport.
@@ -6462,7 +6467,7 @@ async fn handle_network_command(
     >,
     automatic_peers: &mut AutomaticPeerState,
     sync_paths: &PeerSyncPaths,
-    observed_peer_versions: &crate::peer_versions::ObservedPeerVersions,
+    observed_peer_versions: &mut crate::peer_versions::ObservedPeerVersions,
 ) {
     match cmd {
         NetworkCommand::AnnounceBlock { bundle } => {
@@ -6580,6 +6585,21 @@ async fn handle_network_command(
         }
         NetworkCommand::ProbingPeers { peers } => {
             automatic_peers.set_probing_peers(peers, Instant::now());
+        }
+        NetworkCommand::NetworkHeightKnown { height } => {
+            // Peers admitted while this node was below J - 1 are dropped the
+            // moment it knows the network crossed it (dormant without J).
+            observed_peer_versions.note_network_height(height);
+            let v1_7_2 = jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT;
+            for peer in observed_peer_versions.outdated_connected_with(v1_7_2, 0) {
+                let _ = swarm.disconnect_peer_id(peer);
+                swarm.behaviour_mut().kad.remove_peer(&peer);
+                tracing::warn!(
+                    peer = %peer,
+                    height,
+                    "closing peer announcing a release older than 1.7.2: the network reached the v1.7.2 height"
+                );
+            }
         }
         NetworkCommand::PeerCount { reply } => {
             let count = sync_paths.dispatchable_peer_count();
@@ -7406,8 +7426,10 @@ async fn handle_swarm_event(
                 );
                 return;
             }
-            // v1.7.2 (dormant while its height is unset): from tip + 1 ≥ J, a
-            // peer announcing an older release builds blocks this node refuses.
+            // v1.7.2 (dormant while its height is unset): from h + 1 ≥ J, h the
+            // local tip or the height the node knows the network reached (a
+            // fresh node is at 0), a peer announcing an older release builds
+            // blocks this node refuses.
             let local_tip = match jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT {
                 Some(_) => chain_store
                     .get_chain_tip()
@@ -7416,14 +7438,15 @@ async fn handle_swarm_event(
                     .map_or(0, |(height, _)| height),
                 None => 0,
             };
-            if crate::peer_versions::refuses_outdated_peer(&info.agent_version, local_tip) {
+            let known_height = observed_peer_versions.gate_height(local_tip);
+            if crate::peer_versions::refuses_outdated_peer(&info.agent_version, known_height) {
                 sync_paths.mark_closing(connection_id);
                 let _ = swarm.close_connection(connection_id);
                 swarm.behaviour_mut().kad.remove_peer(&peer_id);
                 tracing::warn!(
                     peer = %peer_id,
                     agent = %crate::peer_versions::sanitize_agent_version(&info.agent_version),
-                    local_tip,
+                    known_height,
                     "closing peer announcing a release older than 1.7.2: an outdated node version"
                 );
                 return;
@@ -7566,8 +7589,8 @@ async fn handle_swarm_event(
                     successful_peer_cache.record_success(peer_id, addr);
                 }
             }
-            // Informative only: recorded for the operator's adoption count,
-            // after every admission decision above, and read by nothing else.
+            // Recorded for the operator's adoption count, after every admission
+            // decision above, and read by nothing else than the v1.7.2 gate.
             let seen_unix = crate::peer_versions::unix_now_secs();
             observed_peer_versions.observe(peer_id, &info.agent_version, seen_unix);
             successful_peer_cache.note_agent_version(peer_id, &info.agent_version);
@@ -8371,7 +8394,23 @@ async fn handle_swarm_event(
                 }
                 return;
             }
-            if let Err(error) = validate_header_batch_shape(&records) {
+            // v1.7.2: no header an outdated peer serves past J - 1 is taken.
+            let outdated = observed_peer_versions.refuses_data_from_with(
+                jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT,
+                &peer,
+                records.last().map_or(0, |record| record.header.height),
+            );
+            if outdated {
+                let _ = swarm.disconnect_peer_id(peer);
+            }
+            let shape = validate_header_batch_shape(&records);
+            if let Err(error) = shape.and_then(|()| {
+                if outdated {
+                    Err("headers from a release older than 1.7.2 past the v1.7.2 height")
+                } else {
+                    Ok(())
+                }
+            }) {
                 tracing::warn!(from = %peer, error, "invalid header batch response — dropped");
                 match pending.kind {
                     HeaderRequestKind::General => {
@@ -9011,6 +9050,26 @@ async fn handle_swarm_event(
                     .send(NetworkEvent::StateManifestRequestFailed {
                         generation: pending.generation,
                         from: pending.peer,
+                        requester_height: pending.requester_height,
+                        requested_manifest_digest: pending.requested_manifest_digest,
+                        kind: RequestFailureKind::InvalidResponse,
+                    })
+                    .await;
+                return;
+            }
+            // v1.7.2: no manifest an outdated peer serves past J - 1 is taken.
+            let outdated = observed_peer_versions.refuses_data_from_with(
+                jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT,
+                &peer,
+                response.tip_height.max(response.bridge_tip_height),
+            );
+            if outdated {
+                let _ = swarm.disconnect_peer_id(peer);
+                tracing::warn!(peer = %peer, "manifest from a release older than 1.7.2 past the v1.7.2 height — dropped");
+                let _ = required_event_tx
+                    .send(NetworkEvent::StateManifestRequestFailed {
+                        generation: pending.generation,
+                        from: peer,
                         requester_height: pending.requester_height,
                         requested_manifest_digest: pending.requested_manifest_digest,
                         kind: RequestFailureKind::InvalidResponse,
