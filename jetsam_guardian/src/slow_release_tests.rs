@@ -957,7 +957,8 @@ fn the_newest_game_base_holds_valid_and_captured_is_the_one_taken() {
         asked.push(address[0]);
         proof_of_game(address)
     };
-    let valid = newest_valid_game(&found, &l1, &BASE_SEPOLIA, &capture_of, &mut proof_of)
+    let no_anchor = || -> anyhow::Result<GameProof> { panic!("v1.7.1's rule never reads the anchor") };
+    let valid = newest_valid_game(&found, &l1, &BASE_SEPOLIA, &capture_of, &mut proof_of, &mut no_anchor.clone())
         .expect("read")
         .expect("one holds");
     assert_eq!(valid.game, w.game());
@@ -968,7 +969,8 @@ fn the_newest_game_base_holds_valid_and_captured_is_the_one_taken() {
     // None holds.
     let none = vec![game(14, 0x14, GAME_STATUS_IN_PROGRESS, block), game(13, 0x22, GAME_STATUS_DEFENDER_WINS, block)];
     assert_eq!(
-        newest_valid_game(&none, &l1, &BASE_SEPOLIA, &capture_of, &mut |a: &[u8; 20]| proof_of_game(a)).unwrap(),
+        newest_valid_game(&none, &l1, &BASE_SEPOLIA, &capture_of, &mut |a: &[u8; 20]| proof_of_game(a), &mut no_anchor.clone())
+            .unwrap(),
         None
     );
 }
@@ -1342,4 +1344,144 @@ fn both_lanes_racing_for_one_burn_get_it_paid_once() {
     pool.hold(DestinationIntent::Release(intent_of(slow(&a, &[10, 11, 12]), None))).unwrap();
     assert_eq!(pool.releases().count(), 1);
     assert_eq!(pool.releases().next().unwrap().fast, None);
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.2: from its activation on, the slow lane proves the registry's anchor
+// ---------------------------------------------------------------------------
+//
+// `base_main_l1_anchor.json` (the consensus's vector): Base mainnet's
+// `anchorGame` `0xbed4…524d` (L2 66 408 360) under the finalized L1 block
+// 26 600 137, served here as an L1 RPC would serve it.
+
+use jetsam_chain::consensus::destination::base_read::{verify_valid_game, BASE_MAINNET_V1_7_0};
+
+const ANCHORED: BaseParams = BaseParams { anchored: true, ..BASE_MAINNET_V1_7_0 };
+
+fn anchor_fixture() -> Value {
+    serde_json::from_str(&testdata("jetsam_chain/src/consensus/destination/testdata/base_main_l1_anchor.json"))
+        .expect("json")
+}
+
+/// An L1 RPC serving the anchor vector at its block only; it keeps what it was asked.
+struct AnchorL1 {
+    c: Value,
+    asked: RefCell<Vec<(String, String)>>,
+}
+
+impl AnchorL1 {
+    fn new() -> Self {
+        Self { c: anchor_fixture(), asked: RefCell::new(Vec::new()) }
+    }
+}
+
+impl crate::base_capture::BaseRpc for AnchorL1 {
+    fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let c = &self.c;
+        let tag = format!("0x{:x}", c["l1"]["number"].as_u64().unwrap());
+        let last = params.as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
+        anyhow::ensure!(last == tag, "{method} at {last}, not the finalized block {tag}");
+        let first = |p: &Value| p.as_str().unwrap().to_lowercase();
+        let (target, answer) = match method {
+            "eth_getStorageAt" => {
+                assert_eq!(w32(&params[1]), w32(&json!("0x2")), "the registry's anchorGame is slot 2");
+                (first(&params[0]), json!(format!("0x{:0>64}", hex::encode(a20(&c["truth"]["asr.anchorGame"])))))
+            }
+            "eth_getCode" => (first(&params[0]), c["game"]["code"].clone()),
+            "eth_call" => {
+                (first(&params[0]["to"]), json!(format!("0x{:0>64}", hex::encode(a20(&c["contracts"]["portal"])))))
+            }
+            "eth_getProof" => {
+                let address = first(&params[0]);
+                let reply = c["proofs"].as_object().unwrap().values().find(|p| first(&p["address"]) == address);
+                (address, reply.cloned().ok_or_else(|| anyhow!("no proof of {}", first(&params[0])))?)
+            }
+            other => bail!("{other}: not served"),
+        };
+        self.asked.borrow_mut().push((method.to_string(), target));
+        Ok(answer)
+    }
+}
+
+fn anchor_l1(c: &Value) -> FinalizedExecution {
+    real_l1(c)
+}
+
+#[test]
+fn v1_7_2_the_slow_lane_proves_the_registry_anchor_and_never_the_game_account() {
+    let rpc = AnchorL1::new();
+    let c = rpc.c.clone();
+    let l1 = anchor_l1(&c);
+    let anchor = a20(&c["truth"]["asr.anchorGame"]);
+    let proof = crate::fast_release::read_anchor_proof(&rpc, &ANCHORED, l1.block_number).expect("built");
+    assert_eq!(proof.game, anchor);
+    assert_eq!(proof.args, h(&c["game"]["args"]), "the clone's immutable arguments");
+    assert!(proof.game_account.account.is_empty() && proof.game_account.slots.is_empty());
+    assert_eq!(proof.anchor_state_registry.slots.len(), 6, "v1.7.1's five, then anchorGame");
+    // Exactly what consensus accepts under the anchored pins, and the slow lane's own judgment agrees.
+    let valid = verify_valid_game(l1.state_root, l1.timestamp.unwrap(), &ANCHORED, &proof).expect("consensus accepts it");
+    assert_eq!(valid.game, anchor);
+    assert_eq!(valid.l2_block_number, c["truth"]["game.l2SequenceNumber"].as_u64().unwrap());
+    assert_eq!(slow_game_under(&l1, &ANCHORED, &proof), Ok(valid));
+    // No account proof of the game is asked.
+    let game = format!("0x{}", hex::encode(anchor));
+    assert!(!rpc.asked.borrow().iter().any(|(m, t)| m == "eth_getProof" && *t == game));
+}
+
+#[test]
+fn v1_7_2_anchored_the_game_taken_is_the_anchor_once_its_block_is_captured() {
+    let rpc = AnchorL1::new();
+    let c = rpc.c.clone();
+    let l1 = anchor_l1(&c);
+    let anchor = a20(&c["truth"]["asr.anchorGame"]);
+    let anchor_block = c["truth"]["game.l2SequenceNumber"].as_u64().unwrap();
+    let w = world();
+    let capture = Capture { block: anchor_block, ..w.capture() };
+    // A newer captured game the defender won: not the anchor, never read.
+    let found = vec![CapturedGame { index: 99, game: [0x99; 20], l2_block: anchor_block + 1_800, status: GAME_STATUS_DEFENDER_WINS }];
+    let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
+    let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &ANCHORED, l1.block_number);
+    let captured = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == anchor_block).then(|| capture.clone())) };
+    let valid = newest_valid_game(&found, &l1, &ANCHORED, &captured, &mut no_game, &mut anchor_of)
+        .expect("read")
+        .expect("the anchor");
+    assert_eq!(valid.game.game, anchor);
+    assert_eq!(valid.game.l2_block_number, anchor_block);
+    assert!(valid.proof.game_account.slots.is_empty());
+    assert_eq!(valid.capture, capture);
+    // Its Base block not captured yet: nothing, the burns wait (no error).
+    let none = |_: u64| -> anyhow::Result<Option<Capture>> { Ok(None) };
+    assert_eq!(newest_valid_game(&found, &l1, &ANCHORED, &none, &mut no_game, &mut anchor_of).expect("read"), None);
+}
+
+/// Base mainnet's pins rotating to the anchored rule at 100, as v1.7.2 does at its activation.
+const ROTATED: [(u64, BaseParams); 1] = [(100, ANCHORED)];
+const PINS: BaseParams = BaseParams { rotations: &ROTATED, ..BASE_MAINNET_V1_7_0 };
+
+#[test]
+fn v1_7_2_the_slow_lane_proves_by_the_pins_of_the_nodes_next_block() {
+    let rules = world().rules();
+    let below = slow_rules_at(&rules, &PINS, 99);
+    let at = slow_rules_at(&rules, &PINS, 100);
+    assert!(!below.base_return.base.anchored, "below the activation: v1.7.1's rule");
+    assert!(at.base_return.base.anchored && slow_rules_at(&rules, &PINS, 101).base_return.base.anchored);
+    // Only Base's pins change: the bridge, the vault, the anchor are the rules given.
+    assert_eq!((below.bridge, below.vault, below.anchor), (rules.bridge, rules.vault, rules.anchor));
+    assert_eq!((at.bridge, at.vault, at.anchor), (rules.bridge, rules.vault, rules.anchor));
+    // Pins already rotated by `effective_at(u64::MAX)` are not where the next block's are read.
+    let rotated_rules = DestinationRules { base_return: BaseReturnRules { base: PINS.at(u64::MAX), ..rules.base_return }, ..rules };
+    assert!(!slow_rules_at(&rotated_rules, &PINS, 99).base_return.base.anchored);
+
+    // Below it, the v1.7.1 shape: a listed game's own proof (its account read), never the anchor.
+    let w = world();
+    let (l1, captured) = (w.l1(), w.capture());
+    let found = vec![CapturedGame { index: 1, game: w.game().game, l2_block: captured.block, status: GAME_STATUS_DEFENDER_WINS }];
+    let capture_of = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == captured.block).then(|| captured.clone())) };
+    let mut never = || -> anyhow::Result<GameProof> { panic!("below the activation the anchor is not read") };
+    let v171 = DestinationRules { base_return: BaseReturnRules { base: BASE_SEPOLIA, ..rules.base_return }, ..rules };
+    let params = slow_rules_at(&v171, &BASE_SEPOLIA, 99).base_return.base;
+    let valid = newest_valid_game(&found, &l1, &params, &capture_of, &mut |_: &[u8; 20]| Ok(w.proof.clone()), &mut never)
+        .expect("read")
+        .expect("the listed game");
+    assert!(!valid.proof.game_account.slots.is_empty(), "v1.7.1 reads the game's own account");
 }

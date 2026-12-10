@@ -831,13 +831,23 @@ pub struct ValidFound {
 /// The newest of `found` (by factory index, whatever their order) that Base
 /// holds valid under the L1 block `l1` (`judge_game` on its proof,
 /// `proof_of`), resolved for the defender and captured (`capture_of`).
+/// v1.7.2 (`params.anchored`): the registry's anchor only (`anchor_of`),
+/// `found` unread; `None` while it is refused or its Base block not captured.
 pub fn newest_valid_game(
     found: &[CapturedGame],
     l1: &FinalizedExecution,
     params: &BaseParams,
     capture_of: &dyn Fn(u64) -> anyhow::Result<Option<Capture>>,
     proof_of: &mut dyn FnMut(&[u8; 20]) -> anyhow::Result<GameProof>,
+    anchor_of: &mut dyn FnMut() -> anyhow::Result<GameProof>,
 ) -> anyhow::Result<Option<ValidFound>> {
+    if params.anchored {
+        let proof = anchor_of()?;
+        let Ok(game) = slow_game_under(l1, params, &proof) else {
+            return Ok(None);
+        };
+        return Ok(capture_of(game.l2_block_number)?.map(|capture| ValidFound { game, proof, capture }));
+    }
     let mut newest_first: Vec<&CapturedGame> = found.iter().collect();
     newest_first.sort_by(|a, b| b.index.cmp(&a.index));
     for game in newest_first {
@@ -857,6 +867,15 @@ pub fn newest_valid_game(
         }
     }
     Ok(None)
+}
+
+/// The rules the slow lane builds by for the node's next block `next`:
+/// `rules` with Base's pins in force at `next` (`pins.at(next)`, `pins` the
+/// unrotated table: v1.7.2 anchored from its activation on).
+pub fn slow_rules_at(rules: &DestinationRules, pins: &BaseParams, next: u64) -> DestinationRules {
+    let mut at = *rules;
+    at.base_return.base = pins.at(next);
+    at
 }
 
 /// A burn the slow lane releases this pass, with V2's payee.

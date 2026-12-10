@@ -36,7 +36,7 @@ use anyhow::{anyhow, bail, Context};
 use serde_json::{json, Value};
 
 use jetsam_chain::consensus::destination::base_read::{
-    encode_game_proof, encode_output_root_preimage, game_proof_slots, judge_game_fast,
+    anchor_proof_slots, encode_game_proof, encode_output_root_preimage, game_proof_slots, judge_game_fast,
     open_output_root, read_game_facts, BaseGameError, BaseParams, BaseReturnError, ContractProof,
     GameProof, OutputRootPreimage, ValidGame,
 };
@@ -563,6 +563,51 @@ pub fn read_game_proof(
         anchor_state_registry: prove(&params.anchor_state_registry, &slots.anchor_state_registry)?,
         dispute_game_factory: prove(&params.dispute_game_factory, &slots.dispute_game_factory)?,
         game_account: prove(game, &slots.game)?,
+        system_config: prove(&params.system_config, &slots.system_config)?,
+        superchain_config: prove(&params.superchain_config, &slots.superchain_config)?,
+        args,
+    })
+}
+
+/// v1.7.2 (`BaseParams::anchored`): the proof of the registry's `anchorGame`
+/// (slot 2) under the L1 block `block`: its immutable arguments out of its
+/// clone's code (`eth_getCode`), then the slots of [`anchor_proof_slots`];
+/// the game's own account is not read (`game_account` empty).
+pub fn read_anchor_proof(l1: &dyn BaseRpc, params: &BaseParams, block: u64) -> anyhow::Result<GameProof> {
+    let tag = format!("0x{block:x}");
+    let text = |v: Value, what: &str| -> anyhow::Result<String> {
+        v.as_str().map(str::to_string).ok_or_else(|| anyhow!("{what}: not a string"))
+    };
+    let at = |address: &[u8; 20]| format!("0x{}", hex::encode(address));
+    let slot = text(
+        l1.rpc("eth_getStorageAt", json!([at(&params.anchor_state_registry), "0x2", tag]))?,
+        "eth_getStorageAt",
+    )?;
+    let game: [u8; 20] = crate::base_capture::hex32_of(&slot)?[12..].try_into().expect("20");
+    if game == [0u8; 20] {
+        bail!("the registry has no anchor game");
+    }
+    let code = crate::base_capture::hex_bytes(&text(l1.rpc("eth_getCode", json!([at(&game), tag]))?, "eth_getCode")?)?;
+    if crate::basezk::clone_implementation(&code).is_none() {
+        bail!("the anchor game {} is not a clone with immutable arguments", at(&game));
+    }
+    let args = code[crate::basezk::CLONE_HEAD..code.len() - 2].to_vec();
+    let portal: [u8; 20] = crate::fast::call(l1, &params.system_config, "optimismPortal()", &[], &tag)?
+        .get(12..32)
+        .ok_or_else(|| anyhow!("optimismPortal(): answer too short"))?
+        .try_into()
+        .expect("20");
+    let slots = anchor_proof_slots(params, &game, &args, &portal)
+        .ok_or_else(|| anyhow!("the anchor game's arguments are not of an anchored read's length"))?;
+    let prove = |address: &[u8; 20], keys: &[[u8; 32]]| -> anyhow::Result<ContractProof> {
+        let keys_hex: Vec<String> = keys.iter().map(|k| format!("0x{}", hex::encode(k))).collect();
+        contract_proof_of(&l1.rpc("eth_getProof", json!([at(address), keys_hex, tag]))?, address, keys)
+    };
+    Ok(GameProof {
+        game,
+        anchor_state_registry: prove(&params.anchor_state_registry, &slots.anchor_state_registry)?,
+        dispute_game_factory: prove(&params.dispute_game_factory, &slots.dispute_game_factory)?,
+        game_account: ContractProof { account: Vec::new(), slots: Vec::new() },
         system_config: prove(&params.system_config, &slots.system_config)?,
         superchain_config: prove(&params.superchain_config, &slots.superchain_config)?,
         args,

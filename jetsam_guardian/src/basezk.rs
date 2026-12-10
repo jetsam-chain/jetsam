@@ -97,7 +97,7 @@ pub const MAX_SUBMIT_ATTEMPTS: u32 = 3;
 /// `eth_call`s per JSON-RPC batch.
 const CALL_BATCH: usize = 100;
 /// Bytes of a Solady clone's code before its immutable arguments (`base_read::clone_code`).
-const CLONE_HEAD: usize = 0x62;
+pub(crate) const CLONE_HEAD: usize = 0x62;
 
 /// `N` bytes, written `0x…` in the configuration and the state.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

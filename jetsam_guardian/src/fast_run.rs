@@ -38,8 +38,8 @@ use blst::min_pk::SecretKey;
 use serde_json::{json, Value};
 
 use jetsam_chain::consensus::destination::base_read::{
-    encode_game_proof, encode_output_root_preimage, judge_game, open_output_root,
-    read_game_facts, BaseParams, GameProof, OutputRootPreimage, ValidGame,
+    encode_game_proof, encode_output_root_preimage, open_output_root, verify_valid_game, BaseParams,
+    GameProof, OutputRootPreimage, ValidGame,
 };
 use jetsam_chain::consensus::destination::fast::{
     ContradictionEntry, FastContradiction, FastRevocation, FAST_REVOKE_DST, KEY_BYTES,
@@ -561,15 +561,15 @@ pub fn fast_paid_of(v: &Value) -> anyhow::Result<Vec<FastPaid>> {
 }
 
 /// The game under `l1` read from `proof`, if Base holds it valid (the slow
-/// judgment: resolved for the defender, past its finality delay).
+/// judgment: resolved for the defender, past its finality delay; v1.7.2
+/// anchored: the registry's anchor), as consensus reads it (`verify_valid_game`).
 pub fn slow_game_under(
     l1: &FinalizedExecution,
     params: &BaseParams,
     proof: &GameProof,
 ) -> Result<ValidGame, AssemblyRefusal> {
     let l1_time = l1.timestamp.ok_or(AssemblyRefusal::NoL1Time)?;
-    let facts = read_game_facts(l1.state_root, params, proof).map_err(AssemblyRefusal::Game)?;
-    judge_game(&facts, l1_time, params).map_err(AssemblyRefusal::Game)
+    verify_valid_game(l1.state_root, l1_time, params, proof).map_err(AssemblyRefusal::Game)
 }
 
 /// The Base objects of a contradiction of `paid` under the valid `game`
@@ -1751,6 +1751,18 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                 Vec::new()
             })
         };
+        // v1.7.2: the slow lane and its contradictions prove by Base's pins of the node's next block (anchored from the
+        // activation on, v1.7.1's rule below it), never by `effective_at(u64::MAX)`'s
+        let slow_rules = if !open.is_empty() || !wanted.is_empty() {
+            let tip = node.client.call("getVaultState", json!([]))?["tip_height"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("getVaultState: tip_height"))?;
+            let pins = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.base;
+            crate::slow_release::slow_rules_at(&rules, &pins, tip.saturating_add(1))
+        } else {
+            rules
+        };
+        let slow_params = slow_rules.base_return.base;
         let mut valid = None;
         if !open.is_empty() || !wanted.is_empty() {
             // Only the games whose Base block was captured, their status read now (in batches); their address and
@@ -1786,9 +1798,10 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
             valid = crate::slow_release::newest_valid_game(
                 &found,
                 &l1_block,
-                &params,
+                &slow_params,
                 &|l2_block: u64| crate::base_capture::load(&captures, l2_block),
-                &mut |game: &[u8; 20]| crate::fast_release::read_game_proof(&l1, &params, game, l1_block.block_number),
+                &mut |game: &[u8; 20]| crate::fast_release::read_game_proof(&l1, &slow_params, game, l1_block.block_number),
+                &mut || crate::fast_release::read_anchor_proof(&l1, &slow_params, l1_block.block_number),
             )?;
         }
         if let Some(found) = valid.as_ref().filter(|_| !open.is_empty()) {
@@ -1833,7 +1846,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
         if !wanted.is_empty() {
             if let Err(e) = crate::slow_release::slow_release_pass(
                 &node.client,
-                &rules,
+                &slow_rules,
                 &wanted,
                 &finality,
                 valid.as_ref(),
