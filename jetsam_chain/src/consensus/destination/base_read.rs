@@ -130,6 +130,11 @@ pub struct BaseParams {
     /// table is not read (the pins in force keep this one: [`Self::at`] of the
     /// same height gives them again).
     pub rotations: &'static [(u64, BaseParams)],
+    /// v1.7.2: the slow lane reads the registry's anchor (`anchorGame`,
+    /// slot 2) instead of the game's code and state, so a new game
+    /// implementation chosen by Base is followed without a release; the four
+    /// proxies stay pinned. `false`: v1.7.1's rule ([`Self::game_impls`]).
+    pub anchored: bool,
 }
 
 impl BaseParams {
@@ -170,6 +175,7 @@ pub const BASE_MAINNET: BaseParams = BaseParams {
     finality_delay_seconds: 0,
     pause_expiry_seconds: 7_884_000,
     rotations: &[],
+    anchored: false,
 };
 
 /// Base Sepolia, read on Sepolia on 2026-11-09 (block 12 099 618): the same
@@ -189,6 +195,7 @@ pub const BASE_SEPOLIA: BaseParams = BaseParams {
     finality_delay_seconds: 0,
     pause_expiry_seconds: 7_884_000,
     rotations: &[],
+    anchored: false,
 };
 
 /// One contract read under a state root: its account proof, then the proofs
@@ -360,6 +367,8 @@ pub enum BaseGameError {
     /// The fast lane: the game was countered (a challenge proved one of its
     /// intermediate roots wrong).
     Countered,
+    /// v1.7.2's slow lane: the game is not the registry's `anchorGame`.
+    NotTheAnchor,
 }
 
 impl From<L1ReadError> for BaseGameError {
@@ -849,11 +858,260 @@ pub fn verify_valid_game(
     params: &BaseParams,
     proof: &GameProof,
 ) -> Result<ValidGame, BaseGameError> {
+    if params.anchored {
+        return judge_anchor(
+            &read_anchor_facts(l1_state_root, params, proof)?,
+            l1_timestamp,
+            params,
+        );
+    }
     judge_game(
         &read_game_facts(l1_state_root, params, proof)?,
         l1_timestamp,
         params,
     )
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.2: the slow lane through the registry's anchor
+// ---------------------------------------------------------------------------
+//
+// AnchorStateRegistry 3.7.0 (`0x4483…b99d`, source read 2026-12-10, report
+// `jetsam-v172_R1_RAPPORT_ASR.md`): `setAnchorState` is open to anyone but
+// stores a game only if `isGameClaimValid` holds (registered by the factory
+// with this registry, not blacklisted, not retired, not paused, respected,
+// finalized, DEFENDER_WINS) and its L2 number is above the anchor's
+// (ASR.sol:341-363). So being `anchorGame` stands for every check that needs
+// the game's own code. `getAnchorRoot` does not look again (ASR.sol:189-197):
+// the blacklist, the retirement and the pause are read again here, the
+// creation time from the factory's GameId (written in the transaction that
+// sets `createdAt`: DGF.sol:143-155,189; AggregateVerifier:473). The root
+// claim and the L2 number are the factory's (uuid = keccak(type, claim,
+// extraData) registered to this game): no code of the game is read.
+
+/// The registry's `anchorGame` (ASR 3.7.0, the third declared word).
+const ASR_ANCHOR_SLOT: u64 = 2;
+/// Index of `anchorGame` among the registry slots of an anchored proof,
+/// after v1.7.1's five ([`game_proof_slots`]).
+pub const ASR_SLOT_ANCHOR: usize = 5;
+/// The arguments an anchored read uses: creator, root claim, L1 head, then
+/// the first word of extraData (the L2 number).
+const ANCHOR_ARGS_MIN_BYTES: usize = 0x74;
+
+/// What an anchored proof shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnchorFacts {
+    pub game: Address,
+    /// The registry's `anchorGame`.
+    pub anchor_game: Address,
+    pub root_claim: Root,
+    pub l2_block_number: u64,
+    /// The factory's GameId for `(game_type, root_claim, extraData)`.
+    pub registered_proxy: Address,
+    pub registered_type: u32,
+    /// The GameId's timestamp: the game's `createdAt`.
+    pub created_at: u64,
+    pub blacklisted: bool,
+    pub retirement_timestamp: u64,
+    pub asr_system_config: Address,
+    pub asr_dispute_game_factory: Address,
+    pub superchain_config: Address,
+    pub optimism_portal: Address,
+    pub pause_global: Root,
+    pub pause_portal: Root,
+    /// Registry, factory, `SystemConfig`, `SuperchainConfig`.
+    pub implementations: [Address; 4],
+}
+
+/// The slots an anchored proof carries, in order: the registry's five of
+/// v1.7.1 then `anchorGame`; the factory's GameId and implementation; none of
+/// the game; `SystemConfig` and `SuperchainConfig` as in v1.7.1.
+pub fn anchor_proof_slots(
+    params: &BaseParams,
+    game: &Address,
+    args: &[u8],
+    optimism_portal: &Address,
+) -> Option<GameProofSlots> {
+    if args.len() < ANCHOR_ARGS_MIN_BYTES || args.len() > MAX_GAME_ARGS_BYTES {
+        return None;
+    }
+    let root_claim: Root = args[0x14..0x34].try_into().expect("32 bytes");
+    let uuid = game_uuid(params.game_type, &root_claim, &args[0x54..]);
+    Some(GameProofSlots {
+        anchor_state_registry: vec![
+            u256(ASR_SYSTEM_CONFIG_SLOT),
+            u256(ASR_FACTORY_SLOT),
+            mapping_slot(&padded(game), ASR_BLACKLIST_MAPPING),
+            u256(ASR_RETIREMENT_SLOT),
+            IMPLEMENTATION_SLOT,
+            u256(ASR_ANCHOR_SLOT),
+        ],
+        dispute_game_factory: vec![mapping_slot(&uuid, FACTORY_GAMES_MAPPING), IMPLEMENTATION_SLOT],
+        game: Vec::new(),
+        system_config: vec![
+            u256(SYSTEM_CONFIG_SUPERCHAIN_SLOT),
+            OPTIMISM_PORTAL_SLOT,
+            IMPLEMENTATION_SLOT,
+        ],
+        superchain_config: vec![
+            mapping_slot(&[0u8; 32], SUPERCHAIN_PAUSE_MAPPING),
+            mapping_slot(&padded(optimism_portal), SUPERCHAIN_PAUSE_MAPPING),
+            IMPLEMENTATION_SLOT,
+        ],
+    })
+}
+
+/// The facts of an anchored proof under an L1 state root.
+pub fn read_anchor_facts(
+    l1_state_root: Root,
+    params: &BaseParams,
+    proof: &GameProof,
+) -> Result<AnchorFacts, BaseGameError> {
+    let args = &proof.args;
+    if args.len() < ANCHOR_ARGS_MIN_BYTES
+        || args.len() > MAX_GAME_ARGS_BYTES
+        || !proof.game_account.account.is_empty()
+        || !proof.game_account.slots.is_empty()
+    {
+        return Err(BaseGameError::ProofShape);
+    }
+    let root_claim: Root = args[0x14..0x34].try_into().expect("32 bytes");
+    let l2_word: Root = args[0x54..0x74].try_into().expect("32 bytes");
+    if l2_word[..24] != [0u8; 24] {
+        return Err(BaseGameError::L2BlockOverflow);
+    }
+    let uuid = game_uuid(params.game_type, &root_claim, &args[0x54..]);
+    let (_, factory) = read_contract(
+        l1_state_root,
+        &params.dispute_game_factory,
+        &proof.dispute_game_factory,
+        &[mapping_slot(&uuid, FACTORY_GAMES_MAPPING), IMPLEMENTATION_SLOT],
+    )?;
+    let (_, asr) = read_contract(
+        l1_state_root,
+        &params.anchor_state_registry,
+        &proof.anchor_state_registry,
+        &[
+            u256(ASR_SYSTEM_CONFIG_SLOT),
+            u256(ASR_FACTORY_SLOT),
+            mapping_slot(&padded(&proof.game), ASR_BLACKLIST_MAPPING),
+            u256(ASR_RETIREMENT_SLOT),
+            IMPLEMENTATION_SLOT,
+            u256(ASR_ANCHOR_SLOT),
+        ],
+    )?;
+    let (_, system) = read_contract(
+        l1_state_root,
+        &params.system_config,
+        &proof.system_config,
+        &[
+            u256(SYSTEM_CONFIG_SUPERCHAIN_SLOT),
+            OPTIMISM_PORTAL_SLOT,
+            IMPLEMENTATION_SLOT,
+        ],
+    )?;
+    let optimism_portal = field_address(&system[1], 0);
+    let (_, superchain) = read_contract(
+        l1_state_root,
+        &params.superchain_config,
+        &proof.superchain_config,
+        &[
+            mapping_slot(&[0u8; 32], SUPERCHAIN_PAUSE_MAPPING),
+            mapping_slot(&padded(&optimism_portal), SUPERCHAIN_PAUSE_MAPPING),
+            IMPLEMENTATION_SLOT,
+        ],
+    )?;
+    Ok(AnchorFacts {
+        game: proof.game,
+        anchor_game: field_address(&asr[ASR_SLOT_ANCHOR], 0),
+        root_claim,
+        l2_block_number: field_u64(&l2_word, 0, 8),
+        // GameId: type (bits 224..256), timestamp (160..224), proxy (0..160).
+        registered_proxy: field_address(&factory[0], 0),
+        registered_type: field_u64(&factory[0], 28, 4) as u32,
+        created_at: field_u64(&factory[0], 20, 8),
+        blacklisted: asr[ASR_SLOT_BLACKLIST] != [0u8; 32],
+        retirement_timestamp: field_u64(&asr[ASR_SLOT_RETIREMENT], 4, 8),
+        asr_system_config: field_address(&asr[ASR_SLOT_SYSTEM_CONFIG], 2),
+        asr_dispute_game_factory: field_address(&asr[ASR_SLOT_FACTORY], 0),
+        superchain_config: field_address(&system[0], 0),
+        optimism_portal,
+        pause_global: superchain[0],
+        pause_portal: superchain[1],
+        implementations: [
+            field_address(&asr[ASR_SLOT_IMPLEMENTATION], 0),
+            field_address(&factory[1], 0),
+            field_address(&system[2], 0),
+            field_address(&superchain[2], 0),
+        ],
+    })
+}
+
+/// v1.7.2's slow-lane judgment: the pins and the wiring as v1.7.1, then the
+/// game is the anchor, registered by the factory for the pinned type, and
+/// still neither blacklisted nor retired nor paused at `l1_timestamp`.
+pub fn judge_anchor(
+    facts: &AnchorFacts,
+    l1_timestamp: u64,
+    params: &BaseParams,
+) -> Result<ValidGame, BaseGameError> {
+    let pinned = [
+        (
+            params.anchor_state_registry_impl,
+            BaseContract::AnchorStateRegistry,
+        ),
+        (
+            params.dispute_game_factory_impl,
+            BaseContract::DisputeGameFactory,
+        ),
+        (params.system_config_impl, BaseContract::SystemConfig),
+        (
+            params.superchain_config_impl,
+            BaseContract::SuperchainConfig,
+        ),
+    ];
+    for (read, (pin, contract)) in facts.implementations.iter().zip(pinned) {
+        if *read != pin {
+            return Err(BaseGameError::UnknownImplementation(contract));
+        }
+    }
+    if facts.asr_system_config != params.system_config {
+        return Err(BaseGameError::Wiring(BaseContract::SystemConfig));
+    }
+    if facts.asr_dispute_game_factory != params.dispute_game_factory {
+        return Err(BaseGameError::Wiring(BaseContract::DisputeGameFactory));
+    }
+    if facts.superchain_config != params.superchain_config {
+        return Err(BaseGameError::Wiring(BaseContract::SuperchainConfig));
+    }
+    if facts.anchor_game != facts.game {
+        return Err(BaseGameError::NotTheAnchor);
+    }
+    if facts.registered_proxy != facts.game || facts.registered_type != params.game_type {
+        return Err(BaseGameError::NotRegistered);
+    }
+    if facts.blacklisted {
+        return Err(BaseGameError::Blacklisted);
+    }
+    if facts.created_at <= facts.retirement_timestamp {
+        return Err(BaseGameError::Retired);
+    }
+    if pause_active(
+        &facts.pause_global,
+        l1_timestamp,
+        params.pause_expiry_seconds,
+    ) || pause_active(
+        &facts.pause_portal,
+        l1_timestamp,
+        params.pause_expiry_seconds,
+    ) {
+        return Err(BaseGameError::Paused);
+    }
+    Ok(ValidGame {
+        game: facts.game,
+        l2_block_number: facts.l2_block_number,
+        root_claim: facts.root_claim,
+    })
 }
 
 /// The output root of `preimage`.

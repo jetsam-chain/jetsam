@@ -1878,3 +1878,146 @@ fn synthetic_proposals_are_judged_through_their_proofs() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// v1.7.2: the slow lane reads the registry's anchor (R1, 2026-12-10)
+// ---------------------------------------------------------------------------
+//
+// `base_main_l1_anchor.json`: L1 block 26 600 137 (finalized), captured
+// 2026-12-10 by `eth_getProof` on a public RPC: the registry's `anchorGame`
+// (slot 2) = `0xbed4…524d` (L2 66 408 360, implementation `0xc08b…5a70`),
+// `isGameClaimValid` = true by `eth_call`, the factory's GameId timestamp =
+// `createdAt` = 1 796 474 675. The registry proof carries slot 2 last.
+
+fn main_anchor() -> Value {
+    fixture("base_main_l1_anchor.json")
+}
+
+/// The slow lane of v1.7.2: Base mainnet's pins, read through the anchor,
+/// with no game implementation known at all.
+const ANCHORED_MAINNET: BaseParams = BaseParams {
+    anchored: true,
+    game_impls: &[],
+    ..BASE_MAINNET
+};
+
+/// An anchored proof: the game's own account is not read (its code and
+/// storage are the implementation's business, vouched for by the registry).
+fn anchored_proof(c: &Value) -> GameProof {
+    GameProof {
+        game_account: ContractProof {
+            account: Vec::new(),
+            slots: Vec::new(),
+        },
+        ..game_proof(c)
+    }
+}
+
+fn anchored_facts() -> (AnchorFacts, u64) {
+    let c = main_anchor();
+    let facts =
+        read_anchor_facts(l1_root(&c), &ANCHORED_MAINNET, &anchored_proof(&c)).expect("reads");
+    (facts, l1_time(&c))
+}
+
+#[test]
+fn v1_7_2_the_anchor_is_valid_without_knowing_its_implementation() {
+    let c = main_anchor();
+    let got = verify_valid_game(l1_root(&c), l1_time(&c), &ANCHORED_MAINNET, &anchored_proof(&c));
+    assert_eq!(
+        got,
+        Ok(ValidGame {
+            game: address(&c["truth"]["asr.anchorGame"]),
+            l2_block_number: truth_u64(&c, "game.l2SequenceNumber"),
+            root_claim: word(&c["truth"]["game.rootClaim"]),
+        })
+    );
+}
+
+#[test]
+fn v1_7_2_anchor_facts_read_like_the_registry_and_the_factory() {
+    let c = main_anchor();
+    let (facts, _) = anchored_facts();
+    assert_eq!(facts.anchor_game, address(&c["truth"]["asr.anchorGame"]));
+    assert_eq!(facts.registered_proxy, address(&c["truth"]["factory.games.proxy"]));
+    assert_eq!(facts.registered_type, 621);
+    // The factory's timestamp is the game's createdAt (DGF.sol:189, AV.sol:473).
+    assert_eq!(facts.created_at, truth_u64(&c, "game.createdAt"));
+    assert_eq!(facts.retirement_timestamp, truth_u64(&c, "asr.retirementTimestamp"));
+    assert!(!facts.blacklisted);
+}
+
+#[test]
+fn v1_7_2_a_game_that_is_not_the_anchor_is_refused() {
+    let (mut facts, t) = anchored_facts();
+    facts.anchor_game[19] ^= 1;
+    assert_eq!(judge_anchor(&facts, t, &ANCHORED_MAINNET), Err(BaseGameError::NotTheAnchor));
+}
+
+#[test]
+fn v1_7_2_an_anchor_blacklisted_or_retired_after_the_fact_is_refused() {
+    // ASR.sol:189-197: getAnchorRoot does not look again; the rule does.
+    let (mut facts, t) = anchored_facts();
+    facts.blacklisted = true;
+    assert_eq!(judge_anchor(&facts, t, &ANCHORED_MAINNET), Err(BaseGameError::Blacklisted));
+    let (mut facts, t) = anchored_facts();
+    facts.retirement_timestamp = facts.created_at;
+    assert_eq!(judge_anchor(&facts, t, &ANCHORED_MAINNET), Err(BaseGameError::Retired));
+    facts.retirement_timestamp = facts.created_at - 1;
+    assert!(judge_anchor(&facts, t, &ANCHORED_MAINNET).is_ok());
+}
+
+#[test]
+fn v1_7_2_an_anchor_while_paused_is_refused() {
+    let (mut facts, t) = anchored_facts();
+    facts.pause_global[31] = 1;
+    facts.pause_global[24..].copy_from_slice(&t.to_be_bytes());
+    assert_eq!(judge_anchor(&facts, t, &ANCHORED_MAINNET), Err(BaseGameError::Paused));
+}
+
+#[test]
+fn v1_7_2_an_unregistered_or_other_type_anchor_is_refused() {
+    let (mut facts, t) = anchored_facts();
+    facts.registered_proxy[0] ^= 1;
+    assert_eq!(judge_anchor(&facts, t, &ANCHORED_MAINNET), Err(BaseGameError::NotRegistered));
+    let (mut facts, t) = anchored_facts();
+    facts.registered_type = 1;
+    assert_eq!(judge_anchor(&facts, t, &ANCHORED_MAINNET), Err(BaseGameError::NotRegistered));
+}
+
+#[test]
+fn v1_7_2_the_four_proxies_stay_pinned() {
+    for i in 0..4 {
+        let (mut facts, t) = anchored_facts();
+        facts.implementations[i][0] ^= 1;
+        assert!(matches!(
+            judge_anchor(&facts, t, &ANCHORED_MAINNET),
+            Err(BaseGameError::UnknownImplementation(_))
+        ));
+    }
+}
+
+#[test]
+fn v1_7_2_an_anchored_proof_carrying_the_game_account_is_not_canonical() {
+    // One proof per read: the game's account is not part of the anchored read.
+    let c = main_anchor();
+    assert_eq!(
+        read_anchor_facts(l1_root(&c), &ANCHORED_MAINNET, &game_proof(&c)),
+        Err(BaseGameError::ProofShape)
+    );
+}
+
+#[test]
+fn v1_7_2_tampered_args_are_refused_by_the_factory() {
+    let c = main_anchor();
+    let mut proof = anchored_proof(&c);
+    proof.args[0x54 + 31] ^= 1; // the L2 block number
+    assert!(read_anchor_facts(l1_root(&c), &ANCHORED_MAINNET, &proof).is_err());
+}
+
+#[test]
+fn v1_7_2_the_listed_lane_still_refuses_an_anchored_proof() {
+    // Below the activation the rule is v1.7.1's: game code and state read.
+    let c = main_anchor();
+    assert!(verify_valid_game(l1_root(&c), l1_time(&c), &BASE_MAINNET, &anchored_proof(&c)).is_err());
+}
