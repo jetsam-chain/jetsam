@@ -825,6 +825,55 @@ mod fast_lane {
         }
     }
 
+    /// No intent but a game code's carries a `JTMBGC01`: the block refuses
+    /// a game code marker without its object (`GameCodeObjectsDoNotMatchMarkers`),
+    /// so a payment carrying one would be held and never mined.
+    #[test]
+    fn only_a_game_code_intents_transaction_carries_a_game_code_marker() {
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        let rf = jetsam_chain::consensus::vault::RELEASE_FEE_MICRO;
+        let revoked = key("jetsam-v17-FAST-TEST-ONLY/relay").1;
+        for carry in [false, true] {
+            // Two outputs a page: the object's marker, then a filler or the
+            // game code marker (the marker's check, not the group's shape).
+            let second = if carry {
+                (game_code_marker(&[0x25; 20]), 0)
+            } else {
+                (Address([0x52; 32]), 10)
+            };
+            let payload = committee_update_payload();
+            let cu = DestinationIntent::CommitteeUpdate(CommitteeUpdateIntent {
+                payment: payment(Address([0x51; 32]), &[(committee_update_marker(&payload), 0), second], 50_000),
+                payload,
+            });
+            let mut rev = revocation();
+            rev.payment = payment(Address([0x51; 32]), &[(revocation_marker(&revoked), 0), second], 50_000);
+            let mut c = contradiction();
+            c.payment = payment(Address([0x51; 32]), &[(entry().marker(), 0), second], 50_000);
+            let DestinationIntent::Release(mut slow) = release_intent(7, Address([0xa1; 32]), 5_000_000)
+            else {
+                unreachable!()
+            };
+            slow.payment = payment(VAULT_ADDRESS, &[(slow.release.marker(), 0), second], rf);
+            let mut fast = fast_release();
+            fast.payment = payment(VAULT_ADDRESS, &[(fast.marker().unwrap(), 0), second], rf);
+            for intent in [
+                cu,
+                DestinationIntent::FastRevocation(rev),
+                DestinationIntent::FastContradiction(c),
+                DestinationIntent::Release(slow),
+                DestinationIntent::Release(fast),
+            ] {
+                let decoded = DestinationIntent::decode_with(&intent.encode().unwrap(), true);
+                if carry {
+                    assert!(matches!(decoded, Err(DestinationIntentError::Payment(_))), "{intent:?}");
+                } else {
+                    assert_eq!(decoded, Ok(intent));
+                }
+            }
+        }
+    }
+
     /// A revocation is judged as the block judges it: the cold key of the
     /// build, the relay's key open on the branch.
     #[test]

@@ -625,7 +625,9 @@ impl DestinationIntent {
     /// and exactly one fast-lane marker, of its kind (a revocation's opens
     /// its key; a contradiction's is judged against the branch's record); a
     /// game code's (v1.7.2 R), no v1.7 nor fast-lane marker and exactly one
-    /// `JTMBGC01`, its implementation's, of value 0.
+    /// `JTMBGC01`, its implementation's, of value 0. No other intent's
+    /// transaction carries a `JTMBGC01`: the block refuses one without its
+    /// object, and the intent would be held, never mined.
     fn check_payment_markers(&self) -> Result<(), DestinationIntentError> {
         let markers = |intent: &PagedSpendIntent| -> Vec<jetsam_poseidon2b::primitives::Address> {
             intent
@@ -660,7 +662,7 @@ impl DestinationIntent {
                     && fast_markers_of(&g.payment).is_empty()
                     && g.marker().is_some_and(|m| game_code_outputs(&g.payment) == [(m, 0)])
             }
-        };
+        } && (matches!(self, Self::GameCode(_)) || game_code_outputs(self.payment()).is_empty());
         if ok {
             Ok(())
         } else {

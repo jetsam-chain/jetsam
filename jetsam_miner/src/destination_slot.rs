@@ -47,7 +47,9 @@ use jetsam_chain::consensus::vault::{
     destination_marker_kind, DestinationMarkerKind, VaultError, VaultRules,
 };
 use jetsam_chain::consensus::wire_limits::MAX_DESTINATION_SECTION_BYTES;
-use jetsam_chain::consensus::destination::fast::{fast_marker_kind, FastMarkerKind};
+use jetsam_chain::consensus::destination::fast::{
+    fast_marker_kind, is_game_code_marker, FastMarkerKind,
+};
 use jetsam_mempool::destination::{
     check_object_payment_vault, CommitteeUpdateIntent, FastContradictionIntent,
     FastRevocationIntent, GameCodeIntent, ReleaseIntent,
@@ -815,6 +817,32 @@ pub fn culprits_of(
         return Culprits {
             game_code: true,
             ..Culprits::default()
+        };
+    }
+    // A `JTMBGC01` without its object and no game code (left) in the offer:
+    // the payments carrying one (the pool refuses them; defence in depth).
+    if matches!(error, DestinationBlockError::GameCodeObjectsDoNotMatchMarkers) {
+        let carries = |payment: &PagedSpendIntent| {
+            payment.pages.iter().any(|page| {
+                page.body.live_outputs().any(|(_, o)| is_game_code_marker(&o.owner))
+            })
+        };
+        return Culprits {
+            releases: offer
+                .releases
+                .iter()
+                .filter(|release| carries(&release.payment))
+                .map(|release| release.release.n)
+                .collect(),
+            committee_update: offer.committee_update.as_ref().is_some_and(|u| carries(&u.payment)),
+            contradictions: offer
+                .contradictions
+                .iter()
+                .filter(|c| carries(&c.payment))
+                .map(|c| c.n())
+                .collect(),
+            revocation: offer.revocation.as_ref().is_some_and(|r| carries(&r.payment)),
+            game_code: false,
         };
     }
     match error {

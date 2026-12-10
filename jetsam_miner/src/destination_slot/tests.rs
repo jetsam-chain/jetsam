@@ -1890,6 +1890,57 @@ mod fast_lane {
         );
         assert_eq!((built, culprits), (None, blamed));
     }
+
+    /// A game code marker the block refuses without its object
+    /// (`GameCodeObjectsDoNotMatchMarkers`) blames the payments carrying one,
+    /// with no game code offered too: such an intent is forgotten, not held
+    /// forever in the place of an honest one.
+    #[test]
+    fn a_game_code_marker_on_another_intents_payment_blames_that_intent() {
+        use jetsam_chain::consensus::destination::fast::game_code_marker;
+        let gc = (game_code_marker(&[0x25; 20]), 0);
+        let mut update = committee(3);
+        update.payment = page(Address([0x51; 32]), 112, &[(committee_update_marker(&update.payload), 0), gc], 50_000);
+        let mut poisoned_release = release(2, 5 * MICRO_PER_JTM);
+        poisoned_release.payment = page(VAULT_ADDRESS, 1_008, &[(poisoned_release.release.marker(), 0), gc], RELEASE_FEE_MICRO);
+        let mut poisoned_contradiction = contradiction(4, 1);
+        poisoned_contradiction.payment = page(PAYER, 3_016, &[(entry(4).marker(), 0), gc], 50_000);
+        let mut poisoned_revocation = revocation();
+        let (_, relay) = key("jetsam-v17-FAST-TEST-ONLY/relay");
+        poisoned_revocation.payment = page(PAYER, 4_000, &[(revocation_marker(&relay), 0), gc], 50_000);
+        let offer = DestinationOffer {
+            committee_update: Some(update),
+            releases: vec![release(1, 5 * MICRO_PER_JTM), poisoned_release],
+            contradictions: vec![poisoned_contradiction, contradiction(5, 1)],
+            revocation: Some(poisoned_revocation),
+            game_code: None,
+        };
+        let rules = rules().vault;
+        let blamed = Culprits {
+            releases: vec![2],
+            committee_update: true,
+            contradictions: vec![4],
+            revocation: true,
+            game_code: false,
+        };
+        let error = DestinationBlockError::GameCodeObjectsDoNotMatchMarkers;
+        assert_eq!(culprits_of(&error, &offer, &rules), blamed);
+        // Beside a game code: the game code first, then, still refused, the
+        // payments carrying a marker.
+        let with_game_code = DestinationOffer {
+            game_code: Some(game_code_of(NEW_IMPL)),
+            ..offer.clone()
+        };
+        let (built, culprits) = retry_without_culprits(&with_game_code, &error, &rules, |tried| {
+            if tried.committee_update.is_some() {
+                Err(Some(DestinationBlockError::GameCodeObjectsDoNotMatchMarkers))
+            } else {
+                Ok(ns(tried))
+            }
+        });
+        assert_eq!(built, Some(vec![1]));
+        assert_eq!(culprits, Culprits { game_code: true, ..blamed });
+    }
 }
 
 // ---------------------------------------------------------------------------
