@@ -912,6 +912,49 @@ fn a_snapshot_below_j_or_dormant_installs_as_before() {
     assert!(!producer.store.has_guardian_journal_table());
 }
 
+/// v1.7.2 (security review, fresh node after J): the coinbase version tag is
+/// a native body rule the HistoryStep terminal does not prove, and a snapshot
+/// replays no body below its boundary. A boundary at or above the tag's
+/// height is installed only once the pins hold that crossing: here the
+/// producer built every block as an outdated node (full ceiling claimed), and
+/// its boundaries at and above J are refused with nothing written. Below J
+/// the native replay that follows still judges every tagged block.
+#[test]
+fn v1_7_2_a_snapshot_at_or_above_the_tag_needs_its_crossing_pinned() {
+    use crate::consensus::emission::test_tags;
+    static TABLE: [(u64, u64); 1] = [(3, crate::consensus::params::V1_7_2_COINBASE_TAG_MICRO)];
+    let producer_dir = tempfile::tempdir().unwrap();
+    let (producer, bundles) = producer_to(producer_dir.path(), 4);
+    let _tags = test_tags::install(&TABLE);
+    for target in [2, 3, 4] {
+        let exports = tempfile::tempdir().unwrap();
+        let generation = crate::storage::export_snapshot_boundary_generation(
+            &producer.store,
+            exports.path(),
+            target,
+            None,
+        )
+        .unwrap();
+        let (result, consumer, _directory) =
+            install(&producer, &bundles, &generation, target, &SnapshotAnnexes::none());
+        if target < 3 {
+            assert!(result.is_ok(), "{target}: {result:?}");
+            assert_eq!(consumer.tip_height(), target);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(MdbxContextError::Consensus(ConsensusError::UnpinnedVersionCrossing {
+                        height
+                    })) if height == target
+                ),
+                "boundary {target}: {result:?}"
+            );
+            assert_untouched(&consumer);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The durable journal
 // ---------------------------------------------------------------------------

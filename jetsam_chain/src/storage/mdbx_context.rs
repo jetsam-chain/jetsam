@@ -3410,6 +3410,17 @@ impl MdbxChainContext {
                 "snapshot tip is not ahead of local state",
             ));
         }
+        // v1.7.2: the HistoryStep terminal does not prove the coinbase tag;
+        // past its height, only a pinned crossing tells the two branches apart.
+        if !crate::consensus::params::snapshot_boundary_crossings_pinned(
+            tip_height,
+            crate::consensus::emission::coinbase_version_tags(),
+            crate::consensus::params::HARD_CHECKPOINTS,
+        ) {
+            return Err(MdbxContextError::Consensus(
+                ConsensusError::UnpinnedVersionCrossing { height: tip_height },
+            ));
+        }
         if block_id(&tip_header) != tip_hash {
             return Err(MdbxContextError::Corrupt(
                 "staged snapshot tip hash does not match authenticated header",

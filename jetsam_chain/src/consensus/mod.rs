@@ -184,6 +184,10 @@ pub enum ConsensusError {
     /// must claim exactly its ceiling minus `tag`. Any other claim is a block
     /// built by an outdated node version.
     OutdatedNodeVersion { height: u64, tag: u64 },
+    /// v1.7.2: a snapshot boundary at `height`, at or above a coinbase version
+    /// tag whose crossing is not pinned
+    /// ([`params::snapshot_boundary_crossings_pinned`]).
+    UnpinnedVersionCrossing { height: u64 },
     /// Coinbase `epoch_anchor` must equal the parent block hash.
     BadCoinbaseAnchor,
     /// A scheduled development payout record is missing.
