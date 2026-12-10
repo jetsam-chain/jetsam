@@ -20,7 +20,9 @@ use super::tests::{
 use crate::consensus::destination::tests::prototype_bridge;
 use super::*;
 use crate::consensus::destination::base_read::tests::{Knobs, PROPOSED, VALID};
-use crate::consensus::destination::base_read::{BaseGameError, GAME_STATUS_DEFENDER_WINS};
+use crate::consensus::destination::base_read::{
+    read_game_facts, BaseGameError, GAME_STATUS_DEFENDER_WINS,
+};
 use crate::consensus::destination::fast::tests::{attest, revoke, test_key};
 use crate::consensus::destination::fast::{
     ContradictionEntry, FastAttestation, FastStatement, FAST_ATTESTATION_BYTES,
@@ -2331,4 +2333,419 @@ fn bridge2_a_fast_release_of_the_first_bridge_is_never_contradicted_under_the_se
         .expect("contradicted under its own bridge");
     assert_eq!(effect.fast.contradicted, vec![entry2]);
     assert!(applied(&after, &effect).fast.is_closed(&l.relay_key()));
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.2 R: the fast lane learns a game implementation once
+// ---------------------------------------------------------------------------
+
+use crate::consensus::destination::base_read::tests::{
+    sepolia_new_code, synthetic_game_code, synthetic_game_of, SEPOLIA_NEW_IMPL,
+};
+use crate::consensus::destination::base_read::{
+    encode_game_code, GameCodeProof, BASE_SEPOLIA_GAME_CODE_TEMPLATE, BASE_SEPOLIA_V1_7_0,
+};
+use crate::consensus::destination::fast::{game_code_marker, MAX_LEARNED_GAME_IMPLS};
+use super::base_return_tests::drop_kind;
+
+/// v1.7.2's height in these tests: above the return over Base (`HB`).
+const J2: u64 = HEIGHT - 3;
+
+const LEARNING_ROTATION: [(u64, BaseParams); 1] = [(
+    J2,
+    BaseParams {
+        anchored: true,
+        game_code_template: Some(BASE_SEPOLIA_GAME_CODE_TEMPLATE),
+        ..BASE_SEPOLIA_V1_7_0
+    },
+)];
+
+/// The fast lane's rules, v1.7.2 armed at `J2` (Base Sepolia's pins: the
+/// synthetic L1 holds its contracts).
+fn learning_lane() -> Lane {
+    let mut l = lane();
+    l.rules.base_return.base = BaseParams {
+        rotations: &LEARNING_ROTATION,
+        ..BASE_SEPOLIA_V1_7_0
+    };
+    l
+}
+
+/// Base Sepolia's current implementation, its real code, under a synthetic
+/// L1 where the factory names `current`.
+fn learning_proof(code: &[u8], current: [u8; 20]) -> (Root, GameCodeProof) {
+    synthetic_game_code(&BASE_SEPOLIA_V1_7_0, SEPOLIA_NEW_IMPL, code, current)
+}
+
+/// A block at `height` teaching `proof` (under the L1 root `root`): its
+/// marker's group, the finality update and the object.
+fn learning_block(height: u64, l: &Lane, root: Root, proof: &GameCodeProof) -> Block {
+    block_with(
+        height,
+        vec![marker_group(800, game_code_marker(&proof.implementation))],
+        vec![
+            object(
+                DestinationObjectKind::FinalityUpdate,
+                finality_update(&l.c0, P0, root).encode_payload(),
+            ),
+            object(DestinationObjectKind::BaseGameCode, encode_game_code(proof)),
+        ],
+    )
+}
+
+/// The branch after learning `0xbd53…ea19` at `HEIGHT`.
+fn after_learning(l: &Lane) -> DestinationState {
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let (root, proof) = learning_proof(&sepolia_new_code(), SEPOLIA_NEW_IMPL);
+    let effect = l
+        .check(&learning_block(HEIGHT, l, root, &proof), &parent)
+        .expect("learned");
+    applied(&parent, &effect)
+}
+
+#[test]
+fn r_a_block_at_v1_7_2_teaches_the_factorys_new_implementation() {
+    let l = learning_lane();
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let (root, proof) = learning_proof(&sepolia_new_code(), SEPOLIA_NEW_IMPL);
+    let b = learning_block(HEIGHT, &l, root, &proof);
+    let effect = l.check(&b, &parent).expect("learned");
+    assert_eq!(effect.fast.learned, Some(SEPOLIA_NEW_IMPL));
+    let after = applied(&parent, &effect);
+    assert_eq!(after.fast.learned_game_impls, vec![SEPOLIA_NEW_IMPL]);
+    // Exactly at the height too.
+    let parent = state_at(J2 - 1, known(&l.c0));
+    assert!(l.check(&learning_block(J2, &l, root, &proof), &parent).is_ok());
+}
+
+#[test]
+fn r_nothing_is_learned_below_v1_7_2() {
+    let l = learning_lane();
+    let parent = state_at(J2 - 2, known(&l.c0));
+    let (root, proof) = learning_proof(&sepolia_new_code(), SEPOLIA_NEW_IMPL);
+    assert_eq!(
+        l.check(&learning_block(J2 - 1, &l, root, &proof), &parent),
+        Err(DestinationBlockError::GameCodeBeforeActivation)
+    );
+    // Nor under v1.7.1's rules at any height (the build's pins as today).
+    let l = lane();
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    assert_eq!(
+        l.check(&learning_block(HEIGHT, &l, root, &proof), &parent),
+        Err(DestinationBlockError::GameCodeBeforeActivation)
+    );
+    // Below it, the marker is an ordinary owner (a payment to it with value
+    // is valid); from it on, it carries no value.
+    let marker = game_code_marker(&SEPOLIA_NEW_IMPL);
+    let l = learning_lane();
+    let plain = |h| block_with(h, vec![logical(300, PAYER, &[(marker, 7)], FEE)], vec![]);
+    assert!(l.check(&plain(J2 - 1), &state_at(J2 - 2, known(&l.c0))).is_ok());
+    assert_eq!(
+        l.check(&plain(J2), &state_at(J2 - 1, known(&l.c0))),
+        Err(DestinationBlockError::GameCodeMarkerCarriesValue)
+    );
+}
+
+#[test]
+fn r_a_code_differing_outside_the_seven_sites_is_not_learned() {
+    let l = learning_lane();
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let mut code = sepolia_new_code();
+    code[2091] ^= 1; // the registry immutable
+    let (root, proof) = learning_proof(&code, SEPOLIA_NEW_IMPL);
+    assert_eq!(
+        l.check(&learning_block(HEIGHT, &l, root, &proof), &parent),
+        Err(DestinationBlockError::BaseReturn(BaseReturnError::Game(
+            BaseGameError::NotTheTemplate
+        )))
+    );
+}
+
+#[test]
+fn r_only_the_factorys_current_implementation_is_learned() {
+    let l = learning_lane();
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let (root, proof) = learning_proof(&sepolia_new_code(), [0x77; 20]);
+    assert_eq!(
+        l.check(&learning_block(HEIGHT, &l, root, &proof), &parent),
+        Err(DestinationBlockError::BaseReturn(BaseReturnError::Game(
+            BaseGameError::NotTheCurrentImplementation
+        )))
+    );
+}
+
+#[test]
+fn r_an_implementation_is_learned_once_and_the_pinned_one_never() {
+    let l = learning_lane();
+    let after = after_learning(&l);
+    let (root, proof) = learning_proof(&sepolia_new_code(), SEPOLIA_NEW_IMPL);
+    assert_eq!(
+        l.check(&learning_block(HEIGHT + 1, &l, root, &proof), &after),
+        Err(DestinationBlockError::GameCodeAlreadyKnown)
+    );
+    // The pinned implementation, factory's current or not, is known already.
+    let pinned = BASE_SEPOLIA_V1_7_0.game_impls[0];
+    let code = std::fs::read(format!(
+        "{}/src/consensus/destination/testdata/game_impl_sep_4234216f.bin",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let (root, proof) = synthetic_game_code(&BASE_SEPOLIA_V1_7_0, pinned, &code, pinned);
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    assert_eq!(
+        l.check(&learning_block(HEIGHT, &l, root, &proof), &parent),
+        Err(DestinationBlockError::GameCodeAlreadyKnown)
+    );
+}
+
+#[test]
+fn r_the_learned_set_is_bounded() {
+    let l = learning_lane();
+    let mut parent = state_at(HEIGHT - 1, known(&l.c0));
+    parent.fast.learned_game_impls = (0..MAX_LEARNED_GAME_IMPLS as u8).map(|i| [i; 20]).collect();
+    let (root, proof) = learning_proof(&sepolia_new_code(), SEPOLIA_NEW_IMPL);
+    assert_eq!(
+        l.check(&learning_block(HEIGHT, &l, root, &proof), &parent),
+        Err(DestinationBlockError::TooManyLearnedGameImpls)
+    );
+    parent.fast.learned_game_impls.pop();
+    assert!(l.check(&learning_block(HEIGHT, &l, root, &proof), &parent).is_ok());
+}
+
+#[test]
+fn r_the_object_opens_exactly_one_marker_and_rides_alone() {
+    let l = learning_lane();
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let (root, proof) = learning_proof(&sepolia_new_code(), SEPOLIA_NEW_IMPL);
+    let b = learning_block(HEIGHT, &l, root, &proof);
+    // Stripped by a relay: the marker stays unopened.
+    let stripped = drop_kind(&b, DestinationObjectKind::BaseGameCode);
+    assert_eq!(
+        l.check(&stripped, &parent),
+        Err(DestinationBlockError::GameCodeObjectsDoNotMatchMarkers)
+    );
+    // An object without its marker, or the marker of another implementation.
+    let mut unmarked = b.clone();
+    unmarked.transactions = block_at(HEIGHT, vec![], &[]).transactions;
+    assert_eq!(
+        l.check(&unmarked, &parent),
+        Err(DestinationBlockError::GameCodeObjectsDoNotMatchMarkers)
+    );
+    let mut other = learning_block(HEIGHT, &l, root, &proof);
+    other.transactions = block_with(
+        HEIGHT,
+        vec![marker_group(800, game_code_marker(&[0x77; 20]))],
+        vec![],
+    )
+    .transactions;
+    assert_eq!(
+        l.check(&other, &parent),
+        Err(DestinationBlockError::GameCodeObjectsDoNotMatchMarkers)
+    );
+    // Without its finality update.
+    assert_eq!(
+        l.check(&drop_kind(&b, DestinationObjectKind::FinalityUpdate), &parent),
+        Err(DestinationBlockError::FinalityMissing)
+    );
+    // With a release (the section's budget: ≈ 42 KB of code and proofs
+    // beside a release's ≈ 30 KB do not fit 48 KiB).
+    let r = release(3, ALICE, 5 * JTM);
+    let world = proposed_world(&r, PROPOSED);
+    let mut with_release = fast_block(HEIGHT, &r, ALICE, &l.c0, &world, &l.attestation(&world));
+    with_release
+        .transactions
+        .extend(marker_group(800, game_code_marker(&SEPOLIA_NEW_IMPL)));
+    with_release.destination.as_mut().unwrap().objects.push(object(
+        DestinationObjectKind::BaseGameCode,
+        encode_game_code(&proof),
+    ));
+    assert_eq!(
+        l.check(&with_release, &parent),
+        Err(DestinationBlockError::GameCodeNotAlone)
+    );
+}
+
+#[test]
+fn r_a_reorg_forgets_what_its_blocks_taught() {
+    let l = learning_lane();
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let after = after_learning(&l);
+    assert_eq!(after.undo.last().map(|u| u.fast.learned), Some(true));
+    let back = after.clone().truncate_above(HEIGHT - 1).unwrap().unwrap();
+    assert!(back.fast.learned_game_impls.is_empty());
+    assert_eq!(back.encode(), parent.encode());
+}
+
+#[test]
+fn r_the_learned_set_is_state_version_5_and_old_versions_still_decode() {
+    let l = learning_lane();
+    let parent = state_at(HEIGHT - 1, known(&l.c0));
+    let after = after_learning(&l);
+    let bytes = after.encode();
+    assert_eq!(bytes[0], DESTINATION_STATE_VERSION_LEARNED);
+    assert_eq!(DestinationState::decode(&bytes), Ok(after.clone()));
+    // A state that learned nothing keeps its bytes of before (version 1 here,
+    // 3 with the fast lane).
+    assert_eq!(parent.encode()[0], DESTINATION_STATE_VERSION);
+    assert_eq!(DestinationState::decode(&parent.encode()), Ok(parent.clone()));
+    let (fast, _) = after_fast_release(&lane());
+    assert_eq!(fast.encode()[0], DESTINATION_STATE_VERSION_FAST);
+    assert_eq!(DestinationState::decode(&fast.encode()), Ok(fast.clone()));
+    // Past the undo, the learned set alone still makes it version 5.
+    let mut kept = after.clone();
+    kept.undo.clear();
+    assert_eq!(kept.encode()[0], DESTINATION_STATE_VERSION_LEARNED);
+    assert_eq!(DestinationState::decode(&kept.encode()), Ok(kept.clone()));
+    // Canonical: a version 5 that learned nothing, a duplicate, too many.
+    let mut empty = after.clone();
+    empty.fast.learned_game_impls.clear();
+    empty.undo.clear();
+    let mut bytes = kept.encode();
+    let tail = bytes.len() - 1 - 20;
+    bytes.truncate(tail);
+    bytes.push(0);
+    assert_eq!(empty.encode()[0], DESTINATION_STATE_VERSION);
+    assert_eq!(DestinationState::decode(&bytes), Err(DestinationStateError::Malformed));
+    let mut twice = kept.clone();
+    twice.fast.learned_game_impls.push(SEPOLIA_NEW_IMPL);
+    assert_eq!(
+        DestinationState::decode(&twice.encode()),
+        Err(DestinationStateError::Malformed)
+    );
+    let mut many = kept.clone();
+    many.fast.learned_game_impls = (0..=MAX_LEARNED_GAME_IMPLS as u8).map(|i| [i; 20]).collect();
+    assert_eq!(
+        DestinationState::decode(&many.encode()),
+        Err(DestinationStateError::Malformed)
+    );
+}
+
+#[test]
+fn r_the_fast_lane_at_v1_7_2_pays_under_a_game_of_a_learned_implementation_only() {
+    let l = learning_lane();
+    let r = release(3, ALICE, 5 * JTM);
+    // A game proposed by the new implementation.
+    let bridge = prototype_bridge();
+    let l2 = crate::consensus::destination::tests::synthetic_bridge_with_genesis(
+        &bridge,
+        r.n,
+        crate::consensus::destination::l1_read::withdrawal_commitment(&r.owner.0, r.amount),
+        Some(bridge.genesis_id),
+    );
+    let preimage = crate::consensus::destination::base_read::OutputRootPreimage {
+        version: [0u8; 32],
+        state_root: l2.state_root,
+        message_passer_storage_root: [0x4d; 32],
+        block_hash: [0xb1; 32],
+    };
+    let (l1_root, game) = synthetic_game_of(
+        PROPOSED,
+        Some(crate::consensus::destination::base_read::output_root(&preimage)),
+        PROPOSED_TIMES,
+        SEPOLIA_NEW_IMPL,
+    );
+    let world = BaseWorld {
+        l1_root,
+        game,
+        preimage,
+        account: l2.account_payload(),
+        storage_proof: l2.storage_proof,
+    };
+    let statement = FastStatement {
+        game: world.game.game,
+        ..l.statement(&base_world(&r, PROPOSED, PROPOSED_TIMES))
+    };
+    let att = attest(&l.relay, statement);
+    let b = fast_block(HEIGHT + 1, &r, ALICE, &l.c0, &world, &att);
+    // Unlearned: refused as today.
+    let mut unlearned = state_at(HEIGHT, known(&l.c0));
+    unlearned.fast.learned_game_impls.clear();
+    assert_eq!(
+        l.check(&b, &unlearned),
+        Err(DestinationBlockError::BaseReturn(BaseReturnError::Game(
+            BaseGameError::UnknownGameCode
+        )))
+    );
+    // Learned on the branch: paid.
+    let learned = after_learning(&l);
+    let effect = l.check(&b, &learned).expect("the fast lane pays");
+    assert_eq!(effect.vault.releases, vec![(3, ALICE, r.amount)]);
+    // The pinned implementation's games still pay.
+    let pinned = proposed_world(&r, PROPOSED);
+    let b = fast_block(HEIGHT + 1, &r, ALICE, &l.c0, &pinned, &l.attestation(&pinned));
+    assert!(l.check(&b, &learned).is_ok());
+}
+
+#[test]
+fn r_a_snapshot_rebuilds_the_learned_set_from_its_markers() {
+    let l = learning_lane();
+    let rules = l.rules;
+    let tip = HEIGHT + 20;
+    let at = |h: u64| h * 10 - 3;
+    let file = DestinationSnapshotFile {
+        committee_updates: Vec::new(),
+        window_releases: Vec::new(),
+        advances: Vec::new(),
+        fast: Some(FastSnapshot::default()),
+    };
+    let second = [0x42; 20];
+    let slots = vec![
+        // Below v1.7.2: an ordinary owner.
+        (game_code_marker(&[0x11; 20]), at(J2 - 1)),
+        (game_code_marker(&SEPOLIA_NEW_IMPL), at(HEIGHT)),
+        (game_code_marker(&second), at(HEIGHT + 4)),
+    ];
+    let state = install(&rules, &file, tip, &slots).expect("installed");
+    assert_eq!(state.fast.learned_game_impls, vec![SEPOLIA_NEW_IMPL, second]);
+    // In creation order, whatever the order seen.
+    let mut shuffled = slots.clone();
+    shuffled.reverse();
+    let state = install(&rules, &file, tip, &shuffled).expect("installed");
+    assert_eq!(state.fast.learned_game_impls, vec![SEPOLIA_NEW_IMPL, second]);
+    // A marker no valid block makes (a tail not zero) is refused.
+    let mut bad = game_code_marker(&second);
+    bad.0[31] = 1;
+    let lying = vec![(bad, at(HEIGHT + 5))];
+    assert!(matches!(
+        install(&rules, &file, tip, &lying),
+        Err(SnapshotDestinationError::Mismatch { .. })
+    ));
+}
+
+#[test]
+fn r_the_game_code_object_is_unknown_to_a_build_that_does_not_learn() {
+    let mut wire = Vec::new();
+    encode_destination_section(
+        &DestinationSection {
+            objects: vec![object(DestinationObjectKind::BaseGameCode, vec![1, 2, 3])],
+        },
+        &mut wire,
+    );
+    assert_eq!(wire[2], 10);
+    if crate::consensus::params::V1_7_2_ACTIVATION_HEIGHT.is_none() {
+        assert_eq!(
+            decode_destination_section(&mut wire.as_slice()),
+            Err(WireError::BadMarker)
+        );
+    }
+    // The return over Base armed but not v1.7.2: still unknown.
+    {
+        let _armed = test_rules::install(lane().rules);
+        assert_eq!(
+            decode_destination_section(&mut wire.as_slice()),
+            Err(WireError::BadMarker)
+        );
+    }
+    let _armed = test_rules::install(learning_lane().rules);
+    assert!(decode_destination_section(&mut wire.as_slice()).is_ok());
+}
+
+#[test]
+fn r_the_marker_is_locked_from_v1_7_2_on() {
+    use crate::consensus::destination::fast::is_game_code_locked_address_at;
+    let marker = game_code_marker(&SEPOLIA_NEW_IMPL);
+    assert!(!is_game_code_locked_address_at(&marker, u64::MAX, None));
+    assert!(!is_game_code_locked_address_at(&marker, J2 - 1, Some(J2)));
+    assert!(is_game_code_locked_address_at(&marker, J2, Some(J2)));
+    assert!(!is_game_code_locked_address_at(&ALICE, J2, Some(J2)));
 }

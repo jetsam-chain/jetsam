@@ -49,12 +49,14 @@ use super::advance::{
     AdvanceEffect, AdvanceEntry, AdvanceError, AdvanceKey, AdvanceMarkerKind, AdvanceRules,
 };
 use super::base_read::{
-    decode_game_proof, decode_output_root_preimage, judge_game_fast, open_output_root,
-    read_game_facts, verify_base_state_root, BaseParams, BaseReturnError, BaseState,
+    decode_game_code, decode_game_proof, decode_output_root_preimage, judge_game_fast_learned,
+    open_output_root, read_game_facts_learned, verify_base_state_root, verify_game_code,
+    BaseParams, BaseReturnError, BaseState,
 };
 use super::fast::{
-    fast_contradiction_marker_n, fast_marker_kind, fast_release_marker, revocation_marker,
-    verify_attestation,
+    fast_contradiction_marker_n, fast_marker_kind, fast_release_marker, game_code_marker,
+    game_code_marker_implementation, is_game_code_marker, revocation_marker, verify_attestation,
+    MAX_LEARNED_GAME_IMPLS,
     verify_revocation, ContradictionEntry, FastAttestation, FastContradiction, FastEffect,
     FastLaneRules, FastLaneState, FastMarkerKind, FastRecord, FastRevocation, FastSignatureError,
     FastUndo, KEY_BYTES,
@@ -1374,16 +1376,25 @@ impl DestinationState {
             || self.undo.iter().any(|undo| undo.advances.carries_fix())
     }
 
+    /// v1.7.2 R: whether the state holds a learned game implementation (or
+    /// the undo of one): only then is it encoded as version 5.
+    fn carries_learned(&self) -> bool {
+        !self.fast.learned_game_impls.is_empty() || self.undo.iter().any(|undo| undo.fast.learned)
+    }
+
     /// Canonical bytes (little-endian, counted lists): version 1, exactly as
     /// before the return over Base, while the state holds nothing of the
     /// advances nor of the fast lane; version 2, the same then the advances,
     /// when it holds advances only; version 3, version 2's bytes (the
     /// advances, maybe none) then the fast lane, when it holds the fast lane.
     pub fn encode(&self) -> Vec<u8> {
-        let fix = self.carries_fix();
+        let learned = self.carries_learned();
+        let fix = learned || self.carries_fix();
         let fast = fix || self.carries_fast();
         let advanced = fast || self.carries_advances();
-        let mut out = vec![if fix {
+        let mut out = vec![if learned {
+            DESTINATION_STATE_VERSION_LEARNED
+        } else if fix {
             DESTINATION_STATE_VERSION_FIX
         } else if fast {
             DESTINATION_STATE_VERSION_FAST
@@ -1435,7 +1446,22 @@ impl DestinationState {
         if fix {
             self.encode_fix(&mut out);
         }
+        if learned {
+            self.encode_learned(&mut out);
+        }
         out
+    }
+
+    /// v1.7.2 R, version 5's tail (after version 4's, each maybe empty): the
+    /// learned implementations in chain order, then each undo's flag.
+    fn encode_learned(&self, out: &mut Vec<u8>) {
+        out.push(u8::try_from(self.fast.learned_game_impls.len()).expect("bounded learned set"));
+        for implementation in &self.fast.learned_game_impls {
+            out.extend_from_slice(implementation);
+        }
+        for undo in &self.undo {
+            out.push(u8::from(undo.fast.learned));
+        }
     }
 
     /// FIXRC, version 4's tail (after version 3's, its fast lane maybe
@@ -1519,6 +1545,7 @@ impl DestinationState {
             && version != DESTINATION_STATE_VERSION_ADVANCES
             && version != DESTINATION_STATE_VERSION_FAST
             && version != DESTINATION_STATE_VERSION_FIX
+            && version != DESTINATION_STATE_VERSION_LEARNED
         {
             return Err(DestinationStateError::Malformed);
         }
@@ -1574,7 +1601,8 @@ impl DestinationState {
                 fast: FastUndo::default(),
             });
         }
-        let fixed = version == DESTINATION_STATE_VERSION_FIX;
+        let learned = version == DESTINATION_STATE_VERSION_LEARNED;
+        let fixed = version == DESTINATION_STATE_VERSION_FIX || learned;
         let mut listed: Vec<(u64, AdvanceEntry)> = Vec::new();
         if version == DESTINATION_STATE_VERSION_ADVANCES
             || version == DESTINATION_STATE_VERSION_FAST
@@ -1593,7 +1621,10 @@ impl DestinationState {
         if version == DESTINATION_STATE_VERSION_FAST || fixed {
             r.fast(&mut fast, &mut undo)?;
             // Canonical: version 3 only for a state holding the fast lane.
-            if !fixed && fast.is_empty() && undo.iter().all(|u| u.fast.is_empty()) {
+            if version == DESTINATION_STATE_VERSION_FAST
+                && fast.is_empty()
+                && undo.iter().all(|u| u.fast.is_empty())
+            {
                 return Err(DestinationStateError::Malformed);
             }
         }
@@ -1601,7 +1632,14 @@ impl DestinationState {
         if fixed {
             r.fix(&mut made, &mut undo)?;
             // Canonical: version 4 only for a state holding the fix.
-            if made.is_empty() && undo.iter().all(|u| !u.advances.carries_fix()) {
+            if !learned && made.is_empty() && undo.iter().all(|u| !u.advances.carries_fix()) {
+                return Err(DestinationStateError::Malformed);
+            }
+        }
+        if learned {
+            r.learned(&mut fast, &mut undo)?;
+            // Canonical: version 5 only for a state holding a learned one.
+            if fast.learned_game_impls.is_empty() && undo.iter().all(|u| !u.fast.learned) {
                 return Err(DestinationStateError::Malformed);
             }
         }
@@ -1660,6 +1698,10 @@ pub const DESTINATION_STATE_VERSION_FAST: u8 = 3;
 /// [`DestinationState::encode_fix`]'s. A build of before refuses it (no
 /// downgrade across the fix height).
 pub const DESTINATION_STATE_VERSION_FIX: u8 = 4;
+/// v1.7.2 R: version byte of a state that holds a learned game implementation
+/// (or the undo of one): version 4's bytes, then
+/// [`DestinationState::encode_learned`]'s. A build of before refuses it.
+pub const DESTINATION_STATE_VERSION_LEARNED: u8 = 5;
 
 /// Bytes of one `(advance key, height)`.
 const MADE_BYTES: usize = ADVANCE_KEY_BYTES + 8;
@@ -1958,6 +2000,38 @@ impl Reader<'_> {
         Ok(out)
     }
 
+    /// v1.7.2 R, version 5's tail ([`DestinationState::encode_learned`]):
+    /// at most [`MAX_LEARNED_GAME_IMPLS`], each once; flags 0 or 1.
+    fn learned(
+        &mut self,
+        lane: &mut FastLaneState,
+        undo: &mut [DestinationUndo],
+    ) -> Result<(), DestinationStateError> {
+        let count = usize::from(self.u8()?);
+        if count > MAX_LEARNED_GAME_IMPLS {
+            return Err(DestinationStateError::Malformed);
+        }
+        for _ in 0..count {
+            let implementation: [u8; 20] = self.take(20)?.try_into().expect("20");
+            if lane.learned_game_impls.contains(&implementation) {
+                return Err(DestinationStateError::Malformed);
+            }
+            lane.learned_game_impls.push(implementation);
+        }
+        for entry in undo.iter_mut() {
+            entry.fast.learned = match self.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(DestinationStateError::Malformed),
+            };
+        }
+        // Each undo that learned pops one: never more than were learned.
+        if undo.iter().filter(|u| u.fast.learned).count() > count {
+            return Err(DestinationStateError::Malformed);
+        }
+        Ok(())
+    }
+
     /// FIXRC, version 4's tail ([`DestinationState::encode_fix`]).
     fn fix(
         &mut self,
@@ -2186,6 +2260,23 @@ pub enum DestinationBlockError {
     /// BRIDGE2: a release of an `n` below the first burn index of the bridge
     /// in force (an index the bridges before it gave).
     BelowTheBridgesFirstBurn { n: u64 },
+    /// v1.7.2 R: a `BaseGameCode` object below v1.7.2's height.
+    GameCodeBeforeActivation,
+    /// v1.7.2 R: a `BaseGameCode` object with a release, a contradiction, a
+    /// revocation, a committee update or another Base object (its ≈ 42 KB
+    /// and a release's ≈ 30 KB do not fit the section's 48 KiB).
+    GameCodeNotAlone,
+    /// v1.7.2 R: the `BaseGameCode` object does not open the block's one
+    /// `JTMBGC01` marker (or there is a marker without it).
+    GameCodeObjectsDoNotMatchMarkers,
+    /// v1.7.2 R: a system record carries a `JTMBGC01` marker.
+    GameCodeMarkerInSystemRecord,
+    /// v1.7.2 R: a `JTMBGC01` marker carries value.
+    GameCodeMarkerCarriesValue,
+    /// v1.7.2 R: the implementation is pinned or learned already.
+    GameCodeAlreadyKnown,
+    /// v1.7.2 R: the branch learned [`MAX_LEARNED_GAME_IMPLS`] already.
+    TooManyLearnedGameImpls,
 }
 
 impl DestinationBlockError {
@@ -2323,6 +2414,9 @@ pub fn validate_block_destination(
     let revocation = single(DestinationObjectKind::FastKeyRevocation)?;
     let contradictions: Vec<&[u8]> = of_kind(DestinationObjectKind::FastContradiction).collect();
     let releases = of_kind(DestinationObjectKind::VaultRelease).count();
+    let game_code = single(DestinationObjectKind::BaseGameCode)?;
+    // v1.7.2 R: the pins of this height learn (never below v1.7.2's).
+    let learning = rules.base_return.base.game_code_template.is_some();
 
     // The committee update opens the block's one `JTMLCU01` marker.
     let stream = validate_block_page_stream(&block.transactions)
@@ -2357,6 +2451,32 @@ pub fn validate_block_destination(
     {
         return Err(DestinationBlockError::FastObjectsDoNotMatchMarkers);
     }
+    // v1.7.2 R: a block teaching the fast lane carries its one `JTMBGC01`
+    // marker (never in a system record, never with value: below v1.7.2 an
+    // ordinary owner), its finality update and nothing else of the bridge.
+    if game_code.is_some() && !learning {
+        return Err(DestinationBlockError::GameCodeBeforeActivation);
+    }
+    let game_code_markers = if learning {
+        game_code_markers(block, stream.user_start_index)?
+    } else {
+        Vec::new()
+    };
+    if game_code_markers.len() != usize::from(game_code.is_some()) {
+        return Err(DestinationBlockError::GameCodeObjectsDoNotMatchMarkers);
+    }
+    if game_code.is_some()
+        && (releases > 0
+            || committee_update.is_some()
+            || account_proof.is_some()
+            || base_objects
+            || fast_objects)
+    {
+        return Err(DestinationBlockError::GameCodeNotAlone);
+    }
+    if game_code.is_some() && finality_update.is_none() {
+        return Err(DestinationBlockError::FinalityMissing);
+    }
     // D107: the game proof and a committee update never share a block (the
     // 48 KiB budget holds; a release waits one block per ≈ 27 h); nor do the
     // fast lane's objects that ride with a game proof.
@@ -2370,7 +2490,11 @@ pub fn validate_block_destination(
         return Err(DestinationBlockError::FastWithContradiction);
     }
     let proving = releases > 0 || !contradictions.is_empty();
-    if !proving && (finality_update.is_some() || account_proof.is_some() || base_objects) {
+    if !proving
+        && ((finality_update.is_some() && game_code.is_none())
+            || account_proof.is_some()
+            || base_objects)
+    {
         return Err(DestinationBlockError::UnusedFinality);
     }
     if attestation.is_some() && releases == 0 {
@@ -2516,6 +2640,21 @@ pub fn validate_block_destination(
         revoked,
         ..FastEffect::default()
     };
+    if let Some(payload) = game_code {
+        let implementation = verify_game_code_intent(
+            finality_update.expect("checked above"),
+            payload,
+            &committees,
+            rules,
+            &parent.fast,
+            &learned,
+            keys,
+        )?;
+        if game_code_marker(&implementation) != game_code_markers[0] {
+            return Err(DestinationBlockError::GameCodeObjectsDoNotMatchMarkers);
+        }
+        fast.learned = Some(implementation);
+    }
     if proving {
         if over_base {
             let objects = BaseReleaseObjects {
@@ -2533,6 +2672,7 @@ pub fn validate_block_destination(
                     &to_prove,
                     &committees,
                     rules,
+                    &parent.fast,
                     &learned,
                     keys,
                 )?;
@@ -2657,7 +2797,81 @@ pub fn verify_fast_release_intent(
         }
     })?;
     check_attestation_key(&attestation, &rules.base_return.fast, lane, None)?;
-    verify_fast_releases_on_base(objects, &attestation, releases, committees, rules, learned, keys)
+    verify_fast_releases_on_base(
+        objects,
+        &attestation,
+        releases,
+        committees,
+        rules,
+        lane,
+        learned,
+        keys,
+    )
+}
+
+/// v1.7.2 R: the rules of one `BaseGameCode` object (`payload`) with the
+/// finality update `finality_payload`, on a branch whose fast lane is `lane`
+/// and that knows `committees`: these rules' pins learn; the implementation
+/// is neither pinned nor learned already, and the branch has room for it;
+/// under the finalized L1 root, [`verify_game_code`]. The implementation.
+/// (The block checks its marker; the mempool and the relay judge an intent
+/// with this.)
+#[allow(clippy::too_many_arguments)]
+pub fn verify_game_code_intent(
+    finality_payload: &[u8],
+    payload: &[u8],
+    committees: &[CommitteeRef],
+    rules: &DestinationRules,
+    lane: &FastLaneState,
+    learned: &CommitteeKeyCache,
+    keys: &CommitteeKeyCache,
+) -> Result<[u8; 20], DestinationBlockError> {
+    let base = &rules.base_return.base;
+    if base.game_code_template.is_none() {
+        return Err(DestinationBlockError::GameCodeBeforeActivation);
+    }
+    let malformed = |kind| DestinationBlockError::MalformedObject { kind };
+    let proof = decode_game_code(payload)
+        .map_err(|_| malformed(DestinationObjectKind::BaseGameCode))?;
+    if base.game_impls.contains(&proof.implementation)
+        || lane.learned_game_impls.contains(&proof.implementation)
+    {
+        return Err(DestinationBlockError::GameCodeAlreadyKnown);
+    }
+    if lane.learned_game_impls.len() >= MAX_LEARNED_GAME_IMPLS {
+        return Err(DestinationBlockError::TooManyLearnedGameImpls);
+    }
+    let finality = LightClientFinalityUpdate::decode_payload(finality_payload)
+        .map_err(|_| malformed(DestinationObjectKind::FinalityUpdate))?;
+    let finalized = finalized_execution(&finality, committees, rules, learned, keys)?;
+    verify_game_code(finalized.state_root, base, &proof)
+        .map_err(|e| DestinationBlockError::BaseReturn(BaseReturnError::Game(e)))
+}
+
+/// v1.7.2 R: the `JTMBGC01` markers among the block's live outputs (user
+/// groups, in block order); refused in a system record or with value.
+fn game_code_markers(
+    block: &Block,
+    user_start_index: usize,
+) -> Result<Vec<Address>, DestinationBlockError> {
+    let (system, user) = block.transactions.split_at(user_start_index);
+    if system
+        .iter()
+        .flat_map(|record| record.body.live_outputs())
+        .any(|(_, output)| is_game_code_marker(&output.owner))
+    {
+        return Err(DestinationBlockError::GameCodeMarkerInSystemRecord);
+    }
+    let mut markers = Vec::new();
+    for (_, output) in user.iter().flat_map(|tx| tx.body.live_outputs()) {
+        if is_game_code_marker(&output.owner) {
+            if output.amount != 0 {
+                return Err(DestinationBlockError::GameCodeMarkerCarriesValue);
+            }
+            markers.push(output.owner);
+        }
+    }
+    Ok(markers)
 }
 
 /// The rules of one revocation (payload of the object): the key it closes.
@@ -2788,15 +3002,19 @@ fn check_attestation_key(
 }
 
 /// V7 over Base for a fast block: as [`verify_releases_on_base`], but the
-/// game is judged by the fast lane ([`judge_game_fast`]: proposed, not
+/// game is judged by the fast lane
+/// ([`judge_game_fast`](super::base_read::judge_game_fast): proposed, not
 /// final) and must be exactly the attested one — game, L2 block, root claim —
-/// for the attested bridge.
+/// for the attested bridge. From v1.7.2 on (R) the game may clone an
+/// implementation the branch `lane` learned.
+#[allow(clippy::too_many_arguments)]
 fn verify_fast_releases_on_base(
     objects: &BaseReleaseObjects<'_>,
     attestation: &FastAttestation,
     releases: &[VaultRelease],
     committees: &[CommitteeRef],
     rules: &DestinationRules,
+    lane: &FastLaneState,
     learned: &CommitteeKeyCache,
     keys: &CommitteeKeyCache,
 ) -> Result<BaseState, DestinationBlockError> {
@@ -2810,9 +3028,15 @@ fn verify_fast_releases_on_base(
         .timestamp
         .ok_or(DestinationBlockError::L1TimeUnknown)?;
     let base_error = |e| DestinationBlockError::BaseReturn(BaseReturnError::Game(e));
-    let facts = read_game_facts(finalized.state_root, &rules.base_return.base, &decoded.game)
+    let base = &rules.base_return.base;
+    let learned_impls: &[[u8; 20]] = if base.game_code_template.is_some() {
+        &lane.learned_game_impls
+    } else {
+        &[]
+    };
+    let facts = read_game_facts_learned(finalized.state_root, base, learned_impls, &decoded.game)
         .map_err(base_error)?;
-    let game = judge_game_fast(&facts, l1_time, &rules.base_return.base).map_err(base_error)?;
+    let game = judge_game_fast_learned(&facts, l1_time, base, learned_impls).map_err(base_error)?;
     let statement = &attestation.statement;
     if statement.game != game.game
         || statement.l2_block != game.l2_block_number
@@ -3538,6 +3762,8 @@ pub struct SnapshotDestinationCheck<'a> {
     /// The fast lane's `JTMFCT01` and `JTMFRV01` slots `(creation_id, owner)`.
     contradiction_markers: Vec<(u64, Address)>,
     revocation_markers: Vec<(u64, Address)>,
+    /// v1.7.2 R: the `JTMBGC01` slots `(creation_id, owner)`.
+    game_code_markers: Vec<(u64, Address)>,
 }
 
 impl<'a> SnapshotDestinationCheck<'a> {
@@ -3563,6 +3789,7 @@ impl<'a> SnapshotDestinationCheck<'a> {
             transfer_markers: Vec::new(),
             contradiction_markers: Vec::new(),
             revocation_markers: Vec::new(),
+            game_code_markers: Vec::new(),
         }
     }
 
@@ -3603,6 +3830,9 @@ impl<'a> SnapshotDestinationCheck<'a> {
                     }
                     Some(FastMarkerKind::Revocation) => {
                         self.revocation_markers.push((creation_id, *owner));
+                    }
+                    None if is_game_code_marker(owner) => {
+                        self.game_code_markers.push((creation_id, *owner));
                     }
                     None => {}
                 },
@@ -3879,6 +4109,34 @@ impl<'a> SnapshotDestinationCheck<'a> {
                 return Err(mismatch("a revocation does not open its marker"));
             }
             lane.revocations.push(*key);
+        }
+        // v1.7.2 R: the learned implementations, named in clear by the
+        // markers created from v1.7.2's height on, in creation order.
+        if let Some(height) = self
+            .rules
+            .base_return
+            .base
+            .learning_height()
+            .filter(|height| *height <= self.tip)
+        {
+            let floor = header(height.saturating_sub(1))?;
+            let mut markers: Vec<(u64, Address)> = self
+                .game_code_markers
+                .iter()
+                .filter(|(id, _)| *id > floor)
+                .copied()
+                .collect();
+            markers.sort_unstable_by_key(|(id, _)| *id);
+            for (_, marker) in markers {
+                let implementation = game_code_marker_implementation(&marker)
+                    .ok_or(mismatch("a game-code marker no block makes"))?;
+                if lane.learned_game_impls.contains(&implementation)
+                    || lane.learned_game_impls.len() >= MAX_LEARNED_GAME_IMPLS
+                {
+                    return Err(mismatch("game-code markers no branch makes"));
+                }
+                lane.learned_game_impls.push(implementation);
+            }
         }
         Ok((window, lane))
     }

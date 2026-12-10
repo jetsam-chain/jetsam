@@ -136,9 +136,61 @@ pub struct BaseParams {
     /// implementation chosen by Base is followed without a release; the four
     /// proxies stay pinned. `false`: v1.7.1's rule ([`Self::game_impls`]).
     pub anchored: bool,
+    /// v1.7.2 R: the fast lane may learn, once, a game implementation the
+    /// factory names (`gameImpls[game_type]`) whose code is the template's
+    /// but for its masked payloads ([`verify_game_code`]); `None`: nothing is
+    /// learned (v1.7.1's pins, every height below v1.7.2's).
+    pub game_code_template: Option<GameCodeTemplate>,
 }
 
+/// v1.7.2 R: the code of a pinned game implementation with the payloads
+/// that may differ between Base's releases of it zeroed. Measured on
+/// 2026-12-10: Base's rotation of 07/12 (mainnet `0xc08b…5a70` →
+/// `0x25bc…7f46`, Sepolia `0x4234…50af` → `0xbd53…ea19`) changed exactly
+/// seven PUSH32 payloads, three program constants of its proofs, and no
+/// other byte; the registry (14 sites) and the factory (1 site), PUSH32
+/// payloads too, are never masked: the mask is positional.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameCodeTemplate {
+    /// The code's length.
+    pub len: usize,
+    /// Offsets of the 32-byte payloads zeroed (a PUSH32 opcode's + 1).
+    pub masked: &'static [usize],
+    /// `keccak` of the template's code so masked.
+    pub masked_hash: Root,
+}
+
+/// The seven payloads of `AggregateVerifier` 0.3.0's code (20 379 bytes)
+/// that carry its proof programs' constants: PUSH32 at 1143, 2532, 2636,
+/// 17044, 17304, 17522 and 17745.
+pub const AGGREGATE_VERIFIER_MASKED_PAYLOADS: [usize; 7] =
+    [1144, 2533, 2637, 17045, 17305, 17523, 17746];
+
+/// Base mainnet's template: `0xc08b…5a70`'s code, masked.
+pub const BASE_MAINNET_GAME_CODE_TEMPLATE: GameCodeTemplate = GameCodeTemplate {
+    len: 20_379,
+    masked: &AGGREGATE_VERIFIER_MASKED_PAYLOADS,
+    masked_hash: h32("3448420e02f2e7478cf33fd7ecf7b88655226b37ecfe057917f2ab8b36ba9b31"),
+};
+
+/// Base Sepolia's template: `0x4234…50af`'s code, masked.
+pub const BASE_SEPOLIA_GAME_CODE_TEMPLATE: GameCodeTemplate = GameCodeTemplate {
+    len: 20_379,
+    masked: &AGGREGATE_VERIFIER_MASKED_PAYLOADS,
+    masked_hash: h32("45bf4ceb84df53d598e1ff9fdc3462de9ee4302165a5369d092596026e25f1d7"),
+};
+
 impl BaseParams {
+    /// v1.7.2 R: the first height whose pins learn game implementations
+    /// ([`Self::game_code_template`]): the first rotation carrying a template;
+    /// `None` when none does (v1.7.2 dormant).
+    pub fn learning_height(&self) -> Option<u64> {
+        self.rotations
+            .iter()
+            .find(|(_, params)| params.game_code_template.is_some())
+            .map(|(height, _)| *height)
+    }
+
     /// The pins in force at `height`: the last rotation at or below it, else
     /// these. Only rotations above the return-over-Base height are meant;
     /// the first pins must be the base ones.
@@ -183,6 +235,7 @@ pub const BASE_MAINNET_V1_7_0: BaseParams = BaseParams {
     pause_expiry_seconds: 7_884_000,
     rotations: &[],
     anchored: false,
+    game_code_template: None,
 };
 
 /// Base Sepolia, read on Sepolia on 2026-11-09 (block 12 099 618): the same
@@ -192,12 +245,14 @@ pub const BASE_SEPOLIA: BaseParams = BaseParams {
     ..BASE_SEPOLIA_V1_7_0
 };
 
-/// v1.7.2's rotations: the same pins, the slow lane through the anchor, in
-/// force from [`V1_7_2_ACTIVATION_HEIGHT`] (dormant while it is `None`).
+/// v1.7.2's rotations: the same pins, the slow lane through the anchor, the
+/// fast lane learning game implementations (R), in force from
+/// [`V1_7_2_ACTIVATION_HEIGHT`] (dormant while it is `None`).
 const BASE_MAINNET_ROTATIONS: [(u64, BaseParams); 1] = [(
     v1_7_2_height(),
     BaseParams {
         anchored: true,
+        game_code_template: Some(BASE_MAINNET_GAME_CODE_TEMPLATE),
         ..BASE_MAINNET_V1_7_0
     },
 )];
@@ -205,6 +260,7 @@ const BASE_SEPOLIA_ROTATIONS: [(u64, BaseParams); 1] = [(
     v1_7_2_height(),
     BaseParams {
         anchored: true,
+        game_code_template: Some(BASE_SEPOLIA_GAME_CODE_TEMPLATE),
         ..BASE_SEPOLIA_V1_7_0
     },
 )];
@@ -249,6 +305,7 @@ pub const BASE_SEPOLIA_V1_7_0: BaseParams = BaseParams {
     pause_expiry_seconds: 7_884_000,
     rotations: &[],
     anchored: false,
+    game_code_template: None,
 };
 
 /// One contract read under a state root: its account proof, then the proofs
@@ -422,6 +479,16 @@ pub enum BaseGameError {
     Countered,
     /// v1.7.2's slow lane: the game is not the registry's `anchorGame`.
     NotTheAnchor,
+    /// v1.7.2 R: these pins learn no implementation (below v1.7.2).
+    NoGameCodeTemplate,
+    /// v1.7.2 R: the code carried does not hash to the account's code hash.
+    GameCodeHashMismatch,
+    /// v1.7.2 R: the factory's `gameImpls[game_type]` is not this
+    /// implementation.
+    NotTheCurrentImplementation,
+    /// v1.7.2 R: the code differs from the template outside its masked
+    /// payloads (or is of another length).
+    NotTheTemplate,
 }
 
 impl From<L1ReadError> for BaseGameError {
@@ -640,6 +707,17 @@ pub fn read_game_facts(
     params: &BaseParams,
     proof: &GameProof,
 ) -> Result<GameFacts, BaseGameError> {
+    read_game_facts_learned(l1_state_root, params, &[], proof)
+}
+
+/// [`read_game_facts`] where the game may also clone one of the
+/// implementations `learned` (v1.7.2 R: the fast lane's, [`verify_game_code`]).
+pub fn read_game_facts_learned(
+    l1_state_root: Root,
+    params: &BaseParams,
+    learned: &[Address],
+    proof: &GameProof,
+) -> Result<GameFacts, BaseGameError> {
     let args = &proof.args;
     if args.len() != ARGS_FIXED_BYTES + 32 * params.intermediate_roots
         || (proof.game_account.slots.len() != 1
@@ -653,6 +731,7 @@ pub fn read_game_facts(
     let game_impl = *params
         .game_impls
         .iter()
+        .chain(learned)
         .find(|implementation| keccak256(&clone_code(implementation, args)) == game.code_hash)
         .ok_or(BaseGameError::UnknownGameCode)?;
     let state = read_storage_word(
@@ -780,7 +859,7 @@ pub fn judge_game(
     l1_timestamp: u64,
     params: &BaseParams,
 ) -> Result<ValidGame, BaseGameError> {
-    judge_game_proper(facts, l1_timestamp, params)?;
+    judge_game_proper(facts, l1_timestamp, params, &[])?;
     // isGameFinalized: resolved, then strictly past the delay (a time before
     // the resolution would revert there).
     let resolved = facts.resolved_at != 0
@@ -809,6 +888,7 @@ fn judge_game_proper(
     facts: &GameFacts,
     l1_timestamp: u64,
     params: &BaseParams,
+    learned: &[Address],
 ) -> Result<(), BaseGameError> {
     let pinned = [
         (
@@ -830,7 +910,7 @@ fn judge_game_proper(
             return Err(BaseGameError::UnknownImplementation(contract));
         }
     }
-    if !params.game_impls.contains(&facts.game_impl) {
+    if !params.game_impls.contains(&facts.game_impl) && !learned.contains(&facts.game_impl) {
         return Err(BaseGameError::UnknownGameCode);
     }
     if facts.asr_system_config != params.system_config {
@@ -882,7 +962,18 @@ pub fn judge_game_fast(
     l1_timestamp: u64,
     params: &BaseParams,
 ) -> Result<ValidGame, BaseGameError> {
-    judge_game_proper(facts, l1_timestamp, params)?;
+    judge_game_fast_learned(facts, l1_timestamp, params, &[])
+}
+
+/// [`judge_game_fast`] where the game may also clone one of the
+/// implementations `learned` (v1.7.2 R).
+pub fn judge_game_fast_learned(
+    facts: &GameFacts,
+    l1_timestamp: u64,
+    params: &BaseParams,
+    learned: &[Address],
+) -> Result<ValidGame, BaseGameError> {
+    judge_game_proper(facts, l1_timestamp, params, learned)?;
     if facts.status != GAME_STATUS_IN_PROGRESS {
         return Err(BaseGameError::NotInProgress);
     }
@@ -1263,6 +1354,8 @@ pub enum BaseCodecError {
     NodeTooLong,
     TooManySlots,
     ArgsTooLong,
+    /// v1.7.2 R: a code longer than [`MAX_GAME_CODE_BYTES`].
+    CodeTooLong,
     /// A node index outside the node table.
     BadIndex,
     /// Not the canonical encoding: a node twice in the table, a node no
@@ -1469,6 +1562,274 @@ pub fn decode_output_root_preimage(bytes: &[u8]) -> Result<OutputRootPreimage, B
         message_passer_storage_root: word(2),
         block_hash: word(3),
     })
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.2 R: the fast lane learns a game implementation once
+// ---------------------------------------------------------------------------
+//
+// The fast lane reads a game's storage (slots 0, 5, 7), whose meaning is its
+// implementation's: it reads only clones of the pinned ones. When Base
+// rotates `gameImpls(621)` to a build of the same source with other proof
+// programs, a block may teach it the new one, once: the implementation's
+// code, its account under a finalized L1 root, the factory naming it as its
+// current implementation there, the four proxies at their pins. Its code
+// must be the template's byte for byte but for the masked payloads: same
+// layout, same registry, same factory, same delays.
+
+/// `DisputeGameFactory` 1.5.0's `gameImpls` mapping (`GameType => IDisputeGame`),
+/// the declared word after `_owner`'s gap: 101 (`initBonds` 102,
+/// `_disputeGames` 103), checked on 2026-12-10 against `eth_call
+/// gameImpls(621)` on Base mainnet's and Sepolia's factories.
+const FACTORY_GAME_IMPLS_MAPPING: u64 = 101;
+
+/// The factory's slot of `gameImpls[game_type]`.
+pub fn game_impls_slot(game_type: u32) -> Root {
+    mapping_slot(&u256(u64::from(game_type)), FACTORY_GAME_IMPLS_MAPPING)
+}
+
+/// EIP-170: the longest code an L1 account holds.
+pub const MAX_GAME_CODE_BYTES: usize = 24_576;
+
+/// `keccak` of `code` with `template`'s payloads zeroed; `None` when `code`
+/// is not of the template's length.
+pub fn masked_code_hash(code: &[u8], template: &GameCodeTemplate) -> Option<Root> {
+    if code.len() != template.len {
+        return None;
+    }
+    let mut masked = code.to_vec();
+    for at in template.masked {
+        masked.get_mut(*at..at + 32)?.fill(0);
+    }
+    Some(keccak256(&masked))
+}
+
+/// What proves, under an L1 state root, that a game implementation may be
+/// learned: its code and account, then the registry (its implementation),
+/// the factory (`gameImpls[game_type]`, its implementation), `SystemConfig`
+/// and `SuperchainConfig` (their implementation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameCodeProof {
+    pub implementation: Address,
+    pub code: Vec<u8>,
+    pub implementation_account: Nodes,
+    pub anchor_state_registry: ContractProof,
+    pub dispute_game_factory: ContractProof,
+    pub system_config: ContractProof,
+    pub superchain_config: ContractProof,
+}
+
+/// The implementation a [`GameCodeProof`] teaches under `l1_state_root`:
+/// these pins learn (from v1.7.2's height on); the code is the account's;
+/// the four proxies are at their pins; the factory names it as the current
+/// implementation of the pinned type; its code is the template's but for
+/// the masked payloads.
+pub fn verify_game_code(
+    l1_state_root: Root,
+    params: &BaseParams,
+    proof: &GameCodeProof,
+) -> Result<Address, BaseGameError> {
+    let template = params
+        .game_code_template
+        .ok_or(BaseGameError::NoGameCodeTemplate)?;
+    let account = read_account(
+        l1_state_root,
+        &proof.implementation,
+        &proof.implementation_account,
+    )?;
+    if keccak256(&proof.code) != account.code_hash {
+        return Err(BaseGameError::GameCodeHashMismatch);
+    }
+    let (_, asr) = read_contract(
+        l1_state_root,
+        &params.anchor_state_registry,
+        &proof.anchor_state_registry,
+        &[IMPLEMENTATION_SLOT],
+    )?;
+    let (_, factory) = read_contract(
+        l1_state_root,
+        &params.dispute_game_factory,
+        &proof.dispute_game_factory,
+        &[game_impls_slot(params.game_type), IMPLEMENTATION_SLOT],
+    )?;
+    let (_, system) = read_contract(
+        l1_state_root,
+        &params.system_config,
+        &proof.system_config,
+        &[IMPLEMENTATION_SLOT],
+    )?;
+    let (_, superchain) = read_contract(
+        l1_state_root,
+        &params.superchain_config,
+        &proof.superchain_config,
+        &[IMPLEMENTATION_SLOT],
+    )?;
+    let pinned = [
+        (asr[0], params.anchor_state_registry_impl, BaseContract::AnchorStateRegistry),
+        (factory[1], params.dispute_game_factory_impl, BaseContract::DisputeGameFactory),
+        (system[0], params.system_config_impl, BaseContract::SystemConfig),
+        (superchain[0], params.superchain_config_impl, BaseContract::SuperchainConfig),
+    ];
+    for (word, pin, contract) in pinned {
+        if word != padded(&pin) {
+            return Err(BaseGameError::UnknownImplementation(contract));
+        }
+    }
+    if factory[0] != padded(&proof.implementation) {
+        return Err(BaseGameError::NotTheCurrentImplementation);
+    }
+    if masked_code_hash(&proof.code, &template) != Some(template.masked_hash) {
+        return Err(BaseGameError::NotTheTemplate);
+    }
+    Ok(proof.implementation)
+}
+
+/// The `BaseGameCode` object payload (v1.7.2 R), nodes deduplicated as in
+/// [`encode_game_proof`]: the implementation, its code, the node table, the
+/// implementation's account proof, then the four contracts (registry,
+/// factory, `SystemConfig`, `SuperchainConfig`).
+///
+/// ```text
+/// payload  = implementation:20 ‖ code_len:u16 ‖ code ‖ nodes:u16 ‖ (len:u16 ‖ node)* ‖ list ‖ contract{4}
+/// contract = list ‖ slots:u8 ‖ list{slots}
+/// list     = count:u8 ‖ index:u16{count}
+/// ```
+pub fn encode_game_code(proof: &GameCodeProof) -> Vec<u8> {
+    let contracts = game_code_contracts(proof);
+    let lists = std::iter::once(&proof.implementation_account).chain(
+        contracts
+            .iter()
+            .flat_map(|c| std::iter::once(&c.account).chain(c.slots.iter())),
+    );
+    let mut table: Vec<&[u8]> = Vec::new();
+    let mut index: std::collections::HashMap<&[u8], u16> = std::collections::HashMap::new();
+    let mut indices: Vec<Vec<u16>> = Vec::new();
+    for list in lists {
+        indices.push(
+            list.iter()
+                .map(|node| {
+                    *index.entry(node.as_slice()).or_insert_with(|| {
+                        table.push(node);
+                        u16::try_from(table.len() - 1).expect("node table fits u16")
+                    })
+                })
+                .collect(),
+        );
+    }
+    let mut out = proof.implementation.to_vec();
+    out.extend_from_slice(
+        &u16::try_from(proof.code.len())
+            .expect("code fits u16")
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(&proof.code);
+    out.extend_from_slice(
+        &u16::try_from(table.len())
+            .expect("table fits u16")
+            .to_le_bytes(),
+    );
+    for node in &table {
+        out.extend_from_slice(
+            &u16::try_from(node.len())
+                .expect("node fits u16")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(node);
+    }
+    let mut indices = indices.into_iter();
+    let mut put = |out: &mut Vec<u8>| {
+        let list = indices.next().expect("one list per proof");
+        out.push(u8::try_from(list.len()).expect("list fits u8"));
+        for at in list {
+            out.extend_from_slice(&at.to_le_bytes());
+        }
+    };
+    put(&mut out);
+    for contract in contracts {
+        put(&mut out);
+        out.push(u8::try_from(contract.slots.len()).expect("slots fit u8"));
+        for _ in &contract.slots {
+            put(&mut out);
+        }
+    }
+    out
+}
+
+/// The four contracts of a game code proof, in the order of its object.
+fn game_code_contracts(proof: &GameCodeProof) -> [&ContractProof; 4] {
+    [
+        &proof.anchor_state_registry,
+        &proof.dispute_game_factory,
+        &proof.system_config,
+        &proof.superchain_config,
+    ]
+}
+
+/// Decode [`encode_game_code`]; every bound checked before allocating, only
+/// the canonical encoding accepted.
+pub fn decode_game_code(bytes: &[u8]) -> Result<GameCodeProof, BaseCodecError> {
+    use crate::consensus::vault::{MAX_PROOF_NODES, MAX_PROOF_NODE_BYTES};
+    let mut src = bytes;
+    let implementation: Address = take_bytes(&mut src, 20)?.try_into().expect("20 bytes");
+    let code_len = take_u16(&mut src)?;
+    if code_len > MAX_GAME_CODE_BYTES {
+        return Err(BaseCodecError::CodeTooLong);
+    }
+    let code = take_bytes(&mut src, code_len)?.to_vec();
+    let count = take_u16(&mut src)?;
+    if count > MAX_GAME_PROOF_NODES {
+        return Err(BaseCodecError::TooManyNodes);
+    }
+    let mut table: Vec<&[u8]> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = take_u16(&mut src)?;
+        if len == 0 || len > MAX_PROOF_NODE_BYTES {
+            return Err(BaseCodecError::NodeTooLong);
+        }
+        table.push(take_bytes(&mut src, len)?);
+    }
+    let list = |src: &mut &[u8]| -> Result<Nodes, BaseCodecError> {
+        let len = take_u8(src)?;
+        if len > MAX_PROOF_NODES {
+            return Err(BaseCodecError::TooManyNodes);
+        }
+        (0..len)
+            .map(|_| {
+                let at = take_u16(src)?;
+                table
+                    .get(at)
+                    .map(|node| node.to_vec())
+                    .ok_or(BaseCodecError::BadIndex)
+            })
+            .collect()
+    };
+    let contract = |src: &mut &[u8]| -> Result<ContractProof, BaseCodecError> {
+        let account = list(src)?;
+        let slots = take_u8(src)?;
+        if slots > MAX_CONTRACT_SLOTS {
+            return Err(BaseCodecError::TooManySlots);
+        }
+        Ok(ContractProof {
+            account,
+            slots: (0..slots).map(|_| list(src)).collect::<Result<_, _>>()?,
+        })
+    };
+    let proof = GameCodeProof {
+        implementation,
+        code,
+        implementation_account: list(&mut src)?,
+        anchor_state_registry: contract(&mut src)?,
+        dispute_game_factory: contract(&mut src)?,
+        system_config: contract(&mut src)?,
+        superchain_config: contract(&mut src)?,
+    };
+    if !src.is_empty() {
+        return Err(BaseCodecError::TrailingBytes);
+    }
+    if encode_game_code(&proof) != bytes {
+        return Err(BaseCodecError::NonCanonical);
+    }
+    Ok(proof)
 }
 
 #[cfg(test)]

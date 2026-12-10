@@ -592,6 +592,59 @@ pub const fn is_fast_locked_address_at(
     )
 }
 
+/// v1.7.2 R: the marker of a block that teaches the fast lane a game
+/// implementation (`BaseGameCode`).
+pub const GAME_CODE_MARKER_TAG: [u8; 8] = *b"JTMBGC01";
+
+/// The fast lane learns at most this many game implementations on a branch
+/// (each one a rotation by Base; a release of the nodes re-pins long before).
+pub const MAX_LEARNED_GAME_IMPLS: usize = 8;
+
+/// The marker of the group of a block teaching `implementation`: the tag,
+/// the implementation in clear (a snapshot reads the learned set from the
+/// markers alone), four zero bytes.
+pub fn game_code_marker(implementation: &[u8; 20]) -> Address {
+    let mut out = [0u8; 32];
+    out[..8].copy_from_slice(&GAME_CODE_MARKER_TAG);
+    out[8..28].copy_from_slice(implementation);
+    Address(out)
+}
+
+/// Whether `owner` carries the game-code tag (meaningful only from v1.7.2's
+/// height on).
+pub fn is_game_code_marker(owner: &Address) -> bool {
+    owner.0[..8] == GAME_CODE_MARKER_TAG
+}
+
+/// The implementation a game-code marker names: `None` for any other owner,
+/// or a tagged owner no valid block makes (its tail not zero).
+pub fn game_code_marker_implementation(owner: &Address) -> Option<[u8; 20]> {
+    (is_game_code_marker(owner) && owner.0[28..] == [0u8; 4])
+        .then(|| owner.0[8..28].try_into().expect("20 bytes"))
+}
+
+/// V5 for the game-code marker: from v1.7.2's height (`activation`) on, no
+/// input may be owned by one.
+pub const fn is_game_code_locked_address_at(
+    owner: &Address,
+    height: u64,
+    activation: Option<u64>,
+) -> bool {
+    match activation {
+        Some(j) if height >= j => {
+            let mut i = 0;
+            while i < 8 {
+                if owner.0[i] != GAME_CODE_MARKER_TAG[i] {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// A contradiction as the branch keeps it for ever: the fast release it
 /// contradicts (`n`, the burn paid, the L2 block of its game, the height it
 /// was paid at) and the key it closed (`None` when the build had none).
@@ -684,6 +737,10 @@ pub struct FastLaneState {
     pub records: BTreeMap<u64, FastRecord>,
     pub contradictions: Vec<ContradictionEntry>,
     pub revocations: Vec<[u8; KEY_BYTES]>,
+    /// v1.7.2 R: the game implementations the branch learned, in chain
+    /// order (at most [`MAX_LEARNED_GAME_IMPLS`]); empty below v1.7.2. Not
+    /// counted by [`Self::is_empty`] (the state's version 5 carries it).
+    pub learned_game_impls: Vec<[u8; 20]>,
 }
 
 impl FastLaneState {
@@ -749,11 +806,18 @@ impl FastLaneState {
             self.revocations.push(key);
             undo.revoked = true;
         }
+        if let Some(implementation) = effect.learned {
+            self.learned_game_impls.push(implementation);
+            undo.learned = true;
+        }
         undo
     }
 
     /// Undo [`Self::apply`], in the reverse order.
     pub fn undo(&mut self, undo: &FastUndo) {
+        if undo.learned {
+            self.learned_game_impls.pop();
+        }
         if undo.revoked {
             self.revocations.pop();
         }
@@ -791,6 +855,8 @@ pub struct FastEffect {
     pub expired: Vec<u64>,
     /// The key its revocation closed.
     pub revoked: Option<[u8; KEY_BYTES]>,
+    /// v1.7.2 R: the game implementation it taught.
+    pub learned: Option<[u8; 20]>,
 }
 
 impl FastEffect {
@@ -800,6 +866,7 @@ impl FastEffect {
             && self.consumed.is_empty()
             && self.expired.is_empty()
             && self.revoked.is_none()
+            && self.learned.is_none()
     }
 }
 
@@ -816,6 +883,9 @@ pub struct FastUndo {
     pub consumed: Vec<u64>,
     /// Whether it appended a revocation.
     pub revoked: bool,
+    /// v1.7.2 R: whether it appended a learned implementation. Not counted
+    /// by [`Self::is_empty`] (the state's version 5 carries it).
+    pub learned: bool,
 }
 
 impl FastUndo {
