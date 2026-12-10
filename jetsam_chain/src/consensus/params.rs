@@ -665,6 +665,24 @@ pub const V1_7_BASE_RETURN_HEIGHT: Option<u64> = Some(8_982);
 #[cfg(feature = "rehearsal-v1-7")]
 pub const V1_7_BASE_RETURN_HEIGHT: Option<u64> = None;
 
+/// v1.7.2 (decided with the operator on 10 December 2026, « B TOUT dans
+/// v1.7.2 »): from this height on, the slow return reads Base's registry
+/// anchor ([`BaseParams::anchored`](crate::consensus::destination::base_read::BaseParams))
+/// instead of a pinned list of game implementations.
+///
+/// **`None` on every profile until the operator chooses it**, announced well
+/// before (a hardfork). While it is `None` a node judges every block exactly
+/// as v1.7.1. Armed, it sits strictly above [`V1_7_BASE_RETURN_HEIGHT`]
+/// (checked at compile time in `base_read`).
+#[cfg(not(feature = "testnet"))]
+pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = None;
+/// The test chain's: chosen at its deployment.
+#[cfg(all(feature = "testnet", not(feature = "rehearsal-v1-7")))]
+pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = None;
+/// The private rehearsal's: dormant.
+#[cfg(feature = "rehearsal-v1-7")]
+pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = None;
+
 /// FIXRC (AUDIT-FINAL2 ET-1, ET-2, 13 November 2026): from this height on,
 /// the advance of the return over Base takes its second format — its marker
 /// `JTMADV03` commits with 128 bits (`JTMADV02`, 64 bits, is refused: a

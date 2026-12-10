@@ -45,6 +45,7 @@ use super::l1_read::{
 };
 use super::mpt::keccak256;
 use super::ssz::Root;
+use crate::consensus::params::{V1_7_2_ACTIVATION_HEIGHT, V1_7_BASE_RETURN_HEIGHT};
 
 /// An L1 account address.
 pub type Address = [u8; 20];
@@ -161,6 +162,12 @@ impl BaseParams {
 /// registry 3.7.0, factory 1.5.0, `SystemConfig` 3.14.0, `SuperchainConfig`
 /// 2.5.0, `AggregateVerifier` 0.3.0 (source identical to v8.4.0).
 pub const BASE_MAINNET: BaseParams = BaseParams {
+    rotations: v1_7_2_rotation(&BASE_MAINNET_ROTATIONS),
+    ..BASE_MAINNET_V1_7_0
+};
+
+/// Base mainnet as pinned by v1.7.0/v1.7.1 (no rotation).
+pub const BASE_MAINNET_V1_7_0: BaseParams = BaseParams {
     anchor_state_registry: h20("909f6cf47ed12f010a796527f562bfc26c7f4e72"),
     anchor_state_registry_impl: h20("4483f964f6711cb55f633820ed174e780369b99d"),
     dispute_game_factory: h20("43edb88c4b80fdd2adff2412a7bebf9df42cb40e"),
@@ -181,6 +188,52 @@ pub const BASE_MAINNET: BaseParams = BaseParams {
 /// Base Sepolia, read on Sepolia on 2026-11-09 (block 12 099 618): the same
 /// versions (`SystemConfig` 3.14.0+max-gas-limit-2000M).
 pub const BASE_SEPOLIA: BaseParams = BaseParams {
+    rotations: v1_7_2_rotation(&BASE_SEPOLIA_ROTATIONS),
+    ..BASE_SEPOLIA_V1_7_0
+};
+
+/// v1.7.2's rotations: the same pins, the slow lane through the anchor, in
+/// force from [`V1_7_2_ACTIVATION_HEIGHT`] (dormant while it is `None`).
+const BASE_MAINNET_ROTATIONS: [(u64, BaseParams); 1] = [(
+    v1_7_2_height(),
+    BaseParams {
+        anchored: true,
+        ..BASE_MAINNET_V1_7_0
+    },
+)];
+const BASE_SEPOLIA_ROTATIONS: [(u64, BaseParams); 1] = [(
+    v1_7_2_height(),
+    BaseParams {
+        anchored: true,
+        ..BASE_SEPOLIA_V1_7_0
+    },
+)];
+
+const fn v1_7_2_height() -> u64 {
+    match V1_7_2_ACTIVATION_HEIGHT {
+        Some(height) => height,
+        None => u64::MAX,
+    }
+}
+
+const fn v1_7_2_rotation(
+    rotations: &'static [(u64, BaseParams); 1],
+) -> &'static [(u64, BaseParams)] {
+    match V1_7_2_ACTIVATION_HEIGHT {
+        Some(_) => rotations,
+        None => &[],
+    }
+}
+
+// v1.7.2 rotates pins only above the return's opening ([`BaseParams::at`]).
+const _: () = match (V1_7_2_ACTIVATION_HEIGHT, V1_7_BASE_RETURN_HEIGHT) {
+    (Some(j), Some(open)) => assert!(j > open, "v1.7.2 must activate above the return's opening"),
+    (Some(_), None) => panic!("v1.7.2 armed without the return over Base"),
+    _ => {}
+};
+
+/// Base Sepolia as pinned by v1.7.0/v1.7.1 (no rotation).
+pub const BASE_SEPOLIA_V1_7_0: BaseParams = BaseParams {
     anchor_state_registry: h20("2ff5cc82dbf333ea30d8ee462178ab1707315355"),
     anchor_state_registry_impl: h20("b1cc9f8422042eda9eb36a408002517d7c772ac7"),
     dispute_game_factory: h20("d6e6dbf4f7ea0ac412fd8b65ed297e64bb7a06e1"),

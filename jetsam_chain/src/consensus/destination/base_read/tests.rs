@@ -2021,3 +2021,41 @@ fn v1_7_2_the_listed_lane_still_refuses_an_anchored_proof() {
     let c = main_anchor();
     assert!(verify_valid_game(l1_root(&c), l1_time(&c), &BASE_MAINNET, &anchored_proof(&c)).is_err());
 }
+
+#[test]
+fn v1_7_2_the_anchor_lane_turns_on_exactly_at_its_height() {
+    const J: u64 = 70_000;
+    const ROT: [(u64, BaseParams); 1] = [(
+        J,
+        BaseParams {
+            anchored: true,
+            ..BASE_MAINNET_V1_7_0
+        },
+    )];
+    let params = BaseParams {
+        rotations: &ROT,
+        ..BASE_MAINNET_V1_7_0
+    };
+    assert!(!params.at(J - 1).anchored);
+    assert!(params.at(J).anchored);
+    assert!(params.at(J + 1_000_000).anchored);
+    // The anchored pins are v1.7.1's otherwise.
+    assert_eq!(
+        BaseParams { anchored: false, ..params.at(J) },
+        BaseParams { rotations: &ROT, ..BASE_MAINNET_V1_7_0 }
+    );
+    // A real anchor proof is valid at J and refused at J - 1.
+    let c = main_anchor();
+    let proof = anchored_proof(&c);
+    assert!(verify_valid_game(l1_root(&c), l1_time(&c), &params.at(J), &proof).is_ok());
+    assert!(verify_valid_game(l1_root(&c), l1_time(&c), &params.at(J - 1), &proof).is_err());
+}
+
+#[test]
+fn v1_7_2_is_dormant_while_its_height_is_unset() {
+    if crate::consensus::params::V1_7_2_ACTIVATION_HEIGHT.is_none() {
+        assert!(!BASE_MAINNET.at(u64::MAX).anchored);
+        assert!(!BASE_SEPOLIA.at(u64::MAX).anchored);
+        assert!(BASE_MAINNET.rotations.is_empty() && BASE_SEPOLIA.rotations.is_empty());
+    }
+}
