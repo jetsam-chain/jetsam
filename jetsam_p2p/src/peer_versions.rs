@@ -6,15 +6,20 @@
 //!
 //! The announcement is the Identify `agent_version`, outside the network-v7
 //! profile: announcing it changes neither the wire version nor any protocol.
-//! It is informative only. It is whatever the remote chooses to send, and
-//! nothing in admission, synchronization, peer selection or consensus reads
-//! it: a peer that lies about its version changes one line of a report and
-//! nothing else. It is bounded when it arrives (length and characters), and
-//! the table that keeps it is bounded in peers.
+//! It is whatever the remote chooses to send. Below the v1.7.2 height it is
+//! informative only: nothing in admission, synchronization, peer selection or
+//! consensus reads it. From the v1.7.2 height on (tip + 1 ≥ J), one admission
+//! gate reads it: a peer announcing a release older than 1.7.2 is
+//! disconnected ([`refuses_outdated_peer`]). That gate is a courtesy, not a
+//! defence — a peer can lie — the defence is the consensus coinbase tag. It
+//! is bounded when it arrives (length and characters), and the table that
+//! keeps it is bounded in peers.
 
 use std::collections::HashMap;
 
-use jetsam_chain::consensus::params::{V1_6_ACTIVATION_HEIGHT, V1_7_ACTIVATION_HEIGHT};
+use jetsam_chain::consensus::params::{
+    V1_6_ACTIVATION_HEIGHT, V1_7_2_ACTIVATION_HEIGHT, V1_7_ACTIVATION_HEIGHT,
+};
 use libp2p::PeerId;
 
 /// Longest announcement kept, in characters (all printable ASCII, so also
@@ -67,6 +72,45 @@ pub fn sanitize_agent_version(raw: &str) -> String {
     } else {
         kept.to_string()
     }
+}
+
+/// The oldest release a peer may announce once v1.7.2 is in force: an older
+/// node builds blocks without the v1.7.2 coinbase tag, which this node
+/// refuses.
+pub const MIN_RELEASE_FROM_V1_7_2: (u64, u64, u64) = (1, 7, 2);
+
+/// The release `major.minor.patch` of a `jetsam/<release> …` announcement;
+/// `None` for anything else (libp2p's default of a release that predates the
+/// announcement, `unknown`, garbage).
+pub fn announced_release(agent_version: &str) -> Option<(u64, u64, u64)> {
+    let release = agent_version.strip_prefix("jetsam/")?;
+    let release = release.split(' ').next()?;
+    let mut parts = release.splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?;
+    let digits = patch.find(|c: char| !c.is_ascii_digit()).unwrap_or(patch.len());
+    let patch = patch[..digits].parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Whether a peer announcing `agent_version` is refused by this binary while
+/// its tip is at `local_tip_height`.
+pub fn refuses_outdated_peer(agent_version: &str, local_tip_height: u64) -> bool {
+    refuses_outdated_peer_with(V1_7_2_ACTIVATION_HEIGHT, agent_version, local_tip_height)
+}
+
+/// [`refuses_outdated_peer`] for the given v1.7.2 height.
+pub fn refuses_outdated_peer_with(
+    v1_7_2: Option<u64>,
+    agent_version: &str,
+    local_tip_height: u64,
+) -> bool {
+    let Some(j) = v1_7_2 else {
+        return false;
+    };
+    local_tip_height.saturating_add(1) >= j
+        && announced_release(agent_version).is_none_or(|release| release < MIN_RELEASE_FROM_V1_7_2)
 }
 
 /// Wall-clock Unix seconds, for the sighting times kept below.
@@ -236,6 +280,47 @@ mod tests {
         );
     }
 
+    /// v1.7.2: from tip + 1 ≥ J, a peer announcing an older release (or no
+    /// `jetsam/` release at all) is refused; never while v1.7.2 is dormant,
+    /// never below J.
+    #[test]
+    fn outdated_peers_are_refused_from_v1_7_2_only() {
+        const J: u64 = 1_000;
+        assert_eq!(announced_release("jetsam/1.7.2 (v1.6=5760, v1.7=9)"), Some((1, 7, 2)));
+        assert_eq!(announced_release("jetsam/1.10.0"), Some((1, 10, 0)));
+        assert_eq!(announced_release("jetsam/1.7.2-rc1 (v1.6=1)"), Some((1, 7, 2)));
+        assert_eq!(announced_release("rust-libp2p/0.46.0"), None);
+        assert_eq!(announced_release("jetsam/1.7"), None);
+
+        for agent in ["jetsam/1.7.1 (v1.6=5760)", "jetsam/1.7.2", "rust-libp2p/0.46.0"] {
+            assert!(!refuses_outdated_peer_with(None, agent, u64::MAX), "{agent}");
+            assert!(!refuses_outdated_peer_with(Some(J), agent, J - 2), "{agent}");
+        }
+        for tip in [J - 1, J, J + 50] {
+            for refused in [
+                "jetsam/1.7.1 (v1.6=5760, v1.7=69120)",
+                "jetsam/1.6.0 (v1.6=5760)",
+                "rust-libp2p/0.46.0",
+                UNKNOWN_AGENT_VERSION,
+                "jetsam/x.y.z",
+            ] {
+                assert!(refuses_outdated_peer_with(Some(J), refused, tip), "{refused}");
+            }
+            for kept in ["jetsam/1.7.2 (v1.6=5760, v1.7=69120)", "jetsam/1.8.0", "jetsam/2.0.0"] {
+                assert!(!refuses_outdated_peer_with(Some(J), kept, tip), "{kept}");
+            }
+        }
+        assert_eq!(
+            refuses_outdated_peer("jetsam/1.0.0", u64::MAX),
+            V1_7_2_ACTIVATION_HEIGHT.is_some()
+        );
+        // Arming v1.7.2 without the release that announces it would make a
+        // node refuse its own peers.
+        if V1_7_2_ACTIVATION_HEIGHT.is_some() {
+            assert!(!refuses_outdated_peer(&local_agent_version(), u64::MAX));
+        }
+    }
+
     #[test]
     fn a_hostile_announcement_is_bounded_and_printable() {
         let hostile = format!("jetsam/9.9.9\u{1b}[31m\n\r\0é漢{}", "x".repeat(4_000));
@@ -299,7 +384,8 @@ mod tests {
     }
 
     /// The reactor writes a peer's announcement into the two stores and reads
-    /// it nowhere: no admission, sync, dial or ranking path can depend on it.
+    /// it in one place only, the v1.7.2 gate: no sync, dial or ranking path
+    /// can depend on it.
     #[test]
     fn the_reactor_only_records_announced_versions() {
         let reactor = include_str!("network.rs");
@@ -311,6 +397,8 @@ mod tests {
         assert_eq!(
             mentions,
             vec![
+                "if crate::peer_versions::refuses_outdated_peer(&info.agent_version, local_tip) {",
+                "agent = %crate::peer_versions::sanitize_agent_version(&info.agent_version),",
                 "observed_peer_versions.observe(peer_id, &info.agent_version, seen_unix);",
                 "successful_peer_cache.note_agent_version(peer_id, &info.agent_version);",
             ]

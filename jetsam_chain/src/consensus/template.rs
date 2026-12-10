@@ -717,8 +717,14 @@ fn build_block_template_with_post_state(
         .sum();
     // The mathematical ceiling may exceed the body amount lane. Claiming less
     // is canonical, so the miner selects the largest representable amount.
-    let coinbase_value =
-        (u128::from(allocation.miner_subsidy) + claimable_fee_sum).min(u128::from(u64::MAX)) as u64;
+    // v1.7.2: from the height of a coinbase version tag on, exactly the
+    // ceiling minus the tag (floored at zero), the marker of this release.
+    let ceiling = u128::from(allocation.miner_subsidy) + claimable_fee_sum;
+    let claim = match crate::consensus::emission::coinbase_version_tag_at(child_height) {
+        Some(tag) => ceiling.saturating_sub(u128::from(tag)),
+        None => ceiling,
+    };
+    let coinbase_value = claim.min(u128::from(u64::MAX)) as u64;
 
     let prev_block_hash = block_id(parent);
     let cb_body = TxBody {
@@ -949,6 +955,43 @@ mod tests {
         body.fee = required_fee_for_tx_body(&body, parent.active_slot_count, parent.log_slots);
         body.outputs[0].amount -= body.fee;
         Transaction::new(body)
+    }
+
+    /// v1.7.2: the template claims the full ceiling below J and the ceiling
+    /// minus the tag from J on, development payout heights included, and the
+    /// block it yields passes the coinbase predicates.
+    #[test]
+    fn template_claims_the_ceiling_minus_the_version_tag_from_j() {
+        use crate::consensus::development_allocation::{
+            miner_subsidy, DEVELOPMENT_PAYOUT_INTERVAL_90S as PAYOUT,
+        };
+        use crate::consensus::emission::test_tags;
+        use crate::consensus::params::V1_7_2_COINBASE_TAG_MICRO as TAG;
+        use crate::consensus::validation::{validate_coinbase_ceiling, validate_mandatory_coinbase};
+        static TABLE: [(u64, u64); 1] = [(2, TAG)];
+        let _armed = test_tags::install(&TABLE);
+
+        for (child, tagged) in [(1, false), (2, true), (3, true), (PAYOUT, true)] {
+            let mut state = ChainState::with_log_slots(8);
+            let mut parent = parent(&mut state);
+            parent.height = child - 1;
+            let template = build_block_template(
+                &parent,
+                &state,
+                &[0; 18],
+                vec![],
+                Address([9u8; 32]),
+                1,
+                [0xff; 32],
+            )
+            .unwrap();
+            let expected = miner_subsidy(child) - if tagged { TAG } else { 0 };
+            assert_eq!(template.coinbase.body.outputs[0].amount, expected, "{child}");
+            assert_eq!(template.development_payout.is_some(), child == PAYOUT);
+            let block = template.into_block(0);
+            assert_eq!(validate_mandatory_coinbase(&block, &parent), Ok(()));
+            assert_eq!(validate_coinbase_ceiling(&block, 0, 0), Ok(()));
+        }
     }
 
     #[test]

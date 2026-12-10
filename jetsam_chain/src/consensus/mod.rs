@@ -180,6 +180,10 @@ pub enum ConsensusError {
     BadCoinbaseOwner,
     /// §16.15 — Coinbase value exceeds `block_reward + sum(fees)`.
     InflatedCoinbase,
+    /// v1.7.2: from the height of a coinbase version tag on, the miner output
+    /// must claim exactly its ceiling minus `tag`. Any other claim is a block
+    /// built by an outdated node version.
+    OutdatedNodeVersion { height: u64, tag: u64 },
     /// Coinbase `epoch_anchor` must equal the parent block hash.
     BadCoinbaseAnchor,
     /// A scheduled development payout record is missing.
