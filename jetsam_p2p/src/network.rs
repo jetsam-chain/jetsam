@@ -7406,6 +7406,28 @@ async fn handle_swarm_event(
                 );
                 return;
             }
+            // v1.7.2 (dormant while its height is unset): from tip + 1 ≥ J, a
+            // peer announcing an older release builds blocks this node refuses.
+            let local_tip = match jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT {
+                Some(_) => chain_store
+                    .get_chain_tip()
+                    .ok()
+                    .flatten()
+                    .map_or(0, |(height, _)| height),
+                None => 0,
+            };
+            if crate::peer_versions::refuses_outdated_peer(&info.agent_version, local_tip) {
+                sync_paths.mark_closing(connection_id);
+                let _ = swarm.close_connection(connection_id);
+                swarm.behaviour_mut().kad.remove_peer(&peer_id);
+                tracing::warn!(
+                    peer = %peer_id,
+                    agent = %crate::peer_versions::sanitize_agent_version(&info.agent_version),
+                    local_tip,
+                    "closing peer announcing a release older than 1.7.2: an outdated node version"
+                );
+                return;
+            }
 
             // 1. Add a bounded, routable subset of advertised listen addresses
             //    to Kademlia and the swarm address book. Blindly accepting all

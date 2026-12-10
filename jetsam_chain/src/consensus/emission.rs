@@ -149,12 +149,81 @@ pub fn max_coinbase_value_from_claimable_fee_sum(
     )) + claimable_fee_sum
 }
 
+/// The node-version tag (μJTM) a coinbase at `height` must leave unclaimed,
+/// from [`crate::consensus::params::COINBASE_VERSION_TAGS`]; `None` below
+/// the first entry (the rule of v1.7.1, unchanged).
+pub fn coinbase_version_tag_at(height: u64) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(table) = test_tags::installed() {
+        return coinbase_version_tag_in(table, height);
+    }
+    coinbase_version_tag_in(crate::consensus::params::COINBASE_VERSION_TAGS, height)
+}
+
+/// The tag of `table` in force at `height`: its last entry at or below it.
+pub fn coinbase_version_tag_in(table: &[(u64, u64)], height: u64) -> Option<u64> {
+    table
+        .iter()
+        .rev()
+        .find(|&&(from, _)| height >= from)
+        .map(|&(_, tag)| tag)
+}
+
+/// Per-thread tag table for this crate's unit tests only (the consensus
+/// table is empty while v1.7.2 is dormant).
+#[cfg(test)]
+pub(crate) mod test_tags {
+    use std::cell::Cell;
+
+    thread_local! {
+        static INSTALLED: Cell<Option<&'static [(u64, u64)]>> = const { Cell::new(None) };
+    }
+
+    /// Restores the consensus table when dropped.
+    pub(crate) struct Installed(());
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            INSTALLED.with(|cell| cell.set(None));
+        }
+    }
+
+    pub(crate) fn install(table: &'static [(u64, u64)]) -> Installed {
+        INSTALLED.with(|cell| cell.set(Some(table)));
+        Installed(())
+    }
+
+    pub(crate) fn installed() -> Option<&'static [(u64, u64)]> {
+        INSTALLED.with(Cell::get)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::consensus::params::MAX_SUPPLY_MICRO;
     use jetsam_poseidon2b::primitives::Address;
     use jetsam_tx::{output_bitmap_bit, TxBody, TxInput, TxOutput, TX_INPUTS, TX_OUTPUTS};
+
+    /// The tag table is dormant with v1.7.2, and a later release's entry
+    /// takes over from its own height (version expiry by height).
+    #[test]
+    fn coinbase_version_tags_are_dormant_and_expire_by_height() {
+        use crate::consensus::params::{COINBASE_VERSION_TAGS, V1_7_2_ACTIVATION_HEIGHT};
+        match V1_7_2_ACTIVATION_HEIGHT {
+            None => {
+                assert!(COINBASE_VERSION_TAGS.is_empty());
+                assert_eq!(coinbase_version_tag_at(u64::MAX), None);
+            }
+            Some(j) => assert_eq!(COINBASE_VERSION_TAGS, &[(j, 172)]),
+        }
+        let table = [(100, 172), (200, 180)];
+        assert_eq!(coinbase_version_tag_in(&table, 99), None);
+        assert_eq!(coinbase_version_tag_in(&table, 100), Some(172));
+        assert_eq!(coinbase_version_tag_in(&table, 199), Some(172));
+        assert_eq!(coinbase_version_tag_in(&table, 200), Some(180));
+        assert_eq!(coinbase_version_tag_in(&table, u64::MAX), Some(180));
+    }
 
     fn fee_body(fee: u64, coinbase: bool) -> TxBody {
         TxBody {

@@ -683,6 +683,42 @@ pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = None;
 #[cfg(feature = "rehearsal-v1-7")]
 pub const V1_7_2_ACTIVATION_HEIGHT: Option<u64> = None;
 
+/// v1.7.2 anti-fork marker (decided 06/12/2026): from
+/// [`V1_7_2_ACTIVATION_HEIGHT`] on, the miner output of every coinbase claims
+/// exactly its ceiling minus this many μJTM. A node of an older release
+/// claims the full ceiling, so its blocks are refused by up-to-date nodes and
+/// its heavier chain can no longer erase theirs. The header is untouched.
+pub const V1_7_2_COINBASE_TAG_MICRO: u64 = 172;
+
+const V1_7_2_COINBASE_TAG_ENTRY: [(u64, u64); 1] = [(
+    match V1_7_2_ACTIVATION_HEIGHT {
+        Some(height) => height,
+        None => u64::MAX,
+    },
+    V1_7_2_COINBASE_TAG_MICRO,
+)];
+
+/// The coinbase version tags of this binary, `(from height, tag μJTM)`, in
+/// strictly increasing height. The last entry at or below a block's height
+/// is in force ([`crate::consensus::emission::coinbase_version_tag_at`]); a
+/// later release appends its own tag at its own height, which retires the
+/// older binaries from that height on. Empty while v1.7.2 is dormant.
+pub const COINBASE_VERSION_TAGS: &[(u64, u64)] = match V1_7_2_ACTIVATION_HEIGHT {
+    Some(_) => &V1_7_2_COINBASE_TAG_ENTRY,
+    None => &[],
+};
+
+const _: () = {
+    let mut index = 1;
+    while index < COINBASE_VERSION_TAGS.len() {
+        assert!(
+            COINBASE_VERSION_TAGS[index - 1].0 < COINBASE_VERSION_TAGS[index].0,
+            "coinbase version tags must be in strictly increasing height"
+        );
+        index += 1;
+    }
+};
+
 /// FIXRC (AUDIT-FINAL2 ET-1, ET-2, 13 November 2026): from this height on,
 /// the advance of the return over Base takes its second format — its marker
 /// `JTMADV03` commits with 128 bits (`JTMADV02`, 64 bits, is refused: a

@@ -34,7 +34,7 @@ use crate::block::{apply_block, validate_block_page_stream, Block, BlockPageStre
 use crate::block_header::BlockHeader;
 use crate::consensus::{
     checks::{validate_block_slot_conflicts, validate_tx_consensus},
-    emission::max_coinbase_value_from_claimable_fee_sum,
+    emission::{coinbase_version_tag_at, max_coinbase_value_from_claimable_fee_sum},
     fees::fee_breakdown,
     header::{validate_header, validate_header_template, validate_header_timeless},
     params::{
@@ -483,6 +483,12 @@ fn validate_block_checks_inner(
 
 /// The coinbase may claim the miner subsidy, the claimable fees, and the v1.5
 /// license dividend owed to this block (zero outside the `Miners` variants).
+///
+/// v1.7.2: from the height of a coinbase version tag on
+/// ([`coinbase_version_tag_at`]), the miner output claims exactly the
+/// subsidy plus claimable fees minus the tag (zero when that ceiling is
+/// below the tag); the license dividend stays outside the tag, an allowance
+/// the node's template never claims. Below it, the rule is unchanged.
 pub(crate) fn validate_coinbase_ceiling(
     block: &Block,
     claimable_fee_sum: u128,
@@ -497,12 +503,28 @@ pub(crate) fn validate_coinbase_ceiling(
                 .expect("mandatory coinbase has output zero live")
                 .1
                 .amount;
-            let max_allowed = max_coinbase_value_from_claimable_fee_sum(
-                block.header.height,
-                claimable_fee_sum,
-            ) + u128::from(license_dividend);
+            let ceiling =
+                max_coinbase_value_from_claimable_fee_sum(block.header.height, claimable_fee_sum);
+            let max_allowed = ceiling + u128::from(license_dividend);
             if u128::from(cb_value) > max_allowed {
                 return Err(ConsensusError::InflatedCoinbase);
+            }
+            if let Some(tag) = coinbase_version_tag_at(block.header.height) {
+                let expected = ceiling.saturating_sub(u128::from(tag));
+                if u128::from(cb_value) != expected {
+                    tracing::warn!(
+                        height = block.header.height,
+                        claimed = cb_value,
+                        expected = %expected,
+                        tag,
+                        "block built by an outdated node version: its coinbase does not carry \
+                         the version tag in force at its height; refused"
+                    );
+                    return Err(ConsensusError::OutdatedNodeVersion {
+                        height: block.header.height,
+                        tag,
+                    });
+                }
             }
         }
     }
@@ -552,27 +574,8 @@ pub fn validate_block_consensus(
 
     let claimable_fee_sum = validate_fee_policy_and_claimable_fee_sum(block, parent)?;
 
-    // --- Coinbase amount validation (P.7) ---
-    // Sum fees directly from &Transaction references — no TxBody cloning.
-    if let Some(cb) = block.transactions.first() {
-        if cb.body.is_coinbase {
-            let cb_value = cb
-                .body
-                .live_outputs()
-                .next()
-                .expect("mandatory coinbase has output zero live")
-                .1
-                .amount;
-
-            let max_allowed = max_coinbase_value_from_claimable_fee_sum(
-                block.header.height,
-                claimable_fee_sum,
-            );
-            if u128::from(cb_value) > max_allowed {
-                return Err(ConsensusError::InflatedCoinbase);
-            }
-        }
-    }
+    // --- Coinbase amount validation (P.7), the v1.7.2 tag included ---
+    validate_coinbase_ceiling(block, claimable_fee_sum, 0)?;
 
     // --- Sequential state transition (apply_block handles state_root, active counts, etc.) ---
     // apply_block returns Err(BlockApplyError) on mismatch; map to ConsensusError.
@@ -1085,6 +1088,117 @@ mod tests {
         );
         block.transactions[0].body.outputs[0].amount = ceiling;
         assert_eq!(validate_coinbase_ceiling(&block, 5, 0), Ok(()));
+    }
+
+    /// v1.7.2 anti-fork marker: below J the plain ceiling, byte for byte;
+    /// from J on the miner output claims exactly the ceiling minus the tag.
+    #[test]
+    fn coinbase_version_tag_is_exact_from_j_and_absent_below() {
+        use crate::consensus::emission::test_tags;
+        use crate::consensus::params::{EMISSION_END_HEIGHT, V1_7_2_COINBASE_TAG_MICRO as TAG};
+        const J: u64 = 10;
+        static TABLE: [(u64, u64); 1] = [(J, TAG)];
+        let _armed = test_tags::install(&TABLE);
+        let block_at = |height: u64, amount: u64| {
+            let parent = header(height - 1);
+            let mut block = Block {
+                header: header(height),
+                transactions: vec![coinbase(&parent)],
+                client_objects: Vec::new(),
+                destination: None,
+            };
+            block.transactions[0].body.outputs[0].amount = amount;
+            block
+        };
+        let fees = 5u128;
+
+        let below = max_coinbase_value_from_claimable_fee_sum(J - 1, fees) as u64;
+        for amount in [0, below - TAG - 1, below - TAG, below] {
+            assert_eq!(validate_coinbase_ceiling(&block_at(J - 1, amount), fees, 0), Ok(()));
+        }
+        assert_eq!(
+            validate_coinbase_ceiling(&block_at(J - 1, below + 1), fees, 0),
+            Err(ConsensusError::InflatedCoinbase)
+        );
+
+        for height in [J, J + 1, 1_000] {
+            let ceiling = max_coinbase_value_from_claimable_fee_sum(height, fees) as u64;
+            assert_eq!(
+                validate_coinbase_ceiling(&block_at(height, ceiling - TAG), fees, 0),
+                Ok(())
+            );
+            // Full claim (an outdated node), tag - 1, tag + 1, nothing.
+            for wrong in [ceiling, ceiling - TAG + 1, ceiling - TAG - 1, 0] {
+                assert_eq!(
+                    validate_coinbase_ceiling(&block_at(height, wrong), fees, 0),
+                    Err(ConsensusError::OutdatedNodeVersion { height, tag: TAG })
+                );
+            }
+            assert_eq!(
+                validate_coinbase_ceiling(&block_at(height, ceiling + 1), fees, 0),
+                Err(ConsensusError::InflatedCoinbase)
+            );
+            // The license dividend stays an allowance outside the tag.
+            assert_eq!(
+                validate_coinbase_ceiling(&block_at(height, ceiling - TAG), fees, 7),
+                Ok(())
+            );
+            assert_eq!(
+                validate_coinbase_ceiling(&block_at(height, ceiling + 7 - TAG), fees, 7),
+                Err(ConsensusError::OutdatedNodeVersion { height, tag: TAG })
+            );
+        }
+
+        // After the emission, a ceiling under the tag is claimed as zero.
+        assert_eq!(
+            validate_coinbase_ceiling(&block_at(EMISSION_END_HEIGHT, 0), 100, 0),
+            Ok(())
+        );
+        assert_eq!(
+            validate_coinbase_ceiling(&block_at(EMISSION_END_HEIGHT, 100), 100, 0),
+            Err(ConsensusError::OutdatedNodeVersion {
+                height: EMISSION_END_HEIGHT,
+                tag: TAG
+            })
+        );
+    }
+
+    /// The tag concerns the miner output only: the development payout of a
+    /// scheduled height keeps its exact amounts.
+    #[test]
+    fn coinbase_version_tag_leaves_the_development_payout_exact() {
+        use crate::consensus::development_allocation::{
+            development_allocation, miner_subsidy, DEVELOPMENT_PAYOUT_INTERVAL_90S as PAYOUT,
+        };
+        use crate::consensus::emission::test_tags;
+        use crate::consensus::params::V1_7_2_COINBASE_TAG_MICRO as TAG;
+        static TABLE: [(u64, u64); 1] = [(PAYOUT, TAG)];
+        let _armed = test_tags::install(&TABLE);
+
+        let parent = header(PAYOUT - 1);
+        let amount = development_allocation(PAYOUT).unwrap().payout_each.unwrap();
+        let mut block = Block {
+            header: header(PAYOUT),
+            transactions: vec![coinbase(&parent), development_payout(&parent, amount)],
+            client_objects: Vec::new(),
+            destination: None,
+        };
+        block.transactions[0].body.outputs[0].amount = miner_subsidy(PAYOUT) - TAG;
+        assert_eq!(validate_mandatory_coinbase(&block, &parent), Ok(()));
+        assert_eq!(validate_coinbase_ceiling(&block, 0, 0), Ok(()));
+
+        let mut full = block.clone();
+        full.transactions[0].body.outputs[0].amount = miner_subsidy(PAYOUT);
+        assert_eq!(
+            validate_coinbase_ceiling(&full, 0, 0),
+            Err(ConsensusError::OutdatedNodeVersion { height: PAYOUT, tag: TAG })
+        );
+        let mut tagged_payout = block.clone();
+        tagged_payout.transactions[1].body.outputs[0].amount -= TAG;
+        assert_eq!(
+            validate_mandatory_coinbase(&tagged_payout, &parent),
+            Err(ConsensusError::BadDevelopmentPayout)
+        );
     }
 
     #[test]

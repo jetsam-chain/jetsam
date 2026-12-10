@@ -3904,6 +3904,53 @@ mod tests {
         }
     }
 
+    /// v1.7.2 anti-fork marker through the inbound entry point: from J on the
+    /// node's own template blocks are accepted, and a block built by an
+    /// outdated node (the full ceiling claimed) is refused with nothing
+    /// written.
+    #[test]
+    fn v1_7_2_tagged_template_blocks_are_accepted_and_outdated_ones_refused() {
+        use crate::consensus::emission::test_tags;
+        static TABLE: [(u64, u64); 1] =
+            [(2, crate::consensus::params::V1_7_2_COINBASE_TAG_MICRO)];
+        let directory = tempfile::tempdir().unwrap();
+        let mut context = easy_block_context(directory.path());
+        let armed = test_tags::install(&TABLE);
+        for _ in 0..2 {
+            let bundle = test_next_bundle(&context);
+            accept_test_bundle(&mut context, &bundle);
+        }
+        assert_eq!(context.tip_height(), 2);
+
+        drop(armed);
+        let outdated = test_next_bundle(&context);
+        let _armed = test_tags::install(&TABLE);
+        let block = crate::Block::from_bytes(outdated.block_bytes()).unwrap();
+        let refused = context.apply_next_block(
+            &outdated,
+            block.header.timestamp,
+            |block, state| {
+                crate::materialize_accepted_block_state(state, block)
+                    .map_err(|error| format!("{error:?}"))
+            },
+            |_| Ok(TerminalClientView::default()),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(MdbxContextError::Consensus(
+                    ConsensusError::OutdatedNodeVersion { height: 3, .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(context.tip_height(), 2);
+
+        let current = test_next_bundle(&context);
+        accept_test_bundle(&mut context, &current);
+        assert_eq!(context.tip_height(), 3);
+    }
+
     fn occupancy_header(height: u64, active_slot_count: u64) -> BlockHeader {
         BlockHeader {
             prev_block_hash: [height.saturating_sub(1) as u8; 32],
