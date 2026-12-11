@@ -537,8 +537,39 @@ fn the_programs_header_schedule_is_the_nodes() {
     assert_eq!(Some(s.v1_4_anchor_target), p::V1_4_ANCHOR_TARGET);
     assert_eq!(Some(s.v1_5_activation), p::V1_5_ACTIVATION_HEIGHT);
     assert_eq!(s.v1_6_activation, p::V1_6_ACTIVATION_HEIGHT);
-    assert_eq!(s.pins, p::HARD_CHECKPOINTS);
+    // The program deployed on Base is frozen (its verifying key): it carries the node's pins as they
+    // were before the v1.7 crossing. The node added the crossing's pair (J - 1, J) in 1.7.1; the program
+    // never checks a header at or below the bridge genesis (spv.rs: the parent's locked block is at or
+    // above it, a fork never goes below that block), and that pair lies below it.
+    // The crossing pins exist on the public network's profile only.
+    #[cfg(not(any(feature = "testnet", feature = "rehearsal-v1-7")))]
+    let crossing: Vec<u64> = match p::V1_7_CROSSING_PINS {
+        Some(_) => {
+            let j = p::V1_7_ACTIVATION_HEIGHT.expect("crossing pins without a v1.7 height");
+            vec![j - 1, j]
+        }
+        None => vec![],
+    };
+    #[cfg(any(feature = "testnet", feature = "rehearsal-v1-7"))]
+    let crossing: Vec<u64> = vec![];
+    let node_pins_the_program_can_check: Vec<(u64, [u8; 32])> =
+        p::HARD_CHECKPOINTS.iter().copied().filter(|(h, _)| !crossing.contains(h)).collect();
+    assert_eq!(s.pins, node_pins_the_program_can_check.as_slice());
     assert_eq!(rules::GENESIS_TARGET, p::GENESIS_TARGET);
+}
+
+/// The public network's bridge genesis: `initGenesis` on Base locked block 61 448 (release notes of
+/// 1.7.1). Every pin the frozen program lacks lies at or below it, where the program checks nothing.
+#[cfg(not(any(feature = "testnet", feature = "rehearsal-v1-7")))]
+#[test]
+fn the_pins_the_program_lacks_lie_below_the_bridge_genesis() {
+    use jetsam_chain::consensus::params as p;
+    const BRIDGE_GENESIS_LOCKED_HEIGHT: u64 = 61_448;
+    for (h, id) in p::HARD_CHECKPOINTS {
+        if rules::PRODUCTION.hard_checkpoint(*h) != Some(*id) {
+            assert!(*h <= BRIDGE_GENESIS_LOCKED_HEIGHT, "pin {h} above the bridge genesis is missing from the program");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- mainnet (default build)
