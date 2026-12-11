@@ -6445,8 +6445,17 @@ fn exact_suffix_context_error_is_body_peer_fault(
 /// destination or guardian rule (A2 M3, A3-3), refusing what the header
 /// commits to. Anything else under a verified terminal may be a relay's
 /// corrupted bytes for an honest header, and condemns only the source.
+///
+/// v1.7.2 (P2): a coinbase without the version tag in force at its height
+/// condemns `block` only when its transactions recompute the header's
+/// tx_root. The tag rule runs in the block checks, before application
+/// compares the tx_root; the coinbase claim and the fees its expected value
+/// is computed from are leaves of that root, so once it recomputes the claim
+/// is the miner's. Otherwise a relay may have altered an honest coinbase:
+/// only the source is at fault.
 fn exact_suffix_context_error_condemns_block(
     error: &jetsam_chain::storage::MdbxContextError,
+    block: &jetsam_chain::Block,
 ) -> bool {
     use jetsam_chain::consensus::ConsensusError;
     let jetsam_chain::storage::MdbxContextError::Consensus(error) = error else {
@@ -6457,6 +6466,10 @@ fn exact_suffix_context_error_condemns_block(
         ConsensusError::Destination(error) => error.condemns_block(),
         ConsensusError::DestinationBlock(error) => error.condemns_block(),
         ConsensusError::Guardian(error) => error.condemns_block(),
+        ConsensusError::OutdatedNodeVersion { .. } => {
+            jetsam_chain::try_compute_tx_root(&block.transactions)
+                .is_ok_and(|root| root == block.header.tx_root)
+        }
         _ => false,
     }
 }
@@ -6980,7 +6993,7 @@ async fn apply_exact_suffix_offthread(
                             block.header.height
                         );
                         trailing_error = Some(if exact_suffix_context_error_condemns_block(
-                            &error,
+                            &error, block,
                         ) {
                             ExactSuffixApplyError::invalid(*source, message, &block.header)
                         } else if exact_suffix_context_error_is_body_peer_fault(&error) {
@@ -7041,7 +7054,12 @@ async fn apply_exact_suffix_offthread(
                             format!("apply atomic exact reorg suffix: {}", failure.error);
                         match failure.body_index {
                             Some(index)
-                                if exact_suffix_context_error_condemns_block(&failure.error) =>
+                                if blocks.get(index).is_some_and(|block| {
+                                    exact_suffix_context_error_condemns_block(
+                                        &failure.error,
+                                        block,
+                                    )
+                                }) =>
                             {
                                 match (body_sources.get(index).copied(), blocks.get(index)) {
                                     (Some(source), Some(block)) => {
@@ -23002,6 +23020,7 @@ mod condemned_block_tests {
     /// condemns only the source.
     #[test]
     fn only_a_native_refusal_of_committed_content_condemns_the_block() {
+        let block = committed_block();
         let refused = |error| MdbxContextError::Consensus(ConsensusError::ClientObject(error));
         for error in [
             ClientObjectError::RegistryLeavesMismatch,
@@ -23011,17 +23030,23 @@ mod condemned_block_tests {
                 active_from: 9,
             },
         ] {
-            assert!(exact_suffix_context_error_condemns_block(&refused(error)));
+            assert!(exact_suffix_context_error_condemns_block(
+                &refused(error),
+                &block
+            ));
         }
-        assert!(!exact_suffix_context_error_condemns_block(&refused(
-            ClientObjectError::ObjectsDoNotMatchMarkers
-        )));
         assert!(!exact_suffix_context_error_condemns_block(
-            &MdbxContextError::Consensus(ConsensusError::BadStateRoot)
+            &refused(ClientObjectError::ObjectsDoNotMatchMarkers),
+            &block
         ));
-        assert!(!exact_suffix_context_error_condemns_block(&MdbxContextError::Corrupt(
-            "recursive suffix block body is malformed"
-        )));
+        assert!(!exact_suffix_context_error_condemns_block(
+            &MdbxContextError::Consensus(ConsensusError::BadStateRoot),
+            &block
+        ));
+        assert!(!exact_suffix_context_error_condemns_block(
+            &MdbxContextError::Corrupt("recursive suffix block body is malformed"),
+            &block
+        ));
 
         let mut header = jetsam_chain::consensus::genesis_header();
         header.height = 25;
@@ -23050,6 +23075,7 @@ mod condemned_block_tests {
         use jetsam_chain::consensus::destination::DestinationError;
         use jetsam_chain::consensus::guardian::GuardianError;
         use jetsam_chain::consensus::vault::VaultError;
+        let block = committed_block();
         let refused = MdbxContextError::Consensus;
         for error in [
             ConsensusError::DestinationBlock(DestinationBlockError::Vault(
@@ -23062,7 +23088,7 @@ mod condemned_block_tests {
             ConsensusError::Guardian(GuardianError::MarkerInSystemRecord),
         ] {
             assert!(
-                exact_suffix_context_error_condemns_block(&refused(error.clone())),
+                exact_suffix_context_error_condemns_block(&refused(error.clone()), &block),
                 "{error:?} condemns the block"
             );
         }
@@ -23079,9 +23105,112 @@ mod condemned_block_tests {
             ConsensusError::Guardian(GuardianError::BranchUnavailable { height: 9 }),
         ] {
             assert!(
-                !exact_suffix_context_error_condemns_block(&refused(error.clone())),
+                !exact_suffix_context_error_condemns_block(&refused(error.clone()), &block),
                 "{error:?} condemns only the source"
             );
+        }
+    }
+
+    /// A block whose transactions are exactly those its header commits to.
+    fn committed_block() -> jetsam_chain::Block {
+        b2_block(&b2_parent(), &[(Address([0x66; 32]), 5)], Vec::new())
+    }
+
+    /// `block` with its coinbase claim changed after the fact, as a relay
+    /// would: the header's tx_root no longer recomputes from its transactions.
+    fn with_altered_coinbase(block: &jetsam_chain::Block) -> jetsam_chain::Block {
+        let mut altered = block.clone();
+        altered.transactions[0].body.outputs[0].amount += 1;
+        assert_ne!(
+            jetsam_chain::compute_tx_root(&altered.transactions),
+            altered.header.tx_root
+        );
+        altered
+    }
+
+    fn outdated_node_version(block: &jetsam_chain::Block) -> MdbxContextError {
+        MdbxContextError::Consensus(ConsensusError::OutdatedNodeVersion {
+            height: block.header.height,
+            tag: jetsam_chain::consensus::params::V1_7_2_COINBASE_TAG_MICRO,
+        })
+    }
+
+    /// v1.7.2 (P2): a coinbase without the version tag in force, under the
+    /// tx_root its header commits to, is the miner's own content. The block
+    /// is condemned (it leaves the HeaderDAG with its descendants and is
+    /// never re-admitted), so a peer relaying a heavier v1.7.1 branch after
+    /// J cannot bring it back cycle after cycle.
+    #[test]
+    fn an_unmarked_coinbase_its_header_commits_to_condemns_the_block() {
+        let block = committed_block();
+        assert_eq!(
+            jetsam_chain::compute_tx_root(&block.transactions),
+            block.header.tx_root
+        );
+        assert!(exact_suffix_context_error_condemns_block(
+            &outdated_node_version(&block),
+            &block
+        ));
+    }
+
+    /// v1.7.2 (P2): the tag rule runs before the tx_root comparison of
+    /// application. A relay that alters an honest block's coinbase claim
+    /// draws the same refusal, but the transactions no longer recompute the
+    /// header's tx_root: the block is not condemned, the source is at fault.
+    #[test]
+    fn an_altered_coinbase_the_header_does_not_commit_to_condemns_only_the_source() {
+        let altered = with_altered_coinbase(&committed_block());
+        let error = outdated_node_version(&altered);
+        assert!(!exact_suffix_context_error_condemns_block(&error, &altered));
+        assert!(exact_suffix_context_error_is_body_peer_fault(&error));
+    }
+
+    /// v1.7.2 (P2): every other verdict is what it was, whether or not the
+    /// transactions recompute the header's tx_root.
+    #[test]
+    fn only_the_version_tag_verdict_reads_the_body_commitment() {
+        use jetsam_chain::consensus::guardian::GuardianError;
+        let block = committed_block();
+        let altered = with_altered_coinbase(&block);
+        for (error, condemns) in [
+            (
+                MdbxContextError::Consensus(ConsensusError::ClientObject(
+                    ClientObjectError::RegistryLeavesMismatch,
+                )),
+                true,
+            ),
+            (
+                MdbxContextError::Consensus(ConsensusError::Guardian(
+                    GuardianError::GuardianKeyRevoked,
+                )),
+                true,
+            ),
+            (
+                MdbxContextError::Consensus(ConsensusError::ClientObject(
+                    ClientObjectError::ObjectsDoNotMatchMarkers,
+                )),
+                false,
+            ),
+            (MdbxContextError::Consensus(ConsensusError::InflatedCoinbase), false),
+            (MdbxContextError::Consensus(ConsensusError::BadStateRoot), false),
+            (
+                MdbxContextError::Consensus(ConsensusError::UnpinnedVersionCrossing {
+                    height: block.header.height,
+                }),
+                false,
+            ),
+            (
+                MdbxContextError::Corrupt("recursive suffix block body is malformed"),
+                false,
+            ),
+        ] {
+            for body in [&block, &altered] {
+                assert_eq!(
+                    exact_suffix_context_error_condemns_block(&error, body),
+                    condemns,
+                    "{error:?}"
+                );
+            }
         }
     }
 
