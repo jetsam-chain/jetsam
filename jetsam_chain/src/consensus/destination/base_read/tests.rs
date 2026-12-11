@@ -1025,7 +1025,7 @@ pub(crate) struct Knobs {
     pub(crate) fast: Option<(u8, u64)>,
 }
 
-const PORTAL: Address = [0x49; 20];
+pub(crate) const PORTAL: Address = [0x49; 20];
 const CREATED: u64 = 1_793_820_576;
 const RESOLVED: u64 = 1_794_252_900;
 const RETIREMENT: u64 = 1_776_392_808;
@@ -1160,6 +1160,114 @@ pub(crate) fn synthetic_game_of(
             anchor_state_registry,
             dispute_game_factory,
             game_account,
+            system_config,
+            superchain_config,
+        },
+    )
+}
+
+/// v1.7.2: [`synthetic_game_at`]'s game made the registry's anchor
+/// (`anchorGame`, slot 2) under the contracts of `params`, and its anchored
+/// proof ([`anchor_proof_slots`]): the game's own account is neither in the
+/// L1 state nor in the proof. Of `knobs`, only what the anchored read reads:
+/// the blacklist, the pauses, the factory's registration.
+pub(crate) fn synthetic_anchor_of(
+    params: &BaseParams,
+    knobs: Knobs,
+    root_claim: Option<Root>,
+    (created, _, retirement): (u64, u64, u64),
+) -> (Root, GameProof) {
+    let c = sep_valid();
+    let p = params;
+    let game = address(&c["game"]["address"]);
+    let mut args = hx(c["game"]["args"].as_str().expect("args"));
+    if let Some(claim) = root_claim {
+        args[0x14..0x34].copy_from_slice(&claim);
+    }
+    let uuid = game_uuid(
+        p.game_type,
+        &args[0x14..0x34].try_into().expect("32"),
+        &args[0x54..],
+    );
+    let mut asr0 = w_addr(&p.system_config);
+    asr0.copy_within(12..32, 10);
+    asr0[30] = 0;
+    asr0[31] = 2; // _initialized
+    let mut retire = [0u8; 32];
+    retire[20..28].copy_from_slice(&retirement.to_be_bytes());
+    retire[28..].copy_from_slice(&p.game_type.to_be_bytes());
+    let mut game_id = w_addr(&knobs.registered.unwrap_or(game));
+    game_id[..4].copy_from_slice(&p.game_type.to_be_bytes());
+    game_id[4..12].copy_from_slice(&created.to_be_bytes());
+    if knobs.registered == Some([0; 20]) {
+        game_id = [0; 32];
+    }
+    let mut superchain = w_addr(&p.superchain_config);
+    superchain[4..12].copy_from_slice(&5_000_000u64.to_be_bytes()); // minBaseFee, offset 20
+    let contracts = [
+        Synthetic {
+            address: p.anchor_state_registry,
+            code_hash: [0xa5; 32],
+            storage: vec![
+                (w_u64(0), asr0),
+                (w_u64(1), w_addr(&p.dispute_game_factory)),
+                (mapping(&w_addr(&game), 5), w_u64(u64::from(knobs.blacklisted))),
+                (w_u64(6), retire),
+                (IMPLEMENTATION_SLOT, w_addr(&p.anchor_state_registry_impl)),
+                (w_u64(2), w_addr(&game)),
+            ],
+        },
+        Synthetic {
+            address: p.dispute_game_factory,
+            code_hash: [0xa5; 32],
+            storage: vec![
+                (mapping(&uuid, 103), game_id),
+                (IMPLEMENTATION_SLOT, w_addr(&p.dispute_game_factory_impl)),
+            ],
+        },
+        Synthetic {
+            address: p.system_config,
+            code_hash: [0xa5; 32],
+            storage: vec![
+                (w_u64(108), superchain),
+                (OPTIMISM_PORTAL_SLOT, w_addr(&PORTAL)),
+                (IMPLEMENTATION_SLOT, w_addr(&p.system_config_impl)),
+            ],
+        },
+        Synthetic {
+            address: p.superchain_config,
+            code_hash: [0x33; 32],
+            storage: vec![
+                (mapping(&[0; 32], 0), w_u64(knobs.pause_global)),
+                (mapping(&w_addr(&PORTAL), 0), w_u64(knobs.pause_portal)),
+                (IMPLEMENTATION_SLOT, w_addr(&p.superchain_config_impl)),
+            ],
+        },
+    ];
+    // The slots in the order the rule reads them.
+    let slots = anchor_proof_slots(p, &game, &args, &PORTAL).expect("an anchored read's arguments");
+    let asked = [
+        slots.anchor_state_registry,
+        slots.dispute_game_factory,
+        slots.system_config,
+        slots.superchain_config,
+    ];
+    let (root, mut proofs) = synthetic_state(&contracts, &asked);
+    let superchain_config = proofs.pop().expect("4");
+    let system_config = proofs.pop().expect("3");
+    let dispute_game_factory = proofs.pop().expect("2");
+    let anchor_state_registry = proofs.pop().expect("1");
+    (
+        root,
+        GameProof {
+            game,
+            args,
+            anchor_state_registry,
+            dispute_game_factory,
+            game_account: ContractProof {
+                account: Vec::new(),
+                slots: Vec::new(),
+            },
             system_config,
             superchain_config,
         },

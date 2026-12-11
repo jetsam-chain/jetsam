@@ -615,25 +615,32 @@ mod tests {
         let v = serde_json::to_value(&a).unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "base_return_bridge",
-                "base_return_height",
-                "delegation_height",
-                "deposits_from_height",
-                "fast_release_key",
-                "fast_revoke_key",
-                "guardian_group_key",
-                "guardian_height",
-                "network",
-                "return_fix_height",
-                "v1_5_height",
-                "v1_7_height",
-                "vault",
-                "vault_caps_height",
-            ]
-        );
+        // v1.7.2: a build that arms it publishes the height its rotation of
+        // Base's pins is in force from (absent while dormant).
+        let v1_7_2 = crate::consensus::params::V1_7_2_ACTIVATION_HEIGHT;
+        let mut expected = vec![
+            "base_return_bridge",
+            "base_return_height",
+            "delegation_height",
+            "deposits_from_height",
+            "fast_release_key",
+            "fast_revoke_key",
+            "guardian_group_key",
+            "guardian_height",
+            "network",
+            "return_fix_height",
+            "v1_5_height",
+            "v1_7_height",
+            "vault",
+            "vault_caps_height",
+        ];
+        if v1_7_2.is_some() {
+            expected.insert(0, "base_pin_rotations");
+        }
+        assert_eq!(keys, expected);
+        if let Some(j) = v1_7_2 {
+            assert_eq!(v["base_pin_rotations"], serde_json::json!([j]));
+        }
         assert_eq!(v["network"], serde_json::json!("cd".repeat(32)));
         // FIXRC RC-3: a re-arming is published with its height and keys.
         let mut r = d;

@@ -22,7 +22,7 @@ use jetsam_chain::consensus::destination::advance::{
     advance_marker, release_payee, AdvanceBook, AdvanceEntry, AdvanceRules,
 };
 use jetsam_chain::consensus::destination::base_read::{
-    game_proof_slots, BaseGameError, BASE_SEPOLIA, GAME_STATUS_CHALLENGER_WINS,
+    game_proof_slots, BaseGameError, BASE_SEPOLIA, BASE_SEPOLIA_V1_7_0, GAME_STATUS_CHALLENGER_WINS,
     GAME_STATUS_IN_PROGRESS,
 };
 use jetsam_chain::consensus::destination::fast::{fast_release_marker, FastLaneRules, FastLaneState};
@@ -60,6 +60,8 @@ fn bytes(text: &str, key: &str) -> Vec<u8> {
 }
 
 struct World {
+    /// Base's pins the world's L1 holds, by height (`DestinationRules::base_return.base`).
+    pins: BaseParams,
     bridge: L1BridgeParams,
     anchor: L1Anchor,
     anchor_update: Vec<u8>,
@@ -72,12 +74,19 @@ struct World {
     withdrawal: Vec<Vec<u8>>,
 }
 
+/// The v1.7.1 world: a game's own proof, on Base Sepolia's pins of v1.7.0/v1.7.1 (no rotation, whatever the
+/// profile): the rule of the blocks below v1.7.2. `anchored_world` is v1.7.2's.
 fn world() -> World {
+    world_of("base_synthetic.txt", BASE_SEPOLIA_V1_7_0)
+}
+
+fn world_of(fixture: &str, pins: BaseParams) -> World {
     let read = |name: &str| testdata(&format!("jetsam_mempool/src/destination/testdata/{name}"));
-    let (l1, base) = (read("l1_synthetic.txt"), read("base_synthetic.txt"));
+    let (l1, base) = (read("l1_synthetic.txt"), read(fixture));
     let (account, genesis) = decode_bridge_account_proof(&bytes(&base, "account_proof")).expect("account");
     let storage = bytes(&base, "storage_proof");
     World {
+        pins,
         bridge: L1BridgeParams {
             address: bytes(&l1, "bridge_address").try_into().unwrap(),
             code_hash: bytes(&l1, "bridge_code_hash").try_into().unwrap(),
@@ -122,7 +131,7 @@ fn vault_rules() -> VaultRules {
 
 impl World {
     /// The rules of the next block of a branch at `H − 1`: the return over
-    /// Base armed at `H` on Base Sepolia's pins, its light client on the L1
+    /// Base armed at `H` on the world's pins, its light client on the L1
     /// the synthetic update signs for (as the mempool's own tests).
     fn rules(&self) -> DestinationRules {
         let vault = vault_rules();
@@ -135,7 +144,7 @@ impl World {
             base_return: BaseReturnRules {
                 activation_height: Some(H),
                 network: L1_MAINNET,
-                base: BASE_SEPOLIA,
+                base: self.pins,
                 advance: AdvanceRules::CONSENSUS,
                 fast: FastLaneRules::CONSENSUS,
                 anchor: None,
@@ -152,9 +161,9 @@ impl World {
             .expect("execution")
     }
 
-    /// The game, as Base holds it valid at the update's L1 time.
+    /// The game, as Base holds it valid at the update's L1 time (by the pins of `H`).
     fn game(&self) -> ValidGame {
-        slow_game_under(&self.l1(), &BASE_SEPOLIA, &self.proof).expect("the synthetic game is valid")
+        slow_game_under(&self.l1(), &self.rules().base_return.base, &self.proof).expect("the synthetic game is valid")
     }
 
     /// What the relay captured of the game's Base block.
@@ -350,6 +359,12 @@ impl Run {
     }
 
     fn pass_at(&mut self, now: u64) -> anyhow::Result<SlowPassReport> {
+        let valid = self.w.valid();
+        self.pass_under(now, &valid)
+    }
+
+    /// [`Self::pass_at`] under the game `valid` (the one the pass took).
+    fn pass_under(&mut self, now: u64, valid: &ValidFound) -> anyhow::Result<SlowPassReport> {
         let mut report = SlowPassReport::default();
         let (path, dry_dir) = (self.journal_path(), self.dry_dir());
         let wanted = slow_wanted(
@@ -367,7 +382,7 @@ impl Run {
             &self.w.rules(),
             &wanted,
             &self.w.finality,
-            Some(&self.w.valid()),
+            Some(valid),
             &mut self.journal,
             &path,
             &dry_dir,
@@ -1484,4 +1499,233 @@ fn v1_7_2_the_slow_lane_proves_by_the_pins_of_the_nodes_next_block() {
         .expect("read")
         .expect("the listed game");
     assert!(!valid.proof.game_account.slots.is_empty(), "v1.7.1 reads the game's own account");
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.2 on this build's own profile: the robot's anchored path by the armed pins
+// ---------------------------------------------------------------------------
+//
+// The pins are this build's (`DestinationRules::CONSENSUS.base_return.base`), rotated for the node's next block by
+// `slow_rules_at` exactly as `fast-run` does, never an override. `base_synthetic_anchored.txt` (checked by
+// jetsam_chain against its helpers): `base_synthetic.txt`'s release and Base, its game made the registry's anchor
+// under Base mainnet's pins, with its anchored proof, under a synthetic signed L1 served here as an L1 RPC serves it.
+
+use jetsam_chain::consensus::destination::base_read::anchor_proof_slots;
+use jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT;
+
+/// The anchored world on this build's own pins; `None` on a profile whose v1.7.2 is dormant.
+fn anchored_world() -> Option<World> {
+    let j = V1_7_2_ACTIVATION_HEIGHT?;
+    assert!(j < H, "the heights of these tests are above the profile's v1.7.2");
+    Some(world_of("base_synthetic_anchored.txt", DestinationRules::CONSENSUS.base_return.base))
+}
+
+/// An L1 RPC serving the synthetic anchored L1 at its finalized block only, and only what the anchored read asks:
+/// the registry's `anchorGame`, the game's clone code, the portal, the slots of `anchor_proof_slots`.
+struct SyntheticAnchorL1 {
+    proof: GameProof,
+    pins: BaseParams,
+    block: u64,
+    portal: [u8; 20],
+    code: Vec<u8>,
+    asked: RefCell<Vec<(String, String)>>,
+}
+
+impl SyntheticAnchorL1 {
+    fn new(w: &World) -> Self {
+        let text = testdata("jetsam_mempool/src/destination/testdata/base_synthetic_anchored.txt");
+        Self {
+            proof: w.proof.clone(),
+            pins: w.pins,
+            block: w.l1().block_number,
+            portal: bytes(&text, "portal").try_into().expect("20 bytes"),
+            code: bytes(&text, "game_code"),
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl crate::base_capture::BaseRpc for SyntheticAnchorL1 {
+    fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let tag = format!("0x{:x}", self.block);
+        let last = params.as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
+        anyhow::ensure!(last == tag, "{method} at {last}, not the finalized block {tag}");
+        let at = |a: &[u8; 20]| format!("0x{}", hex::encode(a));
+        let first = |p: &Value| p.as_str().unwrap().to_lowercase();
+        let (p, game) = (&self.pins, self.proof.game);
+        let (target, answer) = match method {
+            "eth_getStorageAt" => {
+                anyhow::ensure!(first(&params[0]) == at(&p.anchor_state_registry), "storage of another contract");
+                anyhow::ensure!(w32(&params[1]) == w32(&json!("0x2")), "the registry's anchorGame is slot 2");
+                (first(&params[0]), json!(format!("0x{:0>64}", hex::encode(game))))
+            }
+            "eth_getCode" => {
+                anyhow::ensure!(first(&params[0]) == at(&game), "the code of another account");
+                (first(&params[0]), json!(format!("0x{}", hex::encode(&self.code))))
+            }
+            "eth_call" => {
+                anyhow::ensure!(first(&params[0]["to"]) == at(&p.system_config), "a call to another contract");
+                (first(&params[0]["to"]), json!(format!("0x{:0>64}", hex::encode(self.portal))))
+            }
+            "eth_getProof" => {
+                let address = first(&params[0]);
+                let slots = anchor_proof_slots(p, &game, &self.proof.args, &self.portal).expect("slots");
+                let (keys, proof) = [
+                    (p.anchor_state_registry, slots.anchor_state_registry, &self.proof.anchor_state_registry),
+                    (p.dispute_game_factory, slots.dispute_game_factory, &self.proof.dispute_game_factory),
+                    (p.system_config, slots.system_config, &self.proof.system_config),
+                    (p.superchain_config, slots.superchain_config, &self.proof.superchain_config),
+                ]
+                .into_iter()
+                .find(|(a, _, _)| at(a) == address)
+                .map(|(_, keys, proof)| (keys, proof))
+                .ok_or_else(|| anyhow!("no proof of {address}"))?;
+                let asked: Vec<[u8; 32]> = params[1].as_array().unwrap().iter().map(w32).collect();
+                anyhow::ensure!(asked == keys, "{address}: not the slots the anchored read reads");
+                let nodes = |n: &Vec<Vec<u8>>| n.iter().map(|x| format!("0x{}", hex::encode(x))).collect::<Vec<_>>();
+                let storage: Vec<Value> = params[1]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(&proof.slots)
+                    .map(|(key, slot)| json!({"key": key, "proof": nodes(slot)}))
+                    .collect();
+                (address.clone(), json!({"address": address, "accountProof": nodes(&proof.account), "storageProof": storage}))
+            }
+            other => bail!("{other}: not served"),
+        };
+        self.asked.borrow_mut().push((method.to_string(), target));
+        Ok(answer)
+    }
+}
+
+/// What `fast-run` builds by (its `rules`, `effective_at(u64::MAX)`; the profile's unrotated pins): from the node's
+/// next block at J on the anchored read, v1.7.1's below; under those pins Base mainnet's real anchor (the consensus's
+/// vector) is read off an L1 RPC and taken, and consensus accepts that proof by the same pins. Dormant: never.
+#[test]
+fn v1_7_2_on_this_profile_the_slow_lane_proves_the_anchor_from_the_activation_on() {
+    let pins = DestinationRules::CONSENSUS.base_return.base;
+    let run_rules = DestinationRules::CONSENSUS.effective_at(u64::MAX);
+    let Some(j) = V1_7_2_ACTIVATION_HEIGHT else {
+        assert!(!slow_rules_at(&run_rules, &pins, u64::MAX).base_return.base.anchored);
+        return;
+    };
+    // `fast-run`: `slow_rules_at(&rules, &pins, tip + 1)`.
+    for tip in [0, j - 2] {
+        assert!(!slow_rules_at(&run_rules, &pins, tip + 1).base_return.base.anchored, "tip {tip}: v1.7.1's rule");
+    }
+    for tip in [j - 1, j + 10_000] {
+        let next = slow_rules_at(&run_rules, &pins, tip + 1).base_return.base;
+        assert!(next.anchored, "tip {tip}: the anchor");
+        assert_eq!(next, DestinationRules::CONSENSUS.effective_at(tip + 1).base_return.base, "the consensus's pins");
+    }
+    // Base mainnet's real anchor is a vector of the public network's pins only.
+    if pins.anchor_state_registry != BASE_MAINNET_V1_7_0.anchor_state_registry {
+        return;
+    }
+    let params = slow_rules_at(&run_rules, &pins, j).base_return.base;
+    let rpc = AnchorL1::new();
+    let c = rpc.c.clone();
+    let l1 = anchor_l1(&c);
+    let anchor_block = c["truth"]["game.l2SequenceNumber"].as_u64().unwrap();
+    let proof = crate::fast_release::read_anchor_proof(&rpc, &params, l1.block_number).expect("built");
+    assert!(proof.game_account.account.is_empty() && proof.game_account.slots.is_empty());
+    let valid = verify_valid_game(l1.state_root, l1.timestamp.unwrap(), &params, &proof)
+        .expect("consensus accepts it by the profile's pins of J");
+    assert_eq!((valid.game, valid.l2_block_number), (a20(&c["truth"]["asr.anchorGame"]), anchor_block));
+    let capture = Capture { block: anchor_block, ..world().capture() };
+    let captured = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == anchor_block).then(|| capture.clone())) };
+    let found = vec![CapturedGame { index: 99, game: [0x99; 20], l2_block: anchor_block, status: GAME_STATUS_DEFENDER_WINS }];
+    let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
+    let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &params, l1.block_number);
+    let taken = newest_valid_game(&found, &l1, &params, &captured, &mut no_game, &mut anchor_of)
+        .expect("read")
+        .expect("the anchor");
+    assert_eq!((taken.game, taken.proof), (valid, proof.clone()));
+    // Below J the same proof is not v1.7.1's shape: consensus refuses it, and so does the robot.
+    let below = slow_rules_at(&run_rules, &pins, j - 1).base_return.base;
+    assert_eq!(slow_game_under(&l1, &below, &proof), Err(AssemblyRefusal::Game(BaseGameError::ProofShape)));
+}
+
+/// End to end on this build's pins: for the node's next block `H` (above J) the robot proves by the anchored pins,
+/// reads the registry's anchor off the L1 RPC, takes it, and hands in a release that consensus's verifier (BLS of
+/// the update included), the mempool's admission and the block's vault gate accept under the rules of `H`; the
+/// v1.7.1 proof of before is refused before anything leaves, as consensus refuses it.
+#[test]
+fn v1_7_2_on_this_profile_the_robot_releases_under_the_anchor_what_consensus_accepts() {
+    let pins = DestinationRules::CONSENSUS.base_return.base;
+    let Some(w) = anchored_world() else {
+        assert!(!slow_rules_at(&world().rules(), &pins, u64::MAX).base_return.base.anchored);
+        return;
+    };
+    let rules = w.rules();
+    let slow = slow_rules_at(&rules, &pins, H);
+    assert!(slow.base_return.base.anchored);
+    assert_eq!(slow, rules, "the robot's pins of the next block are the block's");
+    let params = slow.base_return.base;
+    let rpc = SyntheticAnchorL1::new(&w);
+    let l1 = w.l1();
+    let capture = w.capture();
+    let captured = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == capture.block).then(|| capture.clone())) };
+    let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
+    let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &params, l1.block_number);
+    let valid = newest_valid_game(&[], &l1, &params, &captured, &mut no_game, &mut anchor_of)
+        .expect("read")
+        .expect("the anchor");
+    assert_eq!(valid, w.valid());
+    assert!(valid.proof.game_account.account.is_empty() && valid.proof.game_account.slots.is_empty());
+    let game = format!("0x{}", hex::encode(valid.game.game));
+    assert!(!rpc.asked.borrow().iter().any(|(m, t)| m == "eth_getProof" && *t == game), "no proof of the game's account");
+
+    let node = MockNode::new(&w);
+    let mut run = Run {
+        w,
+        node,
+        dir: tempfile::tempdir().unwrap(),
+        journal: SlowJournal::default(),
+        cfg: SlowConfig { mode: SlowMode::Send, ..SlowConfig::default() },
+        fast_sent: BTreeMap::new(),
+    };
+    let report = run.pass_under(T, &valid).expect("pass");
+    assert_eq!(report.sent, vec![3]);
+    let sent = run.sent();
+    assert_eq!(sent.len(), 1);
+    let intent = &sent[0];
+    let base = intent.base.as_ref().expect("Base objects");
+    assert_eq!(decode_game_proof(&base.game_proof), Ok(valid.proof.clone()), "the anchored proof");
+    let (committees, keys) = (run.w.committees(), run.w.keys());
+    let state = verify_releases_on_base(
+        &BaseReleaseObjects {
+            finality: &intent.finality,
+            game_proof: &base.game_proof,
+            output_preimage: &base.output_preimage,
+            account_proof: &intent.account_proof,
+        },
+        std::slice::from_ref(&intent.release),
+        &committees,
+        &rules,
+        &CommitteeKeyCache::default(),
+        &keys,
+    )
+    .expect("consensus accepts the robot's anchored release");
+    assert_eq!((state.game, state.l2_block_number), (valid.game.game, valid.game.l2_block_number));
+    assert!(verify_destination_intent(
+        &DestinationIntent::Release(intent.clone()),
+        &committees,
+        &rules,
+        &FastLaneState::default(),
+        &keys
+    )
+    .is_ok());
+    let gate = rules.vault.at(H);
+    assert_eq!(
+        check_release_group_marked(&intent.payment.pages, &intent.release, &gate, FLOOR, &run.w.burn.owner, &intent.release.marker()),
+        Ok(())
+    );
+    // The v1.7.1 proof (a game's own account) under the same rules: refused before anything leaves.
+    let v171 = world();
+    assert_eq!(
+        assemble_slow(&v171.finality, &v171.proof, &v171.capture(), &[v171.burn], &rules),
+        Err(AssemblyRefusal::Game(BaseGameError::ProofShape))
+    );
 }

@@ -195,10 +195,12 @@ async fn spawn_hostile_peer(agent: String) -> (PeerId, u16) {
 }
 
 /// While v1.7.2 is dormant, telling the reactor the network passed any height
-/// disconnects no outdated peer.
+/// disconnects no outdated peer (a profile that arms it: the next test).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_known_network_height_drops_no_peer_while_v1_7_2_is_dormant() {
-    assert!(jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT.is_none());
+    if jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT.is_some() {
+        return;
+    }
     let (outdated_peer, port) = spawn_hostile_peer("jetsam/1.7.1 (v1.6=5760)".into()).await;
     let node_dir = tempfile::tempdir().unwrap();
     let node = start(node_dir.path(), free_port()).await;
@@ -215,6 +217,53 @@ async fn a_known_network_height_drops_no_peer_while_v1_7_2_is_dormant() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(verified_entry(&node, outdated_peer).await.connected);
     assert_eq!(P2PNetwork::peer_count_via(&node.cmd_tx).await, Some(1));
+}
+
+/// v1.7.2 armed (the public network's): an outdated peer a fresh node
+/// admitted is kept while the network is known below J − 1, and dropped the
+/// moment the reactor learns the network reached J − 1 (dormant: the test
+/// above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_network_height_of_j_minus_one_drops_an_outdated_peer_once_v1_7_2_is_armed() {
+    let Some(j) = jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT else {
+        return;
+    };
+    let (outdated_peer, port) = spawn_hostile_peer("jetsam/1.7.1 (v1.6=5760)".into()).await;
+    let node_dir = tempfile::tempdir().unwrap();
+    let node = start(node_dir.path(), free_port()).await;
+    let mut events = node.subscribe();
+    node.dial(format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap())
+        .await;
+    connected_peer(&mut events, Some(outdated_peer)).await;
+    verified_entry(&node, outdated_peer).await;
+
+    node.cmd_tx
+        .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height: j - 2 })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(verified_entry(&node, outdated_peer).await.connected);
+
+    node.cmd_tx
+        .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height: j - 1 })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let observed = P2PNetwork::peer_versions_via(&node.cmd_tx)
+                .await
+                .expect("the reactor answers");
+            let kept = observed
+                .iter()
+                .any(|entry| entry.peer_id == outdated_peer.to_string() && entry.connected);
+            if !kept && P2PNetwork::peer_count_via(&node.cmd_tx).await == Some(0) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the outdated peer is dropped once the network reached J - 1");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

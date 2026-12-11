@@ -13,10 +13,12 @@ use super::tests::{
 };
 use super::*;
 use crate::consensus::destination::advance::AdvanceRules;
-use crate::consensus::destination::base_read::tests::{synthetic_game_at, Knobs, VALID};
+use crate::consensus::destination::base_read::tests::{
+    synthetic_anchor_of, synthetic_game_at, Knobs, VALID,
+};
 use crate::consensus::destination::base_read::{
     encode_game_proof, encode_output_root_preimage, output_root, BaseGameError, GameProof,
-    OutputRootPreimage, BASE_SEPOLIA,
+    OutputRootPreimage, BASE_SEPOLIA_GAME_CODE_TEMPLATE, BASE_SEPOLIA_V1_7_0,
 };
 use crate::consensus::destination::forks::{
     L1_MAINNET, L1_REHEARSAL, SLOTS_PER_SYNC_COMMITTEE_PERIOD,
@@ -43,12 +45,16 @@ pub(super) const L1_TIME: u64 = (P0 * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 300) * 1
 /// retirement.
 pub(super) const TIMES: (u64, u64, u64) = (100_000_000, 150_000_000, 50_000_000);
 
+/// The return over Base armed at `HB` on Base Sepolia's pins of v1.7.0/v1.7.1
+/// (no rotation): the synthetic game is a game's own proof, the rule of the
+/// blocks below v1.7.2 (`J2` below arms v1.7.2's anchored read; a profile
+/// that arms it rotates `BASE_SEPOLIA` itself, so it is not the one here).
 pub(super) fn base_rules(anchor: &Committee) -> DestinationRules {
     let mut rules = anchored_rules(anchor);
     rules.base_return = BaseReturnRules {
         activation_height: Some(HB),
         network: L1_MAINNET,
-        base: BASE_SEPOLIA,
+        base: BASE_SEPOLIA_V1_7_0,
         // FIXRC: not armed here (the test clock is far above the test
         // chain's fix height); the tests of the fix arm it (`fixed_rules`).
         advance: AdvanceRules {
@@ -254,7 +260,10 @@ fn the_return_over_base_reads_its_profiles_base_from_its_height() {
             rules.base_return.network,
             crate::consensus::destination::forks::L1_SEPOLIA
         );
-        assert_eq!(rules.base_return.base, BASE_SEPOLIA);
+        assert_eq!(
+            rules.base_return.base,
+            crate::consensus::destination::base_read::BASE_SEPOLIA
+        );
     }
     #[cfg(feature = "rehearsal-v1-7")]
     assert_eq!(rules.base_return.network, L1_REHEARSAL);
@@ -272,16 +281,62 @@ fn the_return_over_base_reads_its_profiles_base_from_its_height() {
     assert_eq!(armed.effective_at(HB - 1), armed);
     assert_eq!(armed.effective_at(HB).network, L1_REHEARSAL);
     // Nothing else changes but the return's anchor and bridge, when it has
-    // them (the next test).
+    // them (the next test), and Base's pins of the height: the profile's own
+    // while none of its rotations is at or below `HB` (v1.7.2's, on a profile
+    // that arms it, is: `the_profiles_pins_read_the_anchor_from_v1_7_2_on`).
+    let at_hb = armed.effective_at(HB);
+    assert_eq!(at_hb.base_return.base, armed.base_return.base.at(HB));
     assert_eq!(
         DestinationRules {
             network: armed.network,
             anchor: armed.anchor,
             bridge: armed.bridge,
-            ..armed.effective_at(HB)
+            base_return: BaseReturnRules {
+                base: armed.base_return.base,
+                ..at_hb.base_return
+            },
+            ..at_hb
         },
         armed
     );
+}
+
+/// v1.7.2 on this build's profile: Base's pins read the registry's anchor
+/// from its height on, v1.7.1's rule below it (the blocks of 62 880..J − 1 of
+/// the public network still replay by it); dormant, never.
+#[test]
+fn the_profiles_pins_read_the_anchor_from_v1_7_2_on() {
+    let rules = DestinationRules::CONSENSUS;
+    let pins = rules.base_return.base;
+    match crate::consensus::params::V1_7_2_ACTIVATION_HEIGHT {
+        Some(j) => {
+            let open = rules.base_return.activation_height.expect("v1.7.2 needs the return");
+            assert!(j > open);
+            for h in [open, j - 1] {
+                let base = rules.effective_at(h).base_return.base;
+                assert!(!base.anchored && base.game_code_template.is_none(), "{h}");
+            }
+            for h in [j, j + 1, u64::MAX] {
+                let base = rules.effective_at(h).base_return.base;
+                assert!(base.anchored && base.game_code_template.is_some(), "{h}");
+                // Only the read changes: the four proxies and their
+                // implementations stay pinned.
+                assert_eq!(
+                    BaseParams {
+                        anchored: false,
+                        game_code_template: None,
+                        ..base
+                    },
+                    pins
+                );
+            }
+            assert_eq!(pins.learning_height(), Some(j));
+        }
+        None => {
+            assert!(!rules.effective_at(u64::MAX).base_return.base.anchored);
+            assert_eq!(pins.learning_height(), None);
+        }
+    }
 }
 
 /// The return over Base brings the anchor of the light client of the L1 Base
@@ -852,6 +907,210 @@ fn over_base_the_light_client_reads_the_l1_base_settles_on() {
         Err(DestinationBlockError::LightClient(
             LightClientError::BadSignature
         ))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v1.7.2: the slow return reads the registry's anchor
+// ---------------------------------------------------------------------------
+
+/// v1.7.2's height in these tests: above the return over Base (`HB`).
+const J2: u64 = HEIGHT - 3;
+
+/// Base Sepolia's pins (the synthetic L1's) rotating at `J2` as v1.7.2
+/// rotates a profile's: the slow return through the registry's anchor, the
+/// fast lane learning.
+const V1_7_2_AT_J2: [(u64, BaseParams); 1] = [(
+    J2,
+    BaseParams {
+        anchored: true,
+        game_code_template: Some(BASE_SEPOLIA_GAME_CODE_TEMPLATE),
+        ..BASE_SEPOLIA_V1_7_0
+    },
+)];
+
+/// [`base_rules`] with v1.7.2 armed at `J2`, whatever the profile.
+fn v1_7_2_rules(anchor: &Committee) -> DestinationRules {
+    let mut rules = base_rules(anchor);
+    rules.base_return.base = BaseParams {
+        rotations: &V1_7_2_AT_J2,
+        ..BASE_SEPOLIA_V1_7_0
+    };
+    rules
+}
+
+/// [`base_world`] whose game is the registry's anchor under the contracts of
+/// `pins`, its proof the anchored one (v1.7.2): the same Base, another L1.
+pub(super) fn anchored_world(
+    pins: &BaseParams,
+    r: &VaultRelease,
+    knobs: Knobs,
+    times: (u64, u64, u64),
+) -> BaseWorld {
+    let world = base_world(r, knobs, times);
+    let (l1_root, game) =
+        synthetic_anchor_of(pins, knobs, Some(output_root(&world.preimage)), times);
+    BaseWorld {
+        l1_root,
+        game,
+        ..world
+    }
+}
+
+/// The counterpart of `a_release_is_paid_under_a_game_base_holds_valid` from
+/// v1.7.2 on: the release is paid under the registry's anchor, a game's own
+/// proof is refused; below it, the reverse.
+#[test]
+fn v1_7_2_from_its_height_a_release_is_paid_under_the_registrys_anchor_only() {
+    let c0 = committee(1);
+    let rules = v1_7_2_rules(&c0);
+    let keys = keys_of(&[&c0]);
+    let r = release(3, ALICE, 5 * JTM);
+    let listed = base_world(&r, VALID, TIMES);
+    let anchored = anchored_world(&BASE_SEPOLIA_V1_7_0, &r, VALID, TIMES);
+    let check = |height: u64, world: &BaseWorld| {
+        validate_block_destination(
+            &base_release_block(height, &r, ALICE, &c0, world),
+            &state_at(height - 1, known(&c0)),
+            &rules,
+            &keys,
+        )
+    };
+    let game = |e| Err(DestinationBlockError::BaseReturn(BaseReturnError::Game(e)));
+    // Below v1.7.2: v1.7.1's read of the game itself, never the anchor.
+    assert!(check(J2 - 1, &listed).is_ok());
+    assert_eq!(check(J2 - 1, &anchored), game(BaseGameError::ProofShape));
+    // From it on: the anchor, never a game's own account.
+    for height in [J2, HEIGHT] {
+        let effect = check(height, &anchored).expect("paid under the anchor");
+        assert_eq!(effect.vault.releases, vec![(3, ALICE, r.amount)]);
+        assert_eq!(check(height, &listed), game(BaseGameError::ProofShape));
+    }
+    // What the anchor stands for is read again under the block's L1 root.
+    let retired = (TIMES.2, TIMES.1, TIMES.2);
+    for (knobs, times, error) in [
+        (Knobs { blacklisted: true, ..VALID }, TIMES, BaseGameError::Blacklisted),
+        (Knobs { pause_global: L1_TIME - 60, ..VALID }, TIMES, BaseGameError::Paused),
+        (Knobs { registered: Some([0x77; 20]), ..VALID }, TIMES, BaseGameError::NotRegistered),
+        (VALID, retired, BaseGameError::Retired),
+    ] {
+        let world = anchored_world(&BASE_SEPOLIA_V1_7_0, &r, knobs, times);
+        assert_eq!(check(HEIGHT, &world), game(error.clone()), "{error:?}");
+    }
+}
+
+/// The same on this build's own profile, by its own pins: from its v1.7.2
+/// height on a release is paid under the registry's anchor and a game's own
+/// proof is refused (dormant: nothing to arm).
+#[test]
+fn v1_7_2_this_profiles_pins_pay_under_the_anchor_from_its_height() {
+    let pins = DestinationRules::CONSENSUS.base_return.base;
+    let Some(j) = crate::consensus::params::V1_7_2_ACTIVATION_HEIGHT else {
+        assert!(!pins.at(u64::MAX).anchored);
+        return;
+    };
+    assert!(j <= HB, "the heights of these tests are above the profile's v1.7.2");
+    let c0 = committee(1);
+    let mut rules = base_rules(&c0);
+    rules.base_return.base = pins;
+    let keys = keys_of(&[&c0]);
+    let parent = state_at(HEIGHT - 1, known(&c0));
+    let r = release(3, ALICE, 5 * JTM);
+    let anchored = anchored_world(&pins, &r, VALID, TIMES);
+    let effect = validate_block_destination(
+        &base_release_block(HEIGHT, &r, ALICE, &c0, &anchored),
+        &parent,
+        &rules,
+        &keys,
+    )
+    .expect("paid under the anchor by the profile's pins");
+    assert_eq!(effect.vault.releases, vec![(3, ALICE, r.amount)]);
+    let listed = base_world(&r, VALID, TIMES);
+    assert_eq!(
+        validate_block_destination(
+            &base_release_block(HEIGHT, &r, ALICE, &c0, &listed),
+            &parent,
+            &rules,
+            &keys
+        ),
+        Err(DestinationBlockError::BaseReturn(BaseReturnError::Game(
+            BaseGameError::ProofShape
+        )))
+    );
+}
+
+/// Lowercase hex, no `0x`.
+fn to_hex(bytes: impl AsRef<[u8]>) -> String {
+    bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The fixture lines of a synthetic world: the release, the finality update
+/// signed by `signers`, the game proof, the preimage, the bridge's proofs.
+fn fixture_lines(r: &VaultRelease, signers: &Committee, world: &BaseWorld) -> String {
+    let mut storage = Vec::new();
+    crate::consensus::vault::encode_proof_nodes(&world.storage_proof, &mut storage);
+    [
+        ("release_n", r.n.to_string()),
+        ("release_owner", to_hex(r.owner.0)),
+        ("release_amount", r.amount.to_string()),
+        (
+            "finality",
+            to_hex(finality_update(signers, P0, world.l1_root).encode_payload()),
+        ),
+        ("game_proof", to_hex(encode_game_proof(&world.game))),
+        (
+            "output_preimage",
+            to_hex(encode_output_root_preimage(&world.preimage)),
+        ),
+        ("account_proof", to_hex(&world.account)),
+        ("storage_proof", to_hex(storage)),
+    ]
+    .iter()
+    .map(|(key, value)| format!("{key}={value}\n"))
+    .collect()
+}
+
+/// `base_synthetic_anchored.txt`, the anchored world of the robots' and the
+/// miner's tests, is this one: `base_synthetic.txt`'s release and Base, its
+/// game made the registry's anchor under Base mainnet's pins, the anchored
+/// proof, and what an L1 RPC serves of it (the portal, the game's code).
+#[test]
+fn v1_7_2_the_anchored_synthetic_fixture_is_this_world() {
+    use crate::consensus::destination::base_read::tests::PORTAL;
+    use crate::consensus::destination::base_read::{clone_code, BASE_MAINNET_V1_7_0};
+    let c0 = committee(1);
+    let r = release(3, ALICE, 5 * JTM);
+    let pins = BASE_MAINNET_V1_7_0;
+    let world = anchored_world(&pins, &r, VALID, TIMES);
+    let text = format!(
+        "# v1.7.2 test fixture: the world of base_synthetic.txt (the same release, Base and committee)\n\
+         # whose game is the registry's anchor (anchorGame, slot 2) under Base MAINNET's pins, with its\n\
+         # ANCHORED proof (the game's own account not proven), under a SYNTHETIC signed L1 (test keys\n\
+         # only, never a real L1). Checked by jetsam_chain (destination::state::base_return_tests::\n\
+         # v1_7_2_the_anchored_synthetic_fixture_is_this_world).\n\
+         {}portal={}\ngame_code={}\n",
+        fixture_lines(&r, &c0, &world),
+        to_hex(PORTAL),
+        to_hex(clone_code(&pins.game_impls[0], &world.game.args)),
+    );
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../jetsam_mempool/src/destination/testdata/base_synthetic_anchored.txt"
+    );
+    assert_eq!(std::fs::read_to_string(path).expect("the fixture"), text);
+    // And `base_synthetic.txt` is the v1.7.1 world of the same helpers: the
+    // two differ by their L1 (the finality update) and their game proof only.
+    let v171 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../jetsam_mempool/src/destination/testdata/base_synthetic.txt"
+    ))
+    .expect("the v1.7.1 fixture");
+    assert_eq!(
+        v171.lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>(),
+        fixture_lines(&r, &c0, &base_world(&r, VALID, TIMES))
     );
 }
 

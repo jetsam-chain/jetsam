@@ -2754,11 +2754,14 @@ fn r_the_game_code_object_is_unknown_to_a_build_that_does_not_learn() {
         &mut wire,
     );
     assert_eq!(wire[2], 10);
+    // This build's own rules: unknown while its v1.7.2 is dormant; a build
+    // that arms it decodes the object at every height (the block rule, not
+    // the wire, refuses it below the height: `r_nothing_is_learned_below_v1_7_2`).
+    let decoded = decode_destination_section(&mut wire.as_slice());
     if crate::consensus::params::V1_7_2_ACTIVATION_HEIGHT.is_none() {
-        assert_eq!(
-            decode_destination_section(&mut wire.as_slice()),
-            Err(WireError::BadMarker)
-        );
+        assert_eq!(decoded, Err(WireError::BadMarker));
+    } else {
+        assert!(decoded.is_ok());
     }
     // The return over Base armed but not v1.7.2: still unknown.
     {
@@ -2780,4 +2783,41 @@ fn r_the_marker_is_locked_from_v1_7_2_on() {
     assert!(!is_game_code_locked_address_at(&marker, J2 - 1, Some(J2)));
     assert!(is_game_code_locked_address_at(&marker, J2, Some(J2)));
     assert!(!is_game_code_locked_address_at(&ALICE, J2, Some(J2)));
+}
+
+/// v1.7.2, the counterpart of `a_contradiction_fuses_the_lane_and_the_real_burner_is_paid`
+/// from its height on: the slow block reads Base's final state under the
+/// registry's anchor (the anchored proof); a game's own proof no longer
+/// carries a contradiction.
+#[test]
+fn r_from_v1_7_2_a_contradiction_reads_bases_final_state_under_the_anchor() {
+    use super::base_return_tests::anchored_world;
+    let l = learning_lane();
+    let (parent, record) = after_fast_release(&l);
+    let truth = release(3, BOB, 7 * JTM);
+    let entry = entry_for(&l, 3, &record);
+    let block = |world: &BaseWorld| {
+        contradiction_block(
+            HEIGHT + 1,
+            &l,
+            world,
+            &[(3, world.storage_proof.clone())],
+            &[entry],
+            &[(truth.clone(), BOB)],
+        )
+    };
+    assert_eq!(
+        l.check(&block(&base_world(&truth, VALID, TIMES)), &parent),
+        Err(DestinationBlockError::BaseReturn(BaseReturnError::Game(
+            BaseGameError::ProofShape
+        )))
+    );
+    let anchored = anchored_world(&BASE_SEPOLIA_V1_7_0, &truth, VALID, TIMES);
+    let effect = l
+        .check(&block(&anchored), &parent)
+        .expect("contradicted under the anchor, and BOB paid");
+    assert_eq!(effect.fast.contradicted, vec![entry]);
+    assert_eq!(effect.fast.consumed, vec![3]);
+    assert_eq!(effect.vault.releases, vec![(3, BOB, 7 * JTM)]);
+    assert!(applied(&parent, &effect).fast.is_closed(&l.relay_key()));
 }

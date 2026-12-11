@@ -1997,7 +1997,7 @@ mod reopened {
     use jetsam_chain::block::Block;
     use jetsam_chain::block_header::BlockHeader;
     use jetsam_chain::consensus::destination::advance::AdvanceRules;
-    use jetsam_chain::consensus::destination::base_read::BASE_SEPOLIA;
+    use jetsam_chain::consensus::destination::base_read::{BaseParams, BASE_SEPOLIA_V1_7_0};
     use jetsam_chain::consensus::destination::fast::{
         fast_release_marker, FastAttestation, FastLaneRules, FastRecord, FastStatement,
     };
@@ -2047,8 +2047,16 @@ mod reopened {
         base: BaseReleaseProofs,
     }
 
+    /// The world of a game's own proof (v1.7.1), on Base Sepolia's pins of
+    /// v1.7.0/v1.7.1 (no rotation, whatever the profile): the rule of the
+    /// blocks below v1.7.2. v1.7.2's: `world_of("base_synthetic_anchored.txt", …)`.
     fn world() -> World {
-        let (l1, base) = (fixture("l1_synthetic.txt"), fixture("base_synthetic.txt"));
+        world_of("base_synthetic.txt", BASE_SEPOLIA_V1_7_0)
+    }
+
+    /// The world of `base` (a fixture of `jetsam_mempool`) on Base's pins `pins`.
+    fn world_of(base: &str, pins: BaseParams) -> World {
+        let (l1, base) = (fixture("l1_synthetic.txt"), fixture(base));
         let anchor = L1Anchor {
             period: field(&l1, "anchor_period").parse().unwrap(),
             committee_root: bytes(&l1, "anchor_root").try_into().unwrap(),
@@ -2081,7 +2089,7 @@ mod reopened {
                 base_return: BaseReturnRules {
                     activation_height: Some(H),
                     network: L1_MAINNET,
-                    base: BASE_SEPOLIA,
+                    base: pins,
                     advance: AdvanceRules::CONSENSUS,
                     fast: FastLaneRules::CONSENSUS,
                     anchor: None,
@@ -2656,6 +2664,39 @@ mod reopened {
         assert_eq!(
             w.check(&w.block(&after, &offer), &after),
             Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 3 }))
+        );
+    }
+
+    /// v1.7.2, the counterpart of the test above on this build's own pins
+    /// (`DestinationRules::CONSENSUS`), above their v1.7.2 height: the
+    /// template's block carrying the registry's anchored proof
+    /// (`base_synthetic_anchored.txt`) passes the rule, OWNER paid, the
+    /// record consumed; the same block with a game's own proof (v1.7.1's)
+    /// is refused there. Dormant profile: nothing to arm.
+    #[test]
+    fn v1_7_2_on_this_profile_the_template_pays_the_real_burner_under_the_anchor() {
+        use jetsam_chain::consensus::destination::base_read;
+        let Some(j) = jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT else {
+            return;
+        };
+        assert!(j <= H, "the heights of this world are above the profile's v1.7.2");
+        let pins = DestinationRules::CONSENSUS.base_return.base;
+        let w = world_of("base_synthetic_anchored.txt", pins);
+        let parent = w.parent(&[3], &[(3, fast_record(BOB, 7 * MICRO_PER_JTM, true, false))]);
+        let offer = w.plan(&parent, vec![w.slow()]);
+        assert_eq!(ns(&offer), vec![3], "the real burner of the reopened 3");
+        let effect = w
+            .check(&w.block(&parent, &offer), &parent)
+            .expect("the block rule accepts the template's anchored block");
+        assert_eq!(effect.vault.releases, vec![(3, w.burn.owner, w.burn.amount)]);
+        assert_eq!(effect.fast.consumed, vec![3]);
+        let listed = world_of("base_synthetic.txt", pins);
+        let offer = listed.plan(&parent, vec![listed.slow()]);
+        assert_eq!(
+            listed.check(&listed.block(&parent, &offer), &parent),
+            Err(DestinationBlockError::BaseReturn(base_read::BaseReturnError::Game(
+                base_read::BaseGameError::ProofShape
+            )))
         );
     }
 
