@@ -943,6 +943,11 @@ fn the_vault_slots_of_an_intent_in_flight_are_never_spent_by_another() {
 // The newest valid game
 // ---------------------------------------------------------------------------
 
+/// The `say` of a search that has nothing to alert.
+fn says_nothing(line: &str) {
+    panic!("nothing to say, said: {line}");
+}
+
 #[test]
 fn the_newest_game_base_holds_valid_and_captured_is_the_one_taken() {
     let w = world();
@@ -973,7 +978,7 @@ fn the_newest_game_base_holds_valid_and_captured_is_the_one_taken() {
         proof_of_game(address)
     };
     let no_anchor = || -> anyhow::Result<GameProof> { panic!("v1.7.1's rule never reads the anchor") };
-    let valid = newest_valid_game(&found, &l1, &BASE_SEPOLIA, &capture_of, &mut proof_of, &mut no_anchor.clone())
+    let valid = newest_valid_game(&found, &l1, &BASE_SEPOLIA, &capture_of, &mut proof_of, &mut no_anchor.clone(), &says_nothing)
         .expect("read")
         .expect("one holds");
     assert_eq!(valid.game, w.game());
@@ -984,7 +989,7 @@ fn the_newest_game_base_holds_valid_and_captured_is_the_one_taken() {
     // None holds.
     let none = vec![game(14, 0x14, GAME_STATUS_IN_PROGRESS, block), game(13, 0x22, GAME_STATUS_DEFENDER_WINS, block)];
     assert_eq!(
-        newest_valid_game(&none, &l1, &BASE_SEPOLIA, &capture_of, &mut |a: &[u8; 20]| proof_of_game(a), &mut no_anchor.clone())
+        newest_valid_game(&none, &l1, &BASE_SEPOLIA, &capture_of, &mut |a: &[u8; 20]| proof_of_game(a), &mut no_anchor.clone(), &says_nothing)
             .unwrap(),
         None
     );
@@ -1457,7 +1462,7 @@ fn v1_7_2_anchored_the_game_taken_is_the_anchor_once_its_block_is_captured() {
     let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
     let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &ANCHORED, l1.block_number);
     let captured = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == anchor_block).then(|| capture.clone())) };
-    let valid = newest_valid_game(&found, &l1, &ANCHORED, &captured, &mut no_game, &mut anchor_of)
+    let valid = newest_valid_game(&found, &l1, &ANCHORED, &captured, &mut no_game, &mut anchor_of, &says_nothing)
         .expect("read")
         .expect("the anchor");
     assert_eq!(valid.game.game, anchor);
@@ -1466,7 +1471,29 @@ fn v1_7_2_anchored_the_game_taken_is_the_anchor_once_its_block_is_captured() {
     assert_eq!(valid.capture, capture);
     // Its Base block not captured yet: nothing, the burns wait (no error).
     let none = |_: u64| -> anyhow::Result<Option<Capture>> { Ok(None) };
-    assert_eq!(newest_valid_game(&found, &l1, &ANCHORED, &none, &mut no_game, &mut anchor_of).expect("read"), None);
+    assert_eq!(newest_valid_game(&found, &l1, &ANCHORED, &none, &mut no_game, &mut anchor_of, &says_nothing).expect("read"), None);
+}
+
+/// v1.7.2 I1: Base refusing the registry's anchor (here a pinned proxy upgraded: the `SuperchainConfig`'s
+/// implementation is not the pinned one) is no ordinary wait: no game is taken, even its block captured, and the
+/// refusal is said once, a line the operator's alert command gets.
+#[test]
+fn v1_7_2_i1_a_refused_anchor_is_said_and_no_game_is_taken() {
+    let rpc = AnchorL1::new();
+    let c = rpc.c.clone();
+    let l1 = anchor_l1(&c);
+    let anchor_block = c["truth"]["game.l2SequenceNumber"].as_u64().unwrap();
+    let capture = Capture { block: anchor_block, ..world().capture() };
+    let captured = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == anchor_block).then(|| capture.clone())) };
+    let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
+    let upgraded = BaseParams { superchain_config_impl: [0xee; 20], ..ANCHORED };
+    let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &upgraded, l1.block_number);
+    let said = RefCell::new(Vec::<String>::new());
+    let say = |line: &str| said.borrow_mut().push(line.to_string());
+    assert_eq!(newest_valid_game(&[], &l1, &upgraded, &captured, &mut no_game, &mut anchor_of, &say).expect("read"), None);
+    let line = "ALERT SLOW_RELEASE anchor refused: Game(UnknownImplementation(SuperchainConfig))";
+    assert_eq!(*said.borrow(), vec![line.to_string()]);
+    assert_eq!(crate::fast_run::alert_event(line), Some("ANCHOR_REFUSED"), "the operator's alert command gets it");
 }
 
 /// Base mainnet's pins rotating to the anchored rule at 100, as v1.7.2 does at its activation.
@@ -1495,7 +1522,7 @@ fn v1_7_2_the_slow_lane_proves_by_the_pins_of_the_nodes_next_block() {
     let mut never = || -> anyhow::Result<GameProof> { panic!("below the activation the anchor is not read") };
     let v171 = DestinationRules { base_return: BaseReturnRules { base: BASE_SEPOLIA, ..rules.base_return }, ..rules };
     let params = slow_rules_at(&v171, &BASE_SEPOLIA, 99).base_return.base;
-    let valid = newest_valid_game(&found, &l1, &params, &capture_of, &mut |_: &[u8; 20]| Ok(w.proof.clone()), &mut never)
+    let valid = newest_valid_game(&found, &l1, &params, &capture_of, &mut |_: &[u8; 20]| Ok(w.proof.clone()), &mut never, &says_nothing)
         .expect("read")
         .expect("the listed game");
     assert!(!valid.proof.game_account.slots.is_empty(), "v1.7.1 reads the game's own account");
@@ -1638,7 +1665,7 @@ fn v1_7_2_on_this_profile_the_slow_lane_proves_the_anchor_from_the_activation_on
     let found = vec![CapturedGame { index: 99, game: [0x99; 20], l2_block: anchor_block, status: GAME_STATUS_DEFENDER_WINS }];
     let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
     let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &params, l1.block_number);
-    let taken = newest_valid_game(&found, &l1, &params, &captured, &mut no_game, &mut anchor_of)
+    let taken = newest_valid_game(&found, &l1, &params, &captured, &mut no_game, &mut anchor_of, &says_nothing)
         .expect("read")
         .expect("the anchor");
     assert_eq!((taken.game, taken.proof), (valid, proof.clone()));
@@ -1669,7 +1696,7 @@ fn v1_7_2_on_this_profile_the_robot_releases_under_the_anchor_what_consensus_acc
     let captured = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == capture.block).then(|| capture.clone())) };
     let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
     let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &params, l1.block_number);
-    let valid = newest_valid_game(&[], &l1, &params, &captured, &mut no_game, &mut anchor_of)
+    let valid = newest_valid_game(&[], &l1, &params, &captured, &mut no_game, &mut anchor_of, &says_nothing)
         .expect("read")
         .expect("the anchor");
     assert_eq!(valid, w.valid());
@@ -1728,4 +1755,69 @@ fn v1_7_2_on_this_profile_the_robot_releases_under_the_anchor_what_consensus_acc
         assemble_slow(&v171.finality, &v171.proof, &v171.capture(), &[v171.burn], &rules),
         Err(AssemblyRefusal::Game(BaseGameError::ProofShape))
     );
+}
+
+/// v1.7.2 I1 on this build's pins: Base refuses its anchor for the node's next block `H` (a pinned proxy upgraded):
+/// the refusal is said once (the alert command's `ANCHOR_REFUSED`); the burns wait and nothing is built, written or
+/// handed in, as before. Dormant: never.
+#[test]
+fn v1_7_2_on_this_profile_a_refused_anchor_is_alerted_and_the_burns_wait() {
+    let pins = DestinationRules::CONSENSUS.base_return.base;
+    let Some(w) = anchored_world() else {
+        assert!(!slow_rules_at(&world().rules(), &pins, u64::MAX).base_return.base.anchored);
+        return;
+    };
+    let rules = w.rules();
+    let params = slow_rules_at(&rules, &pins, H).base_return.base;
+    assert!(params.anchored);
+    let upgraded = BaseParams { anchor_state_registry_impl: [0xee; 20], ..params };
+    let rpc = SyntheticAnchorL1::new(&w);
+    let l1 = w.l1();
+    let capture = w.capture();
+    let captured = |l2: u64| -> anyhow::Result<Option<Capture>> { Ok((l2 == capture.block).then(|| capture.clone())) };
+    let mut no_game = |_: &[u8; 20]| -> anyhow::Result<GameProof> { panic!("the anchored rule reads no listed game") };
+    let mut anchor_of = || crate::fast_release::read_anchor_proof(&rpc, &upgraded, l1.block_number);
+    let said = RefCell::new(Vec::<String>::new());
+    let say = |line: &str| said.borrow_mut().push(line.to_string());
+    let valid = newest_valid_game(&[], &l1, &upgraded, &captured, &mut no_game, &mut anchor_of, &say).expect("read");
+    assert_eq!(valid, None);
+    let line = "ALERT SLOW_RELEASE anchor refused: Game(UnknownImplementation(AnchorStateRegistry))";
+    assert_eq!(*said.borrow(), vec![line.to_string()]);
+    assert_eq!(crate::fast_run::alert_event(line), Some("ANCHOR_REFUSED"));
+
+    // The slow lane's pass under it: burns 3 and 4 wait; nothing built, written or handed in.
+    let node = MockNode::new(&w);
+    let mut run = Run {
+        w,
+        node,
+        dir: tempfile::tempdir().unwrap(),
+        journal: SlowJournal::default(),
+        cfg: SlowConfig { mode: SlowMode::Send, ..SlowConfig::default() },
+        fast_sent: BTreeMap::new(),
+    };
+    let (path, dry_dir) = (run.journal_path(), run.dry_dir());
+    let mut report = SlowPassReport::default();
+    let wanted = slow_wanted(&run.node, &run.w.burns(), &run.fast_sent, &mut run.journal, &path, &run.cfg, T, &mut report)
+        .expect("wanted");
+    assert_eq!(wanted.len(), 2);
+    slow_release_pass(
+        &run.node,
+        &rules,
+        &wanted,
+        &run.w.finality,
+        valid.as_ref(),
+        &mut run.journal,
+        &path,
+        &dry_dir,
+        &run.cfg,
+        T,
+        &dummy_proof,
+        &mut report,
+        &BTreeSet::new(),
+    )
+    .expect("pass");
+    assert_eq!(report, SlowPassReport { waiting: vec![3, 4], ..SlowPassReport::default() });
+    assert!(run.node.submitted.borrow().is_empty());
+    assert_eq!(run.journal, SlowJournal::default());
+    assert!(!path.exists() && !dry_dir.exists());
 }

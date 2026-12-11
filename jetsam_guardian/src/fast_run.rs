@@ -1308,6 +1308,8 @@ pub fn alert_event(line: &str) -> Option<&'static str> {
         Some("CAPTURES_STALLED")
     } else if line.starts_with("ALERT FAST BURN_GAP") {
         Some("BURN_GAP")
+    } else if line.starts_with(crate::slow_release::ANCHOR_REFUSED_ALERT) {
+        Some("ANCHOR_REFUSED")
     } else if line.contains("HALT") {
         Some("HALT")
     } else {
@@ -1944,6 +1946,8 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                 stats.calls,
                 games.len().saturating_sub(known)
             ));
+            // v1.7.2 I1: an anchor Base refuses is said here (`ALERT SLOW_RELEASE anchor refused`, to the alert command
+            // too), once per pass; then, as before, no contradiction is looked at and every burn waits
             valid = crate::slow_release::newest_valid_game(
                 &found,
                 &l1_block,
@@ -1951,6 +1955,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                 &|l2_block: u64| crate::base_capture::load(&captures, l2_block),
                 &mut |game: &[u8; 20]| crate::fast_release::read_game_proof(&l1, &slow_params, game, l1_block.block_number),
                 &mut || crate::fast_release::read_anchor_proof(&l1, &slow_params, l1_block.block_number),
+                &say,
             )?;
         }
         if let Some(found) = valid.as_ref().filter(|_| !open.is_empty()) {

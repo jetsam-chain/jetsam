@@ -1493,6 +1493,24 @@ fn m10_the_alert_command_is_read_from_the_command_line_and_required_on_the_mainn
     assert!(alerter_of(&args(&["--alert-command", ""]), &crate::TESTNET_NETWORK, run()).is_err());
 }
 
+/// v1.7.2 I1: Base refusing its own anchor (paused, blacklisted, retired, a pinned proxy upgraded…) stops the return
+/// over Base: the line goes to the operator's alert command, once an hour at most however many passes say it.
+#[test]
+fn v1_7_2_i1_a_refused_anchor_goes_to_the_alert_command_once_an_hour() {
+    let line = "ALERT SLOW_RELEASE anchor refused: Game(Paused)";
+    assert_eq!(alert_event(line), Some("ANCHOR_REFUSED"));
+    let ran = std::sync::Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let r = ran.clone();
+    let alerter = Alerter::new(vec!["/bin/alert".into(), "{event}".into(), "{detail}".into()], Box::new(move |argv| r.lock().unwrap().push(argv)));
+    // A pass a minute for an hour: run once; an hour after the first, run again.
+    for pass in 0..60 {
+        alerter.on_line(line, T + 60 * pass);
+    }
+    alerter.on_line(line, T + ALERT_REPEAT_SECS);
+    let ran = ran.lock().unwrap().clone();
+    assert_eq!(ran, vec![vec!["/bin/alert".to_string(), "ANCHOR_REFUSED".into(), line.into()]; 2]);
+}
+
 /// M-10: passes failing in a row are said once the streak reaches [`FAILED_PASSES_ALERT`] (once per streak).
 #[test]
 fn m10_passes_failing_in_a_row_are_alerted_once_per_streak() {

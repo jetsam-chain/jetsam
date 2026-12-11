@@ -828,11 +828,18 @@ pub struct ValidFound {
     pub capture: Capture,
 }
 
+/// The line said when Base refuses the registry's anchor (v1.7.2): no game is
+/// taken and the burns wait, but it is no ordinary wait (Base paused, the
+/// anchor blacklisted or retired, a pinned proxy upgraded…): the return over
+/// Base is stopped, an alert for a person (`fast_run::alert_event`).
+pub const ANCHOR_REFUSED_ALERT: &str = "ALERT SLOW_RELEASE anchor refused";
+
 /// The newest of `found` (by factory index, whatever their order) that Base
 /// holds valid under the L1 block `l1` (`judge_game` on its proof,
 /// `proof_of`), resolved for the defender and captured (`capture_of`).
 /// v1.7.2 (`params.anchored`): the registry's anchor only (`anchor_of`),
-/// `found` unread; `None` while it is refused or its Base block not captured.
+/// `found` unread; `None` while it is refused (said through `say`:
+/// [`ANCHOR_REFUSED_ALERT`]) or its Base block not captured.
 pub fn newest_valid_game(
     found: &[CapturedGame],
     l1: &FinalizedExecution,
@@ -840,11 +847,16 @@ pub fn newest_valid_game(
     capture_of: &dyn Fn(u64) -> anyhow::Result<Option<Capture>>,
     proof_of: &mut dyn FnMut(&[u8; 20]) -> anyhow::Result<GameProof>,
     anchor_of: &mut dyn FnMut() -> anyhow::Result<GameProof>,
+    say: &dyn Fn(&str),
 ) -> anyhow::Result<Option<ValidFound>> {
     if params.anchored {
         let proof = anchor_of()?;
-        let Ok(game) = slow_game_under(l1, params, &proof) else {
-            return Ok(None);
+        let game = match slow_game_under(l1, params, &proof) {
+            Ok(game) => game,
+            Err(why) => {
+                say(&format!("{ANCHOR_REFUSED_ALERT}: {why}"));
+                return Ok(None);
+            }
         };
         return Ok(capture_of(game.l2_block_number)?.map(|capture| ValidFound { game, proof, capture }));
     }
