@@ -1459,22 +1459,54 @@ pub const V1_7_CROSSING_SEED_HEADERS: Option<[&str; 3]> = Some([
     "692a88919b186bb7ee0c4e1c6bfc88f6ca52ac7015ba06843d6644e588b6165b67cb7662462aa0812968cd6b072bfe4da4ccbc24a4e05d70de4e0cd14b2d3cb296a6b0f74596104accd84bd45f37ca1e5e87eaba8d6edfdf7f8dc13664391e45bbf50d6b0000000001f0000000000000b5d62e858b47b510663140ad4fe2b842403322d8b8ddf3369cca5c5542e5bb47ec225e4ec0ba5d70461c00000000e93eabe8999f4ce550384bbde820a4e95f85d7a7a4b2dd0a417ba5aa88fe1600000018000000a93e0200000000000679040000000000",
 ]);
 
+/// v1.7.2, the same freeze as H-2: the public network's v1.7.2 crossing, the
+/// ids of blocks J − 1 and J of [`V1_7_2_ACTIVATION_HEIGHT`] (in that order).
+/// They exist only once mined, so they ship in the release that follows the
+/// crossing, read back from the four seeds with 4/4 agreement
+/// (`scripts/fill-v172-crossing-pins.py`); `None` until then. Set together
+/// with [`V1_7_2_CROSSING_SEED_HEADERS`]: they then join [`HARD_CHECKPOINTS`]
+/// at J − 1 and J, after the v1.7 crossing, on every acceptance path, so the
+/// branch of the nodes left on 1.7.1 or older is refused by its id at J
+/// whatever its height or its work; and a snapshot boundary at or above J can
+/// be installed again ([`snapshot_boundary_crossings_pinned`]).
+#[cfg(not(feature = "testnet"))]
+pub const V1_7_2_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = None;
+
+/// v1.7.2: the raw wire headers J − 1, J and J + 1 (hex,
+/// `jetsam_getHeaderByHeight`, identical on the four seeds), the source of
+/// [`V1_7_2_CROSSING_PINS`]: the test
+/// `v1_7_2_the_public_network_pins_its_crossing_exactly_as_declared` hashes
+/// and links them. `None` with the pins.
+#[cfg(not(feature = "testnet"))]
+pub const V1_7_2_CROSSING_SEED_HEADERS: Option<[&str; 3]> = None;
+
+#[cfg(not(feature = "testnet"))]
+const PINS_THROUGH_V1_7_COUNT: usize =
+    PINS_THROUGH_V1_6.len() + if V1_7_CROSSING_PINS.is_some() { 2 } else { 0 };
+
+/// [`PINS_THROUGH_V1_6`], then the v1.7 crossing once declared
+/// ([`V1_7_CROSSING_PINS`]).
+#[cfg(not(feature = "testnet"))]
+pub(crate) const PINS_THROUGH_V1_7: [(u64, [u8; 32]); PINS_THROUGH_V1_7_COUNT] =
+    with_v1_7_crossing(&PINS_THROUGH_V1_6, V1_7_ACTIVATION_HEIGHT, V1_7_CROSSING_PINS);
+
 #[cfg(not(feature = "testnet"))]
 const MAINNET_PIN_COUNT: usize =
-    PINS_THROUGH_V1_6.len() + if V1_7_CROSSING_PINS.is_some() { 2 } else { 0 };
+    PINS_THROUGH_V1_7_COUNT + if V1_7_2_CROSSING_PINS.is_some() { 2 } else { 0 };
 
 #[cfg(not(feature = "testnet"))]
 const MAINNET_PINS: [(u64, [u8; 32]); MAINNET_PIN_COUNT] =
-    with_v1_7_crossing(&PINS_THROUGH_V1_6, V1_7_ACTIVATION_HEIGHT, V1_7_CROSSING_PINS);
+    with_v1_7_crossing(&PINS_THROUGH_V1_7, V1_7_2_ACTIVATION_HEIGHT, V1_7_2_CROSSING_PINS);
 
 /// The public network's pins: [`PINS_THROUGH_V1_6`], then its v1.7 crossing
-/// once declared ([`V1_7_CROSSING_PINS`]).
+/// once declared ([`V1_7_CROSSING_PINS`]), then its v1.7.2 crossing once
+/// declared ([`V1_7_2_CROSSING_PINS`]).
 #[cfg(not(feature = "testnet"))]
 pub const HARD_CHECKPOINTS: &[(u64, [u8; 32])] = &MAINNET_PINS;
 
-/// H-2: `base`, then a declared v1.7 crossing at `j`: `(j − 1, before)` and
-/// `(j, at)`; `base` alone without one. `N` is the length of the result,
-/// checked when a constant is built with it.
+/// H-2: `base`, then a declared crossing at `j` (v1.7, then v1.7.2):
+/// `(j − 1, before)` and `(j, at)`; `base` alone without one. `N` is the
+/// length of the result, checked when a constant is built with it.
 pub(crate) const fn with_v1_7_crossing<const N: usize>(
     base: &[(u64, [u8; 32])],
     j: Option<u64>,
@@ -1493,7 +1525,7 @@ pub(crate) const fn with_v1_7_crossing<const N: usize>(
             out[i] = (j - 1, before);
             out[i + 1] = (j, at);
         }
-        (None, Some(_)) => panic!("a v1.7 crossing is pinned only with V1_7_ACTIVATION_HEIGHT armed"),
+        (None, Some(_)) => panic!("a crossing is pinned only with its activation height armed"),
     }
     out
 }
@@ -1683,7 +1715,7 @@ pub(crate) mod hard_checkpoint_tests {
         assert!(V1_7_CROSSING_PIN_REQUIRED, "the public network's nodes need the crossing pinned past J");
         match (V1_7_CROSSING_PINS, V1_7_CROSSING_SEED_HEADERS) {
             (None, None) => {
-                assert_eq!(HARD_CHECKPOINTS, &PINS_THROUGH_V1_6[..], "nothing pinned beyond v1.6");
+                assert_eq!(&PINS_THROUGH_V1_7[..], &PINS_THROUGH_V1_6[..], "nothing pinned beyond v1.6");
                 if let Some(j) = V1_7_ACTIVATION_HEIGHT {
                     assert!(!v1_7_crossing_pinned_in(HARD_CHECKPOINTS, Some(j)));
                 }
@@ -1691,9 +1723,11 @@ pub(crate) mod hard_checkpoint_tests {
             (Some((before, at)), Some(raw)) => {
                 use crate::block_header::BlockHeader;
                 let j = V1_7_ACTIVATION_HEIGHT.expect("a crossing is pinned only with J armed");
-                let n = HARD_CHECKPOINTS.len();
-                assert_eq!(&HARD_CHECKPOINTS[..n - 2], &PINS_THROUGH_V1_6[..]);
-                assert_eq!(HARD_CHECKPOINTS[n - 2..], [(j - 1, before), (j, at)]);
+                // The v1.7.2 crossing, once declared, comes after this one.
+                assert!(HARD_CHECKPOINTS.starts_with(&PINS_THROUGH_V1_7));
+                let n = PINS_THROUGH_V1_7.len();
+                assert_eq!(&PINS_THROUGH_V1_7[..n - 2], &PINS_THROUGH_V1_6[..]);
+                assert_eq!(PINS_THROUGH_V1_7[n - 2..], [(j - 1, before), (j, at)]);
                 let h: Vec<BlockHeader> = raw
                     .iter()
                     .map(|hex| {
@@ -1709,6 +1743,73 @@ pub(crate) mod hard_checkpoint_tests {
             }
             _ => panic!("the crossing's pins and the seeds' headers they come from are set together"),
         }
+    }
+
+    /// v1.7.2, the same freeze: the public network's v1.7.2 crossing is pinned exactly when it is declared —
+    /// `None` until the release that follows it, and meanwhile a snapshot boundary at or above J is refused; then
+    /// J − 1 and J at the end of HARD_CHECKPOINTS, after the v1.7 crossing, the ids of the raw headers the four
+    /// seeds serve (J − 1, J, J + 1, each the `prev_block_hash` of the next), and such a boundary is admitted.
+    #[cfg(not(feature = "testnet"))]
+    #[test]
+    fn v1_7_2_the_public_network_pins_its_crossing_exactly_as_declared() {
+        let j = V1_7_2_ACTIVATION_HEIGHT.expect("v1.7.2 is armed on the public network");
+        assert_eq!(COINBASE_VERSION_TAGS, &[(j, V1_7_2_COINBASE_TAG_MICRO)]);
+        match (V1_7_2_CROSSING_PINS, V1_7_2_CROSSING_SEED_HEADERS) {
+            (None, None) => {
+                assert_eq!(HARD_CHECKPOINTS, &PINS_THROUGH_V1_7[..], "nothing pinned beyond v1.7");
+                assert!(!v1_7_crossing_pinned_in(HARD_CHECKPOINTS, Some(j)));
+                assert!(snapshot_boundary_crossings_pinned(j - 1, COINBASE_VERSION_TAGS, HARD_CHECKPOINTS));
+                assert!(!snapshot_boundary_crossings_pinned(j, COINBASE_VERSION_TAGS, HARD_CHECKPOINTS));
+            }
+            (Some((before, at)), Some(raw)) => {
+                use crate::block_header::BlockHeader;
+                let n = HARD_CHECKPOINTS.len();
+                assert_eq!(&HARD_CHECKPOINTS[..n - 2], &PINS_THROUGH_V1_7[..]);
+                assert_eq!(HARD_CHECKPOINTS[n - 2..], [(j - 1, before), (j, at)]);
+                assert_eq!((hard_checkpoint(j - 1), hard_checkpoint(j)), (Some(before), Some(at)));
+                let h: Vec<BlockHeader> = raw
+                    .iter()
+                    .map(|hex| {
+                        let bytes: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+                        BlockHeader::from_bytes(&bytes).expect("a wire header")
+                    })
+                    .collect();
+                assert_eq!((h[0].height, h[1].height, h[2].height), (j - 1, j, j + 1));
+                assert_eq!((block_id(&h[0]), block_id(&h[1])), (before, at));
+                assert_eq!(h[1].prev_block_hash, block_id(&h[0]));
+                assert_eq!(h[2].prev_block_hash, block_id(&h[1]));
+                assert!(v1_7_crossing_pinned_in(HARD_CHECKPOINTS, Some(j)));
+                assert!(snapshot_boundary_crossings_pinned(j, COINBASE_VERSION_TAGS, HARD_CHECKPOINTS));
+            }
+            _ => panic!("the crossing's pins and the seeds' headers they come from are set together"),
+        }
+    }
+
+    /// v1.7.2: the builder chained as `MAINNET_PINS` chains it places the v1.7 crossing, then the v1.7.2 one,
+    /// after the pins before them; a snapshot boundary at or above the v1.7.2 height is admitted once that second
+    /// crossing is declared, and refused while it is not. Dummy ids, the public network's heights.
+    #[test]
+    fn v1_7_2_the_second_declared_crossing_joins_the_pinned_list_and_admits_a_boundary_past_it() {
+        const BASE: [(u64, [u8; 32]); 2] = [(24_846, [5; 32]), (46_080, [6; 32])];
+        const THROUGH_V1_7: [(u64, [u8; 32]); 4] =
+            with_v1_7_crossing(&BASE, Some(61_440), Some(([7; 32], [8; 32])));
+        const BOTH: [(u64, [u8; 32]); 6] =
+            with_v1_7_crossing(&THROUGH_V1_7, Some(67_680), Some(([9; 32], [10; 32])));
+        const UNDECLARED: [(u64, [u8; 32]); 4] = with_v1_7_crossing(&THROUGH_V1_7, Some(67_680), None);
+        assert_eq!(
+            BOTH,
+            [(24_846, [5; 32]), (46_080, [6; 32]), (61_439, [7; 32]), (61_440, [8; 32]), (67_679, [9; 32]), (67_680, [10; 32])]
+        );
+        assert_eq!(UNDECLARED, THROUGH_V1_7);
+        assert_eq!((hard_checkpoint_in(&BOTH, 67_679), hard_checkpoint_in(&BOTH, 67_680)), (Some([9; 32]), Some([10; 32])));
+        assert!(v1_7_crossing_pinned_in(&BOTH, Some(61_440)) && v1_7_crossing_pinned_in(&BOTH, Some(67_680)));
+        assert!(!v1_7_crossing_pinned_in(&UNDECLARED, Some(67_680)));
+        let tags = [(67_680, V1_7_2_COINBASE_TAG_MICRO)];
+        for boundary in [67_680, 67_686, u64::MAX] {
+            assert!(snapshot_boundary_crossings_pinned(boundary, &tags, &BOTH), "{boundary}");
+            assert!(!snapshot_boundary_crossings_pinned(boundary, &tags, &UNDECLARED), "{boundary}, undeclared");
+        }
+        assert!(snapshot_boundary_crossings_pinned(67_679, &tags, &UNDECLARED), "below J nothing is asked");
     }
 
     /// H-2: the test chain crossed v1.7 unpinned (one operator, every node redeployed, D78) and a private build
