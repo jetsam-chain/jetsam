@@ -72,7 +72,12 @@ resolver = "2"
 # rotated game implementation once, and every coinbase from 67680 carries the
 # 1.7.2 tag (ceiling - 172 uJTM), so a node left on an older release follows a
 # branch of its own instead of silently splitting the network later.
-version = "1.7.2"
+# 1.7.3 keeps the 1.7.2 consensus rules and activation heights, and pins
+# blocks 67679 and 67680 (the public network's v1.7.2 crossing) with the
+# seed headers they were read from: a node installed or re-synced from now
+# on can only follow the real chain, and a snapshot boundary at or above
+# 67680 installs again.
+version = "1.7.3"
 edition = "2021"
 license = "Apache-2.0"
 
