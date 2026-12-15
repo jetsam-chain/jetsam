@@ -472,6 +472,139 @@ pub fn records_of_this_bridge(records: Vec<FastPaid>, rules: &jetsam_chain::cons
     records.into_iter().filter(|r| rules.fast_record_under_this_bridge(r.height, r.n)).collect()
 }
 
+// ---------------------------------------------------------------------------
+// v1.7.4: the run of the bridge before the one in force (`--previous-bridge`)
+// ---------------------------------------------------------------------------
+
+/// v1.7.4: what a `--previous-bridge` run follows: the bridge before this build's last, kept for the fast lane and its
+/// contradictions below `lane.first_burn` and below N_G (the snapshot minter's `snapshotBurnIndex`), from `height`
+/// (R) on, where consensus reads that lane with the minter's proof. Below R the run before (v1.7.3) pays the old
+/// bridge, as before: this run sends no fast release there. It has no slow lane (from R on the slow lane is the new
+/// bridge's only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviousRun {
+    pub lane: jetsam_chain::consensus::destination::state::PreviousFastLane,
+    pub height: u64,
+}
+
+/// The previous run of this build's last bridge (`rules`: `effective_at(u64::MAX)`); an error when its rotation does
+/// not keep the bridge before it.
+pub fn previous_run_of(rules: &jetsam_chain::consensus::destination::state::DestinationRules) -> anyhow::Result<PreviousRun> {
+    let lane = rules
+        .previous_fast_lane()
+        .ok_or_else(|| anyhow!("this build's last bridge keeps no fast lane of the bridge before it (no snapshot minter): no previous bridge to run"))?;
+    let bridge = rules.bridge.expect("a previous lane has a bridge in force");
+    let height = rules
+        .base_return
+        .bridge_rotations
+        .iter()
+        .find(|r| r.bridge.address == bridge.address)
+        .expect("a previous lane has its rotation")
+        .height;
+    Ok(PreviousRun { lane, height })
+}
+
+/// The rules a previous run reads by: this build's last, the bridge the previous one (its statements, scans,
+/// captures, assemblies and records are that bridge's).
+pub fn previous_rules(
+    rules: &jetsam_chain::consensus::destination::state::DestinationRules,
+    run: &PreviousRun,
+) -> jetsam_chain::consensus::destination::state::DestinationRules {
+    jetsam_chain::consensus::destination::state::DestinationRules { bridge: Some(run.lane.bridge), ..*rules }
+}
+
+/// The slot of the minter a previous run captures: `snapshotBurnIndex`'s.
+pub fn minter_slots() -> Vec<[u8; 32]> {
+    vec![genesis_slot(jetsam_chain::consensus::destination::state::SNAPSHOT_BURN_INDEX_SLOT)]
+}
+
+/// N_G as a capture of the minter holds it (0: the snapshot not taken), read as consensus reads it (the low 8 bytes).
+pub fn snapshot_of(minter: &Capture) -> anyhow::Result<u64> {
+    let key = minter_slots()[0];
+    let slot = minter.storage.iter().find(|s| s.key == key).ok_or_else(|| anyhow!("the minter's capture holds no snapshotBurnIndex"))?;
+    Ok(u64::from_be_bytes(slot.value[24..32].try_into().expect("8 bytes")))
+}
+
+/// The burns a previous run may present under N_G `snapshot`: below the new bridge's first burn and, the snapshot
+/// taken, below N_G; each other one said (consensus refuses it: at or above N_G its holder holds the new wJTM — the
+/// snapshot minted it — and its JTM would be paid twice).
+pub fn previous_payable(burns: Vec<Burn>, run: &PreviousRun, snapshot: u64) -> (Vec<Burn>, Vec<String>) {
+    let mut lines = Vec::new();
+    let kept = burns
+        .into_iter()
+        .filter(|b| {
+            if b.n >= run.lane.first_burn {
+                lines.push(format!("ALERT FAST PREVIOUS burn {}: not the previous bridge's index (its last is {}): not presented", b.n, run.lane.first_burn - 1));
+                false
+            } else if snapshot != 0 && b.n >= snapshot {
+                lines.push(format!(
+                    "ALERT FAST SNAPSHOT burn {} of {} µJTM to 0x{}: at or above N_G {snapshot}, burnt after the snapshot: its holder holds the new wJTM; not presented (a person reads it: runbook)",
+                    b.n,
+                    b.amount,
+                    hex::encode(b.owner.0)
+                ));
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (kept, lines)
+}
+
+/// The account proof of a fast release of the previous bridge from R on: the bridge's (`account_proof`, as
+/// [`crate::fast_release::assemble_learned`] made it under `capture`), then the minter's account and its
+/// `snapshotBurnIndex`, from `minter`, a capture of the same Base block.
+pub fn with_minter_proof(account_proof: &[u8], capture: &Capture, minter: &Capture, run: &PreviousRun) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        minter.block == capture.block && minter.state_root == capture.state_root,
+        "the minter's capture is of another Base block ({} for {})",
+        minter.block,
+        capture.block
+    );
+    anyhow::ensure!(minter.address == run.lane.minter, "the capture is of another account than the minter");
+    let (account, genesis) = jetsam_chain::consensus::vault::decode_bridge_account_proof(account_proof)
+        .map_err(|e| anyhow!("the bridge's account proof: {e:?}"))?;
+    let key = minter_slots()[0];
+    let slot = minter.storage.iter().find(|s| s.key == key).ok_or_else(|| anyhow!("the minter's capture holds no snapshotBurnIndex"))?;
+    Ok(jetsam_chain::consensus::vault::encode_bridge_account_proof_with_snapshot(&account, &genesis, &minter.account_proof, &slot.proof))
+}
+
+/// One tick of the minter's captures: at each Base block `bridge_dir` holds a capture of and `minter_dir` not, the
+/// minter `minter` and its slot (from the first of `bases` that serves it); then the prune. The blocks captured, and
+/// those refused with why.
+pub fn capture_minter_tick(
+    bases: &[&dyn BaseRpc],
+    minter: &[u8; 20],
+    bridge_dir: &Path,
+    minter_dir: &Path,
+    now: u64,
+) -> anyhow::Result<PassReport> {
+    let mut report = PassReport::default();
+    let have = crate::base_capture::captured(minter_dir)?;
+    let missing: Vec<u64> = crate::base_capture::captured(bridge_dir)?.difference(&have).copied().collect();
+    for block in missing.iter().rev() {
+        let mut why = Vec::new();
+        let mut done = false;
+        for b in bases {
+            match crate::base_capture::capture_at(*b, minter, &minter_slots(), *block) {
+                Ok(capture) => {
+                    crate::base_capture::store(minter_dir, &capture)?;
+                    report.captured.push(*block);
+                    done = true;
+                    break;
+                }
+                Err(e) => why.push(format!("{e:#}")),
+            }
+        }
+        if !done {
+            report.refused.push((*block, why.join(" ; ")));
+        }
+    }
+    report.pruned = crate::base_capture::prune(minter_dir, now)?;
+    Ok(report)
+}
+
 /// FR-1, FR-5: the `n` each capture asks: every burn seen and every fast record watched, but those settled; M-8: nor
 /// those the slow lane paid (final).
 pub fn capture_ns(state: &RunState) -> Vec<u64> {
@@ -1445,7 +1578,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
              --node <url> --node-cookie <rpc.cookie> --state-dir <dir> --from-block <Base block of the bridge's deployment> \
              [--slow-release off|dry-run|send, dry-run] [--interval <s>, 60] [--once] [--gloas-epoch <e>] \
              [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050] \
-             [--alert-command <program> [--alert-arg <a>]…, required on the mainnet]"
+             [--alert-command <program> [--alert-arg <a>]…, required on the mainnet] [--previous-bridge]"
         )
     };
     // AN-1 (audit n°2): every source through `jg-relay`'s egress (the loopback directly, the rest through Tor), checked
@@ -1453,6 +1586,17 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let egress = crate::config::robot_egress(args, robot_sources(args, &["--l1", "--base", "--beacon", "--node"]))
         .map_err(|e| anyhow!("{e:#}: fast-run does not start"))?;
     let rules = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.effective_at(u64::MAX);
+    // v1.7.4: `--previous-bridge`: the bridge before this build's last, its fast lane and contradictions from R on
+    // ([`PreviousRun`]); every read of the run is then that bridge's
+    let previous = if args.iter().any(|a| a == "--previous-bridge") {
+        Some(previous_run_of(&rules).map_err(|e| anyhow!("{e:#}: fast-run does not start"))?)
+    } else {
+        None
+    };
+    let rules = match &previous {
+        Some(run) => previous_rules(&rules, run),
+        None => rules,
+    };
     // FR-9 (audit n°2): the L1's Gloas epoch, Sepolia's only on a build whose L1 is Sepolia
     let gloas = crate::light_feed::gloas_epoch_of(flag(args, "--gloas-epoch"), &rules.network)
         .map_err(|e| anyhow!("{e:#}: fast-run does not start"))?;
@@ -1482,6 +1626,11 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
             .transpose()?
             .unwrap_or_default(),
         ..crate::slow_release::SlowConfig::default()
+    };
+    // v1.7.4: the previous bridge has no slow lane from R on
+    let slow = match previous {
+        Some(_) => crate::slow_release::SlowConfig { mode: crate::slow_release::SlowMode::Off, ..slow },
+        None => slow,
     };
     let l1 = crate::l1::L1::via(&flag(args, "--l1").ok_or_else(usage)?, egress);
     let base_urls = flags(args, "--base");
@@ -1533,6 +1682,11 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let _lock = lock_fast_run_dir(&dir)?;
     let captures = dir.join("captures");
     std::fs::create_dir_all(&captures)?;
+    // v1.7.4: the minter's captures of a previous run, at the blocks of the bridge's
+    let minter_captures = dir.join("captures-minter");
+    if previous.is_some() {
+        std::fs::create_dir_all(&minter_captures)?;
+    }
     let state_file = dir.join("fast_run.json");
     let parents_file = dir.join("ancestors.json");
     let games_file = dir.join("games.json");
@@ -1565,12 +1719,21 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
         crate::fast::GameCache::new()
     });
     say(&format!(
-        "{}, bridge 0x{}, {} Base RPCs, state {}, parents of {} games known, captures every {CAPTURE_TICK_SECONDS} s, slow releases: {:?}",
+        "{}, bridge 0x{}{}, {} Base RPCs, state {}, parents of {} games known, captures every {CAPTURE_TICK_SECONDS} s, slow releases: {:?}",
         match &secret {
             Some(secret) => format!("relay key 0x{}", hex::encode(secret.sk_to_pk().compress())),
             None => "ALERT FAST the fast lane is off (--no-fast): no game is signed".into(),
         },
         hex::encode(bridge.address),
+        match &previous {
+            Some(run) => format!(
+                " (the previous bridge: its fast lane from height {} on, its burns below {}, the minter 0x{})",
+                run.height,
+                run.lane.first_burn,
+                hex::encode(run.lane.minter)
+            ),
+            None => String::new(),
+        },
         bases.len(),
         state_file.display(),
         parents.len(),
@@ -1634,6 +1797,17 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                     }
                 }
                 refusals.retain(|b, _| report.capture.refused.iter().any(|(r, _)| r == b));
+                // v1.7.4: the minter at each block of the bridge's captures
+                if let Some(run) = &previous {
+                    match capture_minter_tick(&ready, &run.lane.minter, &captures, &minter_captures, crate::now_unix()) {
+                        Ok(m) => {
+                            for (b, why) in &m.refused {
+                                say(&format!("ALERT FAST CAPTURE minter {b}: {why} (tried again every {CAPTURE_TICK_SECONDS} s)"));
+                            }
+                        }
+                        Err(e) => say(&format!("ALERT FAST CAPTURE minter tick: {e:#}")),
+                    }
+                }
             }
             Err(e) => {
                 failed_ticks += 1;
@@ -1763,6 +1937,38 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                         .filter(|b| fast_release_due(&s, b.n, now) != FastDue::Wait)
                         .collect()
                 };
+                // v1.7.4: a previous run presents nothing below R, and from R on only the burns below the new first
+                // burn and below N_G, read in the minter's capture of the same Base block
+                let mut minter = None;
+                let burns = match (&previous, burns.is_empty()) {
+                    (Some(run), false) => {
+                        let tip = node.get(|n| &n.client)?.client.call("getVaultState", json!([]))?["tip_height"]
+                            .as_u64()
+                            .ok_or_else(|| anyhow!("getVaultState: tip_height"))?;
+                        if tip.saturating_add(1) < run.height {
+                            say(&format!("game #{index}: {} burns of the previous bridge wait for height {} (the node's tip {tip})", burns.len(), run.height));
+                            Vec::new()
+                        } else {
+                            match crate::base_capture::load(&minter_captures, game.l2_block)? {
+                                None => {
+                                    say(&format!("ALERT FAST CAPTURE game #{index}: no capture of the minter at its Base block {}", game.l2_block));
+                                    Vec::new()
+                                }
+                                Some(m) => {
+                                    let (kept, lines) = previous_payable(burns, run, snapshot_of(&m)?);
+                                    for line in lines {
+                                        if alerted.insert(line.clone()) {
+                                            say(&line);
+                                        }
+                                    }
+                                    minter = Some(m);
+                                    kept
+                                }
+                            }
+                        }
+                    }
+                    _ => burns,
+                };
                 if !burns.is_empty() {
                     let node = node.get(|n| &n.client)?;
                     let proof = crate::fast_release::read_game_proof(&l1, &params, &game.game, l1_block.block_number)?;
@@ -1792,6 +1998,12 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                         let held: BTreeSet<u32> = fast_held_slots(&lock(&state), burn.n).into_iter().chain(taken_now.iter().copied()).chain(slow_held.iter().copied()).collect();
                         match crate::fast_release::assemble_learned(&finality, &proof, &capture, &burn, &attestation, &rules, &learned)
                             .map_err(|why| anyhow!("{why}"))
+                            .and_then(|mut objects| {
+                                if let (Some(run), Some(m)) = (&previous, &minter) {
+                                    objects.account_proof = with_minter_proof(&objects.account_proof, &capture, m, run)?;
+                                }
+                                Ok(objects)
+                            })
                             .and_then(|objects| crate::fast_release::release_with_free(&node.client, &rules, &objects, &burn, None, &held))
                         {
                             Ok(summary) => {
@@ -1843,7 +2055,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
         let unsettled: Vec<FastPaid> = {
             let mut s = lock(&state);
             let mut lines = record_alerts(&records, &s.burns);
-            lines.extend(burn_gaps(&s.burns, rules.first_burn()).into_iter().map(|n| format!("ALERT FAST BURN_GAP n {n}: never seen burnt while a later burn was (a log endpoint behind its head?)")));
+            lines.extend(burn_gaps(&s.burns, if previous.is_some() { 0 } else { rules.first_burn() }).into_iter().map(|n| format!("ALERT FAST BURN_GAP n {n}: never seen burnt while a later burn was (a log endpoint behind its head?)")));
             for line in lines {
                 if alerted.insert(line.clone()) {
                     say(&line);

@@ -1824,3 +1824,150 @@ mod game_code {
         assert!(learned_game_impls_of(&json!({"learned_game_impls": ["0x12"]})).is_err());
     }
 }
+
+// ---------------------------------------------------------------------------
+// v1.7.4: the run of the previous bridge (`--previous-bridge`)
+// ---------------------------------------------------------------------------
+
+mod previous_bridge {
+    use super::*;
+    use jetsam_chain::consensus::destination::state::{BaseReturnRules, BridgeRotation, DestinationRules, PreviousFastLane, SNAPSHOT_BURN_INDEX_SLOT};
+    use jetsam_chain::consensus::vault::decode_bridge_account_proof_with_snapshot;
+
+    const MINTER: [u8; 20] = [0x5d; 20];
+    const R: u64 = 73_920;
+    const FIRST: u64 = 1_000_000;
+
+    fn old() -> L1BridgeParams {
+        L1BridgeParams { address: [0x52; 20], code_hash: [1; 32], withdrawals_slot: 9, genesis_id_slot: 13, genesis_id: [2; 32] }
+    }
+
+    /// This build's rules with the new bridge from R on; `minter`: the rotation keeps the old bridge's fast lane.
+    fn build(minter: Option<[u8; 20]>) -> DestinationRules {
+        let new = L1BridgeParams { address: [0x2b; 20], ..old() };
+        let mut d = DestinationRules::CONSENSUS;
+        d.base_return.activation_height = Some(8_982);
+        d.base_return.bridge = Some(old());
+        let table: &'static [BridgeRotation] = Box::leak(Box::new([BridgeRotation {
+            height: R,
+            bridge: new,
+            first_burn: FIRST,
+            outstanding_ceil: Some(jetsam_chain::consensus::vault::VAULT_OUTSTANDING_CEIL_MICRO),
+            snapshot_minter: minter,
+        }]));
+        DestinationRules { base_return: BaseReturnRules { bridge_rotations: table, ..d.base_return }, ..d }.effective_at(u64::MAX)
+    }
+
+    fn run() -> PreviousRun {
+        previous_run_of(&build(Some(MINTER))).expect("a previous lane")
+    }
+
+    fn minter_capture(block: u64, state_root: [u8; 32], n_g: Option<u64>) -> Capture {
+        let mut value = [0u8; 32];
+        if let Some(n) = n_g {
+            value[20..24].copy_from_slice(&7u32.to_be_bytes()); // snapshotHolderCount shares the word
+            value[24..].copy_from_slice(&n.to_be_bytes());
+        }
+        Capture {
+            block,
+            block_hash: [0xb1; 32],
+            state_root,
+            withdrawals_root: [0x4d; 32],
+            timestamp: 0,
+            address: MINTER,
+            account_proof: vec![vec![0xa0, 1], vec![0xa0, 2]],
+            storage: vec![crate::base_capture::CapturedSlot { key: genesis_slot(SNAPSHOT_BURN_INDEX_SLOT), value, proof: vec![vec![0xc0, 3]] }],
+        }
+    }
+
+    fn burn(n: u64) -> Burn {
+        Burn { n, owner: Address([0xa1; 32]), amount: 5_000_000 }
+    }
+
+    #[test]
+    fn the_previous_run_follows_the_old_bridge_from_r_with_the_minter() {
+        let r = run();
+        assert_eq!(r, PreviousRun { lane: PreviousFastLane { bridge: old(), minter: MINTER, first_burn: FIRST }, height: R });
+        let rules = previous_rules(&build(Some(MINTER)), &r);
+        assert_eq!(rules.bridge, Some(old()));
+        // its records: the old bridge's (paid below R, or from R on below the new first burn)
+        let paid = |n: u64, height: u64| FastPaid { n, owner: Address([0xa1; 32]), amount: 5_000_000, l2_block: B, height, contradicted: false };
+        let records = vec![paid(1, R - 5), paid(2, R), paid(3, R + 400), paid(FIRST, R + 401)];
+        assert_eq!(records_of_this_bridge(records.clone(), &rules), records[..3].to_vec());
+        assert_eq!(records_of_this_bridge(records.clone(), &build(Some(MINTER))), vec![paid(FIRST, R + 401)]);
+        // a rotation that does not keep the old lane (BRIDGE2): no previous run, fast-run does not start
+        assert!(previous_run_of(&build(None)).is_err());
+    }
+
+    /// Test (iii): at or above N_G a burn is never presented, and said; N_G = 0 (no snapshot) bounds nothing.
+    #[test]
+    fn the_previous_run_presents_only_the_burns_below_n_g_and_says_the_others() {
+        let r = run();
+        let all = vec![burn(1), burn(2), burn(3), burn(4)];
+        let (kept, lines) = previous_payable(all.clone(), &r, 0);
+        assert_eq!((kept, lines.len()), (all.clone(), 0));
+        let (kept, lines) = previous_payable(all.clone(), &r, 3);
+        assert_eq!(kept, vec![burn(1), burn(2)]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("ALERT FAST SNAPSHOT burn 3 ") && lines[0].contains("N_G 3"), "{}", lines[0]);
+        assert!(lines[1].starts_with("ALERT FAST SNAPSHOT burn 4 "));
+        let (kept, lines) = previous_payable(vec![burn(FIRST - 1), burn(FIRST)], &r, 0);
+        assert_eq!(kept, vec![burn(FIRST - 1)]);
+        assert!(lines[0].starts_with(&format!("ALERT FAST PREVIOUS burn {FIRST}: ")));
+    }
+
+    #[test]
+    fn n_g_is_the_low_eight_bytes_of_the_minters_slot() {
+        assert_eq!(snapshot_of(&minter_capture(B, [9; 32], None)).unwrap(), 0);
+        assert_eq!(snapshot_of(&minter_capture(B, [9; 32], Some(3))).unwrap(), 3);
+        assert_eq!(snapshot_of(&minter_capture(B, [9; 32], Some(u64::MAX))).unwrap(), u64::MAX);
+        let mut none = minter_capture(B, [9; 32], Some(3));
+        none.storage.clear();
+        assert!(snapshot_of(&none).is_err());
+    }
+
+    /// The fast release's account proof from R on: the bridge's two lists, then the minter's account and slot, of the
+    /// same Base block; another block, root or account is refused.
+    #[test]
+    fn the_minters_proof_follows_the_bridges_of_the_same_block() {
+        let w = world();
+        let r = run();
+        let capture = captured(&w);
+        let plain = jetsam_chain::consensus::vault::encode_bridge_account_proof(&w.account, &w.genesis);
+        let m = minter_capture(B, capture.state_root, Some(3));
+        let extended = with_minter_proof(&plain, &capture, &m, &r).expect("extended");
+        let (account, genesis, minter, slot) = decode_bridge_account_proof_with_snapshot(&extended).expect("four lists");
+        assert_eq!((account, genesis), (w.account.clone(), w.genesis.clone()));
+        assert_eq!(minter, m.account_proof);
+        assert_eq!(slot, m.storage[0].proof);
+        assert!(with_minter_proof(&plain, &capture, &minter_capture(B + 1, capture.state_root, Some(3)), &r).is_err());
+        assert!(with_minter_proof(&plain, &capture, &minter_capture(B, [0x77; 32], Some(3)), &r).is_err());
+        let stranger = Capture { address: [0x6e; 20], ..m.clone() };
+        assert!(with_minter_proof(&plain, &capture, &stranger, &r).is_err());
+        let mut empty = m;
+        empty.storage.clear();
+        assert!(with_minter_proof(&plain, &capture, &empty, &r).is_err());
+    }
+
+    /// The minter is captured at each block the bridge's captures hold and its own do not, newest first; a block the
+    /// RPC does not serve is refused with why and asked again at the next tick.
+    #[test]
+    fn the_minter_is_captured_at_the_blocks_of_the_bridges_captures() {
+        let w = world();
+        let dir = tempfile::tempdir().unwrap();
+        let (bridge_dir, minter_dir) = (dir.path().join("captures"), dir.path().join("captures-minter"));
+        std::fs::create_dir_all(&bridge_dir).unwrap();
+        std::fs::create_dir_all(&minter_dir).unwrap();
+        crate::base_capture::store(&bridge_dir, &Capture { timestamp: T, ..captured(&w) }).unwrap();
+        crate::base_capture::store(&bridge_dir, &Capture { block: B - 6_000, timestamp: T, ..captured(&w) }).unwrap();
+        let base = BaseMock { w: world(), fresh: Cell::new(false), proofs_asked: Cell::new(0) };
+        let report = capture_minter_tick(&[&base], &MINTER, &bridge_dir, &minter_dir, T).unwrap();
+        assert!(report.captured.is_empty());
+        assert_eq!(report.refused.iter().map(|(b, _)| *b).collect::<Vec<_>>(), vec![B, B - 6_000]);
+        assert!(report.refused[0].1.contains("block not served"));
+        // a block the minter's captures hold is not asked again
+        crate::base_capture::store(&minter_dir, &minter_capture(B, w.preimage.state_root, Some(3))).unwrap();
+        let report = capture_minter_tick(&[&base], &MINTER, &bridge_dir, &minter_dir, T).unwrap();
+        assert_eq!(report.refused.iter().map(|(b, _)| *b).collect::<Vec<_>>(), vec![B - 6_000]);
+    }
+}
