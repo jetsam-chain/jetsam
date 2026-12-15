@@ -1,0 +1,301 @@
+use super::*;
+use crate::checkpoint::Deposit;
+use crate::fill::FoundDeposit;
+use crate::relayer::{deposits_upto, honest};
+use crate::testkit;
+
+/// The bridge genesis's locked height of these tests.
+const GL: u64 = 10;
+
+fn rep(b: u8) -> [u8; 32] {
+    [b; 32]
+}
+
+fn w(x: u64) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    o[24..].copy_from_slice(&x.to_be_bytes());
+    o
+}
+
+/// checkpoint_tests.rs's vector checkpoint (its id 2df73af4…, pinned there).
+fn vector_checkpoint() -> Checkpoint {
+    Checkpoint {
+        height: 130,
+        cum_work: w(0x1234),
+        headers_digest: rep(0x11),
+        deposit_root: rep(0x22),
+        deposit_count: 3,
+        anchor_root: rep(0x33),
+        locked_height: 122,
+        tip_block_id: rep(0x44),
+        locked_block_id: rep(0x55),
+        locked_cum_work: w(0x1200),
+    }
+}
+
+/// Values computed on 2026-12-15 with `cast abi-encode` / `cast keccak` (foundry), independently of this
+/// crate: domain "Jetsam Bridge" "3", chain 8453, bridge 0x7777…77; parent 0x6666…66.
+#[test]
+fn the_digest_matches_the_contract_encoding() {
+    let bridge = [0x77u8; 20];
+    assert_eq!(hex::encode(domain_separator(8453, &bridge)), "e9f51292e950c84175b3e2e5a11a15ac8a2f91721848851dd77bcfb2db613936");
+    assert_eq!(
+        hex::encode(digest(8453, &bridge, &rep(0x66), &vector_checkpoint())),
+        "cf04faba03a392da5735fae0d1025bb517c6984f03acb092459381052dddf706"
+    );
+}
+
+#[test]
+fn the_digest_binds_the_chain_the_bridge_the_parent_and_the_checkpoint() {
+    let (b, p, cp) = ([0x77u8; 20], rep(0x66), vector_checkpoint());
+    let d = digest(8453, &b, &p, &cp);
+    assert_ne!(d, digest(84532, &b, &p, &cp));
+    assert_ne!(d, digest(8453, &[0x78; 20], &p, &cp));
+    assert_ne!(d, digest(8453, &b, &rep(0x67), &cp));
+    let mut other = cp;
+    other.deposit_count += 1;
+    assert_ne!(d, digest(8453, &b, &p, &other));
+}
+
+#[test]
+fn a_signature_recovers_to_its_key_with_v_27_or_28_and_a_low_s() {
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let d = digest(8453, &[0x77; 20], &rep(0x66), &vector_checkpoint());
+    let sig = sign(&key, &d);
+    assert!(sig[64] == 27 || sig[64] == 28);
+    // low s: s <= n / 2
+    let half_n = hex::decode("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0").unwrap();
+    assert!(sig[32..64] <= half_n[..]);
+    assert_eq!(signer_of(&d, &sig).unwrap(), key.address());
+    let mut bad = sig;
+    bad[64] = 29;
+    assert!(signer_of(&d, &bad).is_err());
+}
+
+// ---------------------------------------------------------------- verdict
+
+fn dep(h: u64, r: u8, amount: u64, c: &Chain) -> FoundDeposit {
+    let mut txid = [r; 32];
+    txid[..8].copy_from_slice(&h.to_be_bytes());
+    FoundDeposit { height: h, group: 0, block_id: c.id_at(h).unwrap(), txid, recipient: [r; 20], amount, block_ts: 0 }
+}
+
+/// A chain of 60 blocks; every body of ]GL ; 60] read; deposits at 15 (two), 22 and 40.
+fn setup() -> (Chain, BTreeMap<u64, Body>) {
+    let c = testkit::chain(60, 1);
+    let mut index = BTreeMap::new();
+    for h in GL + 1..=60 {
+        let deposits = match h {
+            15 => vec![dep(15, 1, 5_000_000, &c), dep(15, 2, 7_000_000, &c)],
+            22 => vec![dep(22, 3, 1_000_000, &c)],
+            40 => vec![dep(40, 4, 9_000_000, &c)],
+            _ => vec![],
+        };
+        index.insert(h, Body::Read { block_id: c.id_at(h).unwrap(), deposits });
+    }
+    (c, index)
+}
+
+fn found(index: &BTreeMap<u64, Body>) -> BTreeMap<u64, Vec<FoundDeposit>> {
+    index
+        .iter()
+        .filter_map(|(h, b)| match b {
+            Body::Read { deposits, .. } if !deposits.is_empty() => Some((*h, deposits.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The relayer's own honest checkpoint of tip `t` (every deposit of ]GL ; L]).
+fn honest_at(c: &Chain, index: &BTreeMap<u64, Body>, t: u64) -> Checkpoint {
+    let l = c.locked_height(t).unwrap();
+    let deps: Vec<Deposit> = deposits_upto(&found(index), GL, l);
+    honest(c, GL, t, &deps).unwrap()
+}
+
+#[test]
+fn the_relayers_honest_checkpoint_is_signed() {
+    let (c, index) = setup();
+    for t in [30, 48, 60] {
+        let cp = honest_at(&c, &index, t);
+        assert_eq!(verdict(&c, &index, GL, &cp, &[]), Ok(()), "tip {t}");
+    }
+    assert!(honest_at(&c, &index, 60).deposit_count == 4);
+}
+
+#[test]
+fn each_field_of_the_checkpoint_is_checked() {
+    let (c, index) = setup();
+    let good = honest_at(&c, &index, 60);
+    let cases: [(&str, fn(&mut Checkpoint)); 9] = [
+        ("tipBlockId", |x| x.tip_block_id = [9; 32]),
+        ("lockedBlockId", |x| x.locked_block_id = [9; 32]),
+        ("cumWork", |x| x.cum_work[31] ^= 1),
+        ("lockedCumWork", |x| x.locked_cum_work[31] ^= 1),
+        ("headersDigest", |x| x.headers_digest = [9; 32]),
+        ("anchorRoot", |x| x.anchor_root = [9; 32]),
+        ("depositCount", |x| x.deposit_count += 1),
+        ("depositRoot", |x| x.deposit_root = [9; 32]),
+        ("lockedHeight", |x| x.locked_height -= 1),
+    ];
+    for (field, f) in cases {
+        let mut cp = good;
+        f(&mut cp);
+        assert_eq!(verdict(&c, &index, GL, &cp, &[]), Err(Refusal::Mismatch(field)), "{field}");
+    }
+}
+
+/// A checkpoint of another branch (same heights, other blocks) is never signed, even with more work.
+#[test]
+fn another_branchs_checkpoint_is_refused() {
+    let (c, index) = setup();
+    let mut fork = c.clone();
+    fork.truncate_above(45);
+    testkit::extend(&mut fork, 15, 9, 19);
+    let mut findex = index.clone();
+    for h in 46..=60 {
+        findex.insert(h, Body::Read { block_id: fork.id_at(h).unwrap(), deposits: vec![] });
+    }
+    let theirs = honest_at(&fork, &findex, 60);
+    assert_eq!(verdict(&c, &index, GL, &theirs, &[]), Err(Refusal::Mismatch("tipBlockId")));
+}
+
+#[test]
+fn a_tip_above_this_nodes_chain_waits() {
+    let (c, index) = setup();
+    let mut ahead = c.clone();
+    testkit::extend(&mut ahead, 5, 1, 20);
+    let cp = honest_at(&ahead, &index, 65);
+    assert!(matches!(verdict(&c, &index, GL, &cp, &[]), Err(Refusal::NotReady(_))));
+}
+
+#[test]
+fn an_unread_missing_or_foreign_body_waits() {
+    let (c, mut index) = setup();
+    let cp = honest_at(&c, &index, 60);
+    let saved = index.remove(&33).unwrap();
+    assert!(matches!(verdict(&c, &index, GL, &cp, &[]), Err(Refusal::NotReady(_))), "unread");
+    index.insert(33, Body::Missing { block_id: c.id_at(33).unwrap(), reason: "not served".into() });
+    assert!(matches!(verdict(&c, &index, GL, &cp, &[]), Err(Refusal::NotReady(_))), "missing");
+    index.insert(33, Body::Read { block_id: [0xee; 32], deposits: vec![] });
+    assert!(matches!(verdict(&c, &index, GL, &cp, &[]), Err(Refusal::NotReady(_))), "another block's body");
+    index.insert(33, saved);
+    assert_eq!(verdict(&c, &index, GL, &cp, &[]), Ok(()));
+    // a body above L is not needed
+    index.remove(&60);
+    assert_eq!(verdict(&c, &index, GL, &cp, &[]), Ok(()));
+}
+
+/// A block an operator acknowledged as unknown (D41) counts as read with no deposit, as for the relayer.
+#[test]
+fn an_acknowledged_body_counts_as_read() {
+    let (c, mut index) = setup();
+    index.insert(33, Body::Acknowledged { block_id: c.id_at(33).unwrap(), reason: "operator".into() });
+    let cp = honest_at(&c, &index, 60);
+    assert_eq!(verdict(&c, &index, GL, &cp, &[]), Ok(()));
+}
+
+/// C1: a point that leaves out deposit blocks (its proof lists the others) is signed with the same omitted
+/// heights; without them its root is not this signer's.
+#[test]
+fn omitted_deposit_blocks_are_honoured_and_bounded() {
+    let (c, index) = setup();
+    let l = c.locked_height(60).unwrap();
+    let (deps, _) = tree_of(&found(&index), GL, l, &[22]);
+    let cp = honest(&c, GL, 60, &deps).unwrap();
+    assert_eq!(cp.deposit_count, 3);
+    assert_eq!(verdict(&c, &index, GL, &cp, &[22]), Ok(()));
+    assert_eq!(verdict(&c, &index, GL, &cp, &[]), Err(Refusal::Mismatch("depositCount")));
+    // an omitted body need not be read
+    let mut idx = index.clone();
+    idx.remove(&22);
+    assert_eq!(verdict(&c, &idx, GL, &cp, &[22]), Ok(()));
+    // omitted heights outside ]GL ; L] are refused
+    assert_eq!(verdict(&c, &index, GL, &cp, &[22, GL]), Err(Refusal::Mismatch("omitted")));
+    assert_eq!(verdict(&c, &index, GL, &cp, &[22, l + 1]), Err(Refusal::Mismatch("omitted")));
+}
+
+#[test]
+fn a_checkpoint_locked_at_or_below_the_genesis_is_refused() {
+    let (c, index) = setup();
+    let mut cp = honest_at(&c, &index, 60);
+    cp.locked_height = GL;
+    assert_eq!(verdict(&c, &index, GL, &cp, &[]), Err(Refusal::Mismatch("lockedHeight")));
+}
+
+// ---------------------------------------------------------------- the service
+
+const BRIDGE: [u8; 20] = [0x77; 20];
+
+fn request(cp: Checkpoint) -> Request {
+    Request { bridge: format!("0x{}", hex::encode(BRIDGE)), chain_id: 8453, parent: rep(0x66), checkpoint: cp, omitted: vec![] }
+}
+
+#[test]
+fn the_service_signs_its_chains_checkpoint_with_its_own_bridge_and_chain_id() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp));
+    assert_eq!(r.refusal, None);
+    assert_eq!(r.signer, Some(format!("0x{}", hex::encode(key.address()))));
+    let sig: [u8; 65] = hex::decode(r.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
+    assert_eq!(signer_of(&digest(8453, &BRIDGE, &rep(0x66), &cp), &sig).unwrap(), key.address());
+}
+
+#[test]
+fn the_service_refuses_another_bridge_another_chain_no_genesis_or_a_chain_still_read() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    let mut other = request(cp);
+    other.bridge = format!("0x{}", hex::encode([0x78u8; 20]));
+    assert!(answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &other).refusal.unwrap().starts_with("MISMATCH"));
+    let mut chain = request(cp);
+    chain.chain_id = 84532;
+    assert!(answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &chain).refusal.unwrap().starts_with("MISMATCH"));
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, None, true, &request(cp));
+    assert!(r.refusal.unwrap().starts_with("NOT_READY") && r.signature.is_none());
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, &request(cp));
+    assert!(r.refusal.unwrap().starts_with("NOT_READY") && r.signature.is_none());
+    let mut bad = cp;
+    bad.deposit_root = [9; 32];
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(bad));
+    assert_eq!(r.refusal.as_deref(), Some("MISMATCH depositRoot"));
+    assert!(r.signature.is_none());
+}
+
+#[test]
+fn a_request_round_trips_through_json() {
+    let (c, index) = setup();
+    let mut req = request(honest_at(&c, &index, 60));
+    req.omitted = vec![22];
+    let text = serde_json::to_string(&req).unwrap();
+    assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), req);
+    assert!(serde_json::from_str::<Request>(&text.replacen('{', "{\"sign_anything\":true,", 1)).is_err(), "unknown fields refused");
+}
+
+fn post(body: &str) -> Vec<u8> {
+    format!("POST /cosign HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+#[test]
+fn the_http_reader_takes_one_bounded_post_cosign() {
+    let body = read_request(&mut std::io::Cursor::new(post("{\"a\":1}"))).unwrap();
+    assert_eq!(body, b"{\"a\":1}");
+    let get = b"GET /cosign HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    assert!(read_request(&mut std::io::Cursor::new(get)).is_err(), "only POST");
+    let other = b"POST /admin HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+    assert!(read_request(&mut std::io::Cursor::new(other)).is_err(), "only /cosign");
+    let no_len = b"POST /cosign HTTP/1.1\r\n\r\n".to_vec();
+    assert!(read_request(&mut std::io::Cursor::new(no_len)).is_err(), "no Content-Length");
+    let huge = format!("POST /cosign HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_REQUEST_BYTES + 1).into_bytes();
+    assert!(read_request(&mut std::io::Cursor::new(huge)).is_err(), "a body too long");
+    let mut endless = b"POST /cosign HTTP/1.1\r\n".to_vec();
+    endless.extend(std::iter::repeat_n(b'x', 9 * 1024));
+    assert!(read_request(&mut std::io::Cursor::new(endless)).is_err(), "headers too long");
+    let short = b"POST /cosign HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}".to_vec();
+    assert!(read_request(&mut std::io::Cursor::new(short)).is_err(), "a body cut short");
+    let resp = String::from_utf8(http_response(200, "{}")).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.ends_with("\r\n\r\n{}") && resp.contains("Content-Length: 2"));
+}

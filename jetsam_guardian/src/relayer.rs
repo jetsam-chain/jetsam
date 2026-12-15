@@ -1800,6 +1800,22 @@ impl Prover for MockProver {
     }
 }
 
+/// v1.7.4: a co-signer's prover (`[prover] mode = "none"`, `[cosign] only = true`): it proves nothing; every proof
+/// is refused (a co-signer never submits a point nor claims).
+pub struct NoProver;
+
+impl Prover for NoProver {
+    fn prove(&self, _: &ProofRequest) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("[prover] mode = \"none\": a co-signer proves nothing")
+    }
+    fn prove_claim(&self, _: &ClaimRequest) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("[prover] mode = \"none\": a co-signer proves nothing")
+    }
+    fn name(&self) -> String {
+        "none (cosign_only)".into()
+    }
+}
+
 /// A-7 (audit 2026-11-10): the domain of the digest the test bridge's verifier (`Sp1RelaySignedTestVerifier.DOMAIN`)
 /// checks: keccak256("jetsam-bridge/v3 TEST verifier: relay-signed proofs").
 pub const SIGNED_TEST_DOMAIN: [u8; 32] = [
@@ -2110,6 +2126,31 @@ pub struct RelayConfig {
     /// the relayer's alerts (never through a shell, bounded); required on the mainnet, none by default elsewhere.
     #[serde(default)]
     pub alert_command: Vec<String>,
+    /// v1.7.4 (Q-1..Q-3): this relayer only co-signs the checkpoints of the bridge's other relayers (`[cosign]
+    /// only = true`), against its own node; absent: a relayer as before.
+    #[serde(default)]
+    pub cosign: Option<CosignConfig>,
+}
+
+/// `[cosign]` of `relay.toml` (v1.7.4): a co-signer reads its own node and the bridge, answers `POST /cosign`
+/// on a loopback address (reached through its seed's onion service) and sends nothing to the L1.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CosignConfig {
+    /// Must be true: a relayer that submits is configured without `[cosign]`.
+    pub only: bool,
+    /// The listener, a loopback `ip:port`.
+    pub listen: String,
+    /// The co-signer's key (`HotKey::load`: 0600 or 0400, created on this machine): one of the bridge's five
+    /// signers; it signs EIP-712 digests only, never a transaction.
+    pub key_file: PathBuf,
+}
+
+/// A loopback node URL (`http://127.0.0.1:…`, `http://localhost:…`, `http://[::1]:…`): a co-signer's own node.
+pub fn loopback_url(url: &str) -> bool {
+    let rest = url.strip_prefix("http://").unwrap_or("");
+    let host = if rest.starts_with('[') { rest.split(']').next().map(|h| &h[1..]).unwrap_or("") } else { rest.split([':', '/']).next().unwrap_or("") };
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 fn default_min_nodes() -> usize {
@@ -2136,7 +2177,15 @@ impl RelayConfig {
         let rehearsal = profile == crate::Profile::PrivateRehearsal;
         crate::relay::check_cadence(c.cadence_secs)?;
         let prove_ahead = c.prove_ahead();
-        anyhow::ensure!(c.min_nodes >= if rehearsal { 1 } else { 2 }, "min_nodes {} below the floor (2 off the rehearsal)", c.min_nodes);
+        if let Some(x) = &c.cosign {
+            c.check_cosign_only(x)?;
+        }
+        let cosign_only = c.cosign.is_some();
+        anyhow::ensure!(
+            c.min_nodes >= if rehearsal || cosign_only { 1 } else { 2 },
+            "min_nodes {} below the floor (2 off the rehearsal and off cosign_only)",
+            c.min_nodes
+        );
         anyhow::ensure!(c.nodes.len() >= c.min_nodes, "{} nodes configured, min_nodes = {}", c.nodes.len(), c.min_nodes);
         for (i, n) in c.nodes.iter().enumerate() {
             // F-6: the same loopback port twice is one node
@@ -2145,6 +2194,7 @@ impl RelayConfig {
         c.egress()?;
         match c.prover.mode.as_str() {
             "mock" => anyhow::ensure!(rehearsal, "[prover] mode = \"mock\" (simulated proofs) is refused on {profile}"),
+            "none" => anyhow::ensure!(cosign_only, "[prover] mode = \"none\" is for a co-signer only ([cosign] only = true)"),
             "command" => anyhow::ensure!(!c.prover.command.is_empty(), "[prover] command is empty"),
             "signed-test" => anyhow::ensure!(
                 profile == crate::Profile::PublicTestnet && c.l1_chain_id == SIGNED_TEST_L1_CHAIN_ID,
@@ -2154,7 +2204,7 @@ impl RelayConfig {
             "empty-test" => anyhow::bail!(
                 "[prover] mode = \"empty-test\" is refused (A-7: the test bridge takes no empty proof, only the relayer's signatures: mode = \"signed-test\")"
             ),
-            other => anyhow::bail!("[prover] mode = {other:?}: \"command\", \"signed-test\" or \"mock\""),
+            other => anyhow::bail!("[prover] mode = {other:?}: \"command\", \"signed-test\", \"mock\" or (a co-signer) \"none\""),
         }
         anyhow::ensure!(c.prover.native_check || rehearsal, "[prover] native_check = false is refused on {profile}");
         // the point lands before W_STALL: started `ahead` before it is due, proven within the timeout
@@ -2209,6 +2259,33 @@ impl RelayConfig {
             }
         }
         Ok(c)
+    }
+
+    /// v1.7.4: a co-signer has no way to the L1 but reads, and only its own node: no `[signer]` (no Base key, no
+    /// endpoint account), no `from_address`, `[prover] mode = "none"` and no claim prover, no standby, exactly one node
+    /// on a loopback URL, a loopback listener. `[cosign]` with `only = false` is refused (remove it).
+    fn check_cosign_only(&self, x: &CosignConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(x.only, "[cosign] only = false: a relayer that submits has no [cosign] section (remove it)");
+        let no = |what: &str| anyhow::anyhow!("cosign_only: {what} is refused (a co-signer has no way to the L1 but reads)");
+        if self.signer != crate::l1tx::SignerConfig::default() {
+            return Err(no("a [signer] section (a Base key or an endpoint account)"));
+        }
+        if self.from_address.is_some() {
+            return Err(no("from_address"));
+        }
+        if self.prover.mode != "none" || !self.prover.claim_command.is_empty() {
+            return Err(no("a prover ([prover] mode must be \"none\", no claim_command)"));
+        }
+        if self.standby_after_secs.is_some() {
+            return Err(no("standby_after_secs"));
+        }
+        anyhow::ensure!(
+            self.nodes.len() == 1 && loopback_url(&self.nodes[0].rpc),
+            "cosign_only: exactly one node, this machine's own (a loopback URL): a co-signer vouches for its own node only"
+        );
+        let addr: std::net::SocketAddr = x.listen.parse().map_err(|e| anyhow::anyhow!("[cosign] listen {:?}: {e}", x.listen))?;
+        anyhow::ensure!(addr.ip().is_loopback(), "[cosign] listen {}: a loopback address only (the onion service reaches it)", x.listen);
+        Ok(())
     }
 
     /// R3-5: [`deposit_blocks_bound`] of this relayer's signer (without `[signer]`, the rehearsal's endpoint

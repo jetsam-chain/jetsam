@@ -285,7 +285,7 @@ fn e9_the_signer_carries_its_daily_gas_budget() {
     assert_eq!(with.daily_gas_budget, Some(30_000_000));
     match with.open(crate::Profile::Mainnet, 1, None, dir.path()).unwrap() {
         L1Tx::Local(s) => assert_eq!(s.gas_budget, Some(30_000_000)),
-        L1Tx::Endpoint { .. } => panic!("a local signer"),
+        L1Tx::Endpoint { .. } | L1Tx::None => panic!("a local signer"),
     }
 }
 
@@ -464,4 +464,14 @@ fn m5_a_send_within_a_share_of_the_budget_is_refused_above_it() {
     assert!(e.contains(GAS_BUDGET_ALERT), "50 000 + 26 250 > 67 000: {e}");
     let e = format!("{:#}", s.send(&l1, "0x1111111111111111111111111111111111111111", &[], "claimDeposit").unwrap_err());
     assert!(!e.contains(GAS_BUDGET_ALERT) && e.contains("past the budget"), "50 000 + 26 250 ≤ 100 000: admitted ({e})");
+}
+
+/// v1.7.4: the co-signer's "signer" has no sending path: every send is refused before any request is made.
+#[test]
+fn the_cosigners_l1tx_never_sends() {
+    let l1 = crate::l1::L1::new("http://127.0.0.1:1");
+    let e = L1Tx::None.send(&l1, "0x1111111111111111111111111111111111111111", &[1, 2, 3], "submitCheckpoint").unwrap_err();
+    assert!(e.to_string().contains("no sending path"));
+    assert!(matches!(L1Tx::None.recover(&l1).unwrap(), Recovered::Nothing));
+    assert_eq!(L1Tx::None.pending_label(), None);
 }

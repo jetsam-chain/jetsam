@@ -57,9 +57,9 @@ use jetsam_guardian::l1::{self, L1};
 use jetsam_guardian::l1tx::{L1Tx, Recovered};
 use jetsam_guardian::observer::NodeSource;
 use jetsam_guardian::relay::checkpoint_due;
-use jetsam_guardian::relayer::{self, Archive, CommandProver, Known, MockProver, NoSubmission, ProofRequest, Prover, RelayConfig};
+use jetsam_guardian::relayer::{self, Archive, CommandProver, Known, MockProver, NoProver, NoSubmission, ProofRequest, Prover, RelayConfig};
 use jetsam_guardian::rpc::NodeClient;
-use jetsam_guardian::{now_unix, parse32, u256};
+use jetsam_guardian::{cosign, now_unix, parse32, u256};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -191,7 +191,26 @@ struct Relay {
     catch_up: bool,
     /// M-13: the tip id and host time of the chain last kept in `<state_dir>/chain.bin`.
     chain_kept: ([u8; 32], u64),
+    /// v1.7.4: `[cosign] only = true`: this process only co-signs (no step sends anything).
+    cosign: Option<CosignService>,
 }
+
+/// v1.7.4: the co-signer's service: its key (one of the bridge's five signers, EIP-712 digests only), its loopback
+/// listener, what it read at its last step.
+struct CosignService {
+    key: jetsam_guardian::l1tx::HotKey,
+    listener: std::net::TcpListener,
+    chain_id: u64,
+    bridge: [u8; 20],
+    /// The bridge genesis's locked height (`anchorBase() − 1`), None before the genesis.
+    gl: Option<u64>,
+    /// Requests answered in the current minute (host clock), and that minute.
+    served: (u64, u32),
+}
+
+/// v1.7.4: at most this many requests a minute are answered (the others are closed unanswered): a collector asks
+/// once per point and per round.
+const COSIGN_PER_MINUTE: u32 = 30;
 
 /// M-13: the chain is kept at most this often (and at the stop).
 const KEEP_CHAIN_EVERY_SECS: u64 = 600;
@@ -1108,6 +1127,68 @@ impl Relay {
         Ok(())
     }
 
+    /// v1.7.4: a co-signer's step: its chain and bodies read from its own node (the relayer's rules: GU-3, E-5,
+    /// RELFIX2), the bridge genesis's locked height read; nothing learned, finalized, claimed or sent.
+    fn cosign_step(&mut self) -> anyhow::Result<()> {
+        let caught_up = self.sync()?;
+        self.read_bodies();
+        self.caught_up = caught_up;
+        let genesis = word(&self.view("genesisId()", &[])?, 0);
+        let gl = if genesis == [0u8; 32] { None } else { Some(word_u64(&self.view("anchorBase()", &[])?, 0) - 1) };
+        if let Some(c) = self.cosign.as_mut() {
+            c.gl = gl;
+        }
+        Ok(())
+    }
+
+    /// v1.7.4: answer the requests waiting on the co-signer's listener (non-blocking; at most
+    /// [`COSIGN_PER_MINUTE`] a minute, each read within 5 s and bounded, `cosign::read_request`).
+    fn serve_cosign(&mut self) {
+        let Some(c) = self.cosign.as_mut() else { return };
+        loop {
+            let (mut conn, _) = match c.listener.accept() {
+                Ok(x) => x,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    log(&format!("cosign: accept: {e}"));
+                    return;
+                }
+            };
+            let minute = now_unix() / 60;
+            if c.served.0 != minute {
+                c.served = (minute, 0);
+            }
+            if c.served.1 >= COSIGN_PER_MINUTE {
+                log("cosign: request closed unanswered (rate limit)");
+                continue;
+            }
+            c.served.1 += 1;
+            let _ = conn.set_nonblocking(false);
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+            let (status, body) = match cosign::read_request(&mut conn)
+                .and_then(|b| serde_json::from_slice::<cosign::Request>(&b).map_err(anyhow::Error::from))
+            {
+                Ok(req) => {
+                    let r = cosign::answer(&c.key, c.chain_id, &c.bridge, &self.chain, &self.archive.index, c.gl, self.caught_up, &req);
+                    log(&format!(
+                        "cosign: checkpoint {} (T {}, L {}): {}",
+                        hex::encode(req.checkpoint.id()),
+                        req.checkpoint.height,
+                        req.checkpoint.locked_height,
+                        r.refusal.as_deref().unwrap_or("SIGNED")
+                    ));
+                    (200, serde_json::to_string(&r).unwrap_or_default())
+                }
+                Err(e) => {
+                    log(&format!("cosign: bad request: {e:#}"));
+                    (400, json!({"refusal": "BAD_REQUEST"}).to_string())
+                }
+            };
+            let _ = std::io::Write::write_all(&mut conn, &cosign::http_response(status, &body));
+        }
+    }
+
     fn step(&mut self) -> anyhow::Result<()> {
         let caught_up = self.sync()?;
         self.read_bodies();
@@ -1354,8 +1435,9 @@ fn run() -> anyhow::Result<()> {
             return operator(&cfg, &rest);
         }
     }
-    // E-2: the hot key is held in locked memory only, unless the operator's explicit flag (an ALERT then)
-    let gate = jetsam_guardian::harden::memory_gate(&h, cfg.signer.holds_hot_key(cfg.profile()?), allow_unlocked);
+    // E-2: the hot key is held in locked memory only, unless the operator's explicit flag (an ALERT then); a co-signer
+    // holds its co-signing key
+    let gate = jetsam_guardian::harden::memory_gate(&h, cfg.cosign.is_some() || cfg.signer.holds_hot_key(cfg.profile()?), allow_unlocked);
     if let Some(alert) = gate.map_err(|e| anyhow::anyhow!("{e:#}: jg-relay does not start"))? {
         log(&alert);
     }
@@ -1380,7 +1462,8 @@ fn run() -> anyhow::Result<()> {
     let l1 = L1::via(&cfg.l1_rpc, egress);
     let chain_id = l1::hex_u64(&l1.rpc("eth_chainId", json!([]))?)?;
     anyhow::ensure!(chain_id == cfg.l1_chain_id, "the L1 endpoint is chain {chain_id}, not {}: jg-relay does not start", cfg.l1_chain_id);
-    let tx = cfg.signer.open(profile, chain_id, cfg.from()?, &cfg.state_dir)?;
+    // v1.7.4: a co-signer has no sending path at all (RelayConfig::parse refused any [signer], from_address, prover)
+    let tx = if cfg.cosign.is_some() { L1Tx::None } else { cfg.signer.open(profile, chain_id, cfg.from()?, &cfg.state_dir)? };
     match tx.recover(&l1)? {
         Recovered::Nothing => {}
         Recovered::Mined(r, label) => log(&format!("the {label} in flight at the stop was mined (block {}, status {})", r.block_number, r.status)),
@@ -1400,6 +1483,7 @@ fn run() -> anyhow::Result<()> {
         nodes.push(c);
     }
     let prover: Rc<dyn Prover> = match cfg.prover.mode.as_str() {
+        "none" => Rc::new(NoProver),
         "mock" => Rc::new(MockProver),
         "signed-test" => Rc::new(signed_test_prover(&cfg, &l1, &tx)?),
         _ => Rc::new(CommandProver {
@@ -1423,7 +1507,11 @@ fn run() -> anyhow::Result<()> {
     log(&format!(
         "signer 0x{} ({}), {} checkpoints known, {} bodies archived, {} missing ({} of them unreadable by this build, their bytes kept)",
         hex::encode(tx.address()),
-        if matches!(tx, L1Tx::Local(_)) { "local key" } else { "endpoint, TEST" },
+        match tx {
+            L1Tx::Local(_) => "local key",
+            L1Tx::Endpoint { .. } => "endpoint, TEST",
+            L1Tx::None => "none: cosign_only, nothing is ever sent",
+        },
         state.known.len(),
         archive.index.len(),
         archive.missing().len(),
@@ -1448,6 +1536,17 @@ fn run() -> anyhow::Result<()> {
     };
     // M-1: off the private rehearsal (synthetic headers), every header taken carries its ASERT target and its proof of work
     let check_headers = profile.strict();
+    // v1.7.4: the co-signer's key (0600/0400, this user's) and its loopback listener
+    let cosign = match &cfg.cosign {
+        None => None,
+        Some(x) => {
+            let key = jetsam_guardian::l1tx::HotKey::load(&x.key_file)?;
+            let listener = std::net::TcpListener::bind(&x.listen).map_err(|e| anyhow::anyhow!("[cosign] listen {}: {e}: jg-relay does not start", x.listen))?;
+            listener.set_nonblocking(true)?;
+            log(&format!("COSIGN_ONLY: co-signer 0x{} listening on {}; this process sends nothing to the L1", hex::encode(key.address()), x.listen));
+            Some(CosignService { key, listener, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
+        }
+    };
     let mut r = Relay {
         bridge: hex0x(&jetsam_guardian::fill::parse20(&cfg.l1_bridge)?),
         l1,
@@ -1474,6 +1573,7 @@ fn run() -> anyhow::Result<()> {
         caught_up: true,
         catch_up: false,
         chain_kept: ([0u8; 32], 0),
+        cosign,
         cfg,
     };
     r.event(json!({"event": "start", "config_sha256": digest, "signer": hex0x(&r.tx.address()), "prover": r.prover.name()}));
@@ -1483,7 +1583,8 @@ fn run() -> anyhow::Result<()> {
         r.save();
     }
     while !STOP.load(Ordering::SeqCst) {
-        match r.step() {
+        let stepped = if r.cosign.is_some() { r.cosign_step() } else { r.step() };
+        match stepped {
             Ok(()) => r.failed_steps = 0,
             Err(e) => {
                 log(&format!("step: {e:#}"));
@@ -1500,6 +1601,7 @@ fn run() -> anyhow::Result<()> {
             if STOP.load(Ordering::SeqCst) {
                 break;
             }
+            r.serve_cosign();
             std::thread::sleep(Duration::from_millis(200));
         }
     }

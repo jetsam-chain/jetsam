@@ -763,6 +763,8 @@ pub enum L1Tx {
     Local(Sender),
     /// By the endpoint, from its unlocked TEST account (the private rehearsal only).
     Endpoint { from: [u8; 20] },
+    /// v1.7.4: none (`jg-relay` with `[cosign] only = true`): no key, no sending path; every send is refused.
+    None,
 }
 
 impl SignerConfig {
@@ -846,6 +848,7 @@ impl L1Tx {
         match self {
             L1Tx::Local(s) => s.address(),
             L1Tx::Endpoint { from } => *from,
+            L1Tx::None => [0u8; 20],
         }
     }
 
@@ -860,7 +863,7 @@ impl L1Tx {
     pub fn recover(&self, l1: &L1) -> anyhow::Result<Recovered> {
         match self {
             L1Tx::Local(s) => s.recover(l1),
-            L1Tx::Endpoint { .. } => Ok(Recovered::Nothing),
+            L1Tx::Endpoint { .. } | L1Tx::None => Ok(Recovered::Nothing),
         }
     }
 
@@ -874,6 +877,7 @@ impl L1Tx {
         match self {
             L1Tx::Local(s) => s.send_within(l1, to, data, label, ceiling),
             L1Tx::Endpoint { from } => l1.send(&hex0x(from), to, data),
+            L1Tx::None => anyhow::bail!("{label} to {to} refused: this process has no sending path (cosign_only)"),
         }
     }
 
@@ -881,7 +885,7 @@ impl L1Tx {
     pub fn pending_label(&self) -> Option<String> {
         match self {
             L1Tx::Local(s) => s.pending().ok().flatten().map(|p| p.label),
-            L1Tx::Endpoint { .. } => None,
+            L1Tx::Endpoint { .. } | L1Tx::None => None,
         }
     }
 
@@ -889,7 +893,7 @@ impl L1Tx {
     pub fn gas_budget(&self) -> Option<u64> {
         match self {
             L1Tx::Local(s) => s.gas_budget,
-            L1Tx::Endpoint { .. } => None,
+            L1Tx::Endpoint { .. } | L1Tx::None => None,
         }
     }
 }

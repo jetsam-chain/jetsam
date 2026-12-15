@@ -1,0 +1,276 @@
+//! v1.7.4 Q-1..Q-3 ("the bridge depends only on us"): the co-signature of a checkpoint.
+//!
+//! The bridge accepts a checkpoint only with the signatures of `QUORUM` (3) of its five signers
+//! (`JetsamBridge.submitCheckpoint`, `cosignatures`). Each signer runs next to its OWN full node and signs
+//! `Cosign(parentId, checkpointId)` (EIP-712, domain "Jetsam Bridge" version "3", chain id, bridge) only when
+//! every field of the checkpoint is what its own chain and its own reading of the block bodies give
+//! ([`verdict`]): the proof says the checkpoint is consistent with SOME chain; the signers say it is OURS.
+
+use std::collections::BTreeMap;
+
+use crate::chain::{merkle_root, Chain};
+use crate::checkpoint::{deposit_leaf, Checkpoint};
+use crate::keccak256;
+use crate::l1tx::HotKey;
+use crate::relayer::{tree_of, Body};
+use crate::u256;
+
+/// `COSIGN_TYPEHASH` of the contract.
+pub const COSIGN_TYPE: &str = "Cosign(bytes32 parentId,bytes32 checkpointId)";
+/// `QUORUM` of the contract.
+pub const QUORUM: usize = 3;
+/// Number of signers of the contract.
+pub const SIGNERS: usize = 5;
+
+fn word_u64(x: u64) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[24..].copy_from_slice(&x.to_be_bytes());
+    w
+}
+
+fn word_addr(a: &[u8; 20]) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[12..].copy_from_slice(a);
+    w
+}
+
+/// `domainSeparator()` of the bridge at `bridge` on chain `chain_id`.
+pub fn domain_separator(chain_id: u64, bridge: &[u8; 20]) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(5 * 32);
+    pre.extend_from_slice(&keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"));
+    pre.extend_from_slice(&keccak256(b"Jetsam Bridge"));
+    pre.extend_from_slice(&keccak256(b"3"));
+    pre.extend_from_slice(&word_u64(chain_id));
+    pre.extend_from_slice(&word_addr(bridge));
+    keccak256(&pre)
+}
+
+/// `cosignDigest(parentId, next)` of the bridge: what each signer signs.
+pub fn digest(chain_id: u64, bridge: &[u8; 20], parent: &[u8; 32], cp: &Checkpoint) -> [u8; 32] {
+    let mut s = Vec::with_capacity(3 * 32);
+    s.extend_from_slice(&keccak256(COSIGN_TYPE.as_bytes()));
+    s.extend_from_slice(parent);
+    s.extend_from_slice(&cp.id());
+    let struct_hash = keccak256(&s);
+    let mut pre = Vec::with_capacity(2 + 64);
+    pre.extend_from_slice(b"\x19\x01");
+    pre.extend_from_slice(&domain_separator(chain_id, bridge));
+    pre.extend_from_slice(&struct_hash);
+    keccak256(&pre)
+}
+
+/// The 65-byte signature the bridge reads (`r ‖ s ‖ v`, v in {27, 28}, low s).
+pub fn sign(key: &HotKey, digest: &[u8; 32]) -> [u8; 65] {
+    let (parity, r, s) = key.sign_prehash(digest);
+    let mut out = [0u8; 65];
+    out[..32].copy_from_slice(&r);
+    out[32..64].copy_from_slice(&s);
+    out[64] = 27 + parity;
+    out
+}
+
+/// The signer of a 65-byte signature of `digest` (v in {27, 28}).
+pub fn signer_of(digest: &[u8; 32], sig: &[u8; 65]) -> anyhow::Result<[u8; 20]> {
+    anyhow::ensure!(sig[64] == 27 || sig[64] == 28, "v must be 27 or 28");
+    let r: [u8; 32] = sig[..32].try_into().expect("32 bytes");
+    let s: [u8; 32] = sig[32..64].try_into().expect("32 bytes");
+    crate::l1tx::recover(digest, sig[64] - 27, &r, &s)
+}
+
+/// Why a signer does not sign. `NotReady`: its node or its reading is behind (asked again later, never
+/// alerted alone); `Mismatch`: the checkpoint is not its chain (a field named), never signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    NotReady(String),
+    Mismatch(&'static str),
+}
+
+impl Refusal {
+    pub fn code(&self) -> String {
+        match self {
+            Refusal::NotReady(why) => format!("NOT_READY {why}"),
+            Refusal::Mismatch(field) => format!("MISMATCH {field}"),
+        }
+    }
+}
+
+/// Whether this signer signs `cp`, against its own `chain` (headers from its own node, bridge genesis
+/// locked at `gl`) and its own `index` of block bodies (the relayer's archive): the tip and locked blocks,
+/// their works, the headers digest and the anchor root are its chain's; every body of `]gl ; L]` but the
+/// heights `omitted` was read by it, and their deposits, in chain order, make the deposit root and count.
+pub fn verdict(chain: &Chain, index: &BTreeMap<u64, Body>, gl: u64, cp: &Checkpoint, omitted: &[u64]) -> Result<(), Refusal> {
+    let (t, l) = (cp.height, cp.locked_height);
+    if t > chain.tip_height() {
+        return Err(Refusal::NotReady(format!("tip {t} above this node's chain ({})", chain.tip_height())));
+    }
+    if l <= gl {
+        return Err(Refusal::Mismatch("lockedHeight"));
+    }
+    if chain.id_at(t) != Some(cp.tip_block_id) {
+        return Err(Refusal::Mismatch("tipBlockId"));
+    }
+    if chain.locked_height(t) != Some(l) {
+        return Err(Refusal::Mismatch("lockedHeight"));
+    }
+    if chain.id_at(l) != Some(cp.locked_block_id) {
+        return Err(Refusal::Mismatch("lockedBlockId"));
+    }
+    if chain.work_at(t).map(|w| u256::to_be(&w)) != Some(cp.cum_work) {
+        return Err(Refusal::Mismatch("cumWork"));
+    }
+    if chain.work_at(l).map(|w| u256::to_be(&w)) != Some(cp.locked_cum_work) {
+        return Err(Refusal::Mismatch("lockedCumWork"));
+    }
+    if chain.headers_digest(l) != Some(cp.headers_digest) {
+        return Err(Refusal::Mismatch("headersDigest"));
+    }
+    if chain.anchor_root(gl, l) != Some(cp.anchor_root) {
+        return Err(Refusal::Mismatch("anchorRoot"));
+    }
+    if omitted.iter().any(|h| *h <= gl || *h > l) {
+        return Err(Refusal::Mismatch("omitted"));
+    }
+    for h in gl + 1..=l {
+        if omitted.contains(&h) {
+            continue;
+        }
+        // read (deposits known, none for a coinbase-only block), or acknowledged by an operator as the relayer
+        // does (D41); a missing or unreadable body, or another chain's, is not
+        match index.get(&h) {
+            Some(Body::Missing { .. } | Body::Unreadable { .. }) | None => {
+                return Err(Refusal::NotReady(format!("body of block {h} not read")));
+            }
+            Some(b) if chain.id_at(h) != Some(b.block_id()) => {
+                return Err(Refusal::NotReady(format!("body of block {h} read for another block")));
+            }
+            Some(_) => {}
+        }
+    }
+    let found = index
+        .iter()
+        .filter_map(|(h, b)| match b {
+            Body::Read { deposits, .. } if !deposits.is_empty() => Some((*h, deposits.clone())),
+            _ => None,
+        })
+        .collect();
+    let (deposits, _) = tree_of(&found, gl, l, omitted);
+    if deposits.len() as u64 != cp.deposit_count {
+        return Err(Refusal::Mismatch("depositCount"));
+    }
+    let leaves: Vec<[u8; 32]> = deposits.iter().map(deposit_leaf).collect();
+    if merkle_root(&leaves) != cp.deposit_root {
+        return Err(Refusal::Mismatch("depositRoot"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- the co-signer's service (jg-relay cosign_only)
+
+/// What a collector asks (`POST /cosign`, JSON): the bridge and chain it collects for (checked against the
+/// co-signer's own configuration, never taken from the request), the parent and the checkpoint, and the deposit
+/// blocks the point leaves out of its window (C1).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub bridge: String,
+    pub chain_id: u64,
+    #[serde(with = "crate::checkpoint::hex32")]
+    pub parent: [u8; 32],
+    pub checkpoint: Checkpoint,
+    #[serde(default)]
+    pub omitted: Vec<u64>,
+}
+
+/// The answer: a signature (`signer`, `signature` 65 bytes hex) or a refusal (its code).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Response {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}
+
+impl Response {
+    fn refused(code: String) -> Self {
+        Response { signer: None, signature: None, refusal: Some(code) }
+    }
+}
+
+/// The co-signer's answer to `req`: its own `chain_id` and `bridge` (the request must name them), its chain read
+/// up to its node's tip (`caught_up`), the bridge genesis's locked height `gl` (None: no genesis yet).
+#[allow(clippy::too_many_arguments)]
+pub fn answer(
+    key: &HotKey,
+    chain_id: u64,
+    bridge: &[u8; 20],
+    chain: &Chain,
+    index: &BTreeMap<u64, Body>,
+    gl: Option<u64>,
+    caught_up: bool,
+    req: &Request,
+) -> Response {
+    let asked = crate::fill::parse20(&req.bridge).ok();
+    if asked != Some(*bridge) || req.chain_id != chain_id {
+        return Response::refused("MISMATCH bridge or chain id".into());
+    }
+    let Some(gl) = gl else { return Response::refused(Refusal::NotReady("no bridge genesis yet".into()).code()) };
+    if !caught_up {
+        return Response::refused(Refusal::NotReady("this node's chain is still being read".into()).code());
+    }
+    match verdict(chain, index, gl, &req.checkpoint, &req.omitted) {
+        Ok(()) => {
+            let sig = sign(key, &digest(chain_id, bridge, &req.parent, &req.checkpoint));
+            Response {
+                signer: Some(format!("0x{}", hex::encode(key.address()))),
+                signature: Some(format!("0x{}", hex::encode(sig))),
+                refusal: None,
+            }
+        }
+        Err(r) => Response::refused(r.code()),
+    }
+}
+
+/// The largest request body read (a request is well under 2 KiB).
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+/// The body of one `POST /cosign` (HTTP/1.x, `Content-Length`), bounded: headers at most 8 KiB, the body at most
+/// [`MAX_REQUEST_BYTES`]; anything else is an error (the connection is answered 400 and closed).
+pub fn read_request<R: std::io::Read>(r: &mut R) -> anyhow::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        anyhow::ensure!(head.len() < 8 * 1024, "headers too long");
+        anyhow::ensure!(r.read(&mut byte)? == 1, "connection closed in the headers");
+        head.push(byte[0]);
+    }
+    let text = std::str::from_utf8(&head)?;
+    let mut lines = text.split("\r\n");
+    let first = lines.next().unwrap_or_default();
+    anyhow::ensure!(first.starts_with("POST /cosign HTTP/1."), "only POST /cosign");
+    let mut len = None;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = Some(v.trim().parse::<usize>()?);
+            }
+        }
+    }
+    let len = len.ok_or_else(|| anyhow::anyhow!("no Content-Length"))?;
+    anyhow::ensure!(len <= MAX_REQUEST_BYTES, "body too long");
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    Ok(body)
+}
+
+/// A complete HTTP response (`status` 200 or 400) carrying `json`, connection closed.
+pub fn http_response(status: u16, json: &str) -> Vec<u8> {
+    let reason = if status == 200 { "OK" } else { "Bad Request" };
+    format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len())
+        .into_bytes()
+}
+
+#[cfg(test)]
+#[path = "cosign_tests.rs"]
+mod tests;

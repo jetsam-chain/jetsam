@@ -2421,3 +2421,69 @@ fn c1a_a_bounded_point_never_leaves_a_base_the_rest_cannot_pass_mn5_from() {
     let next = plan_n(Mn5Rule::V3Mn5, &c, &known, &s.next.id(), &none, &[], at + 2_400, NO_GAS_BOUND, Some(N_MAX)).unwrap();
     assert_eq!(next.next.height, GL + 220, "the rest, a proof later");
 }
+
+/// v1.7.4: a co-signer (`[cosign] only = true`) on the mainnet: one node, its own (loopback); no prover.
+fn cosign_toml(top: &str, prover: &str, cosign: &str, nodes: &str) -> String {
+    let mainnet = hex::encode(crate::MAINNET_NETWORK);
+    format!(
+        "network = \"{mainnet}\"\nl1_chain_id = 8453\nl1_bridge = \"0x1111111111111111111111111111111111111111\"\n\
+         l1_rpc = \"http://127.0.0.1:8545\"\nl1_from_block = 1\ndeposits_from_height = 128\nstate_dir = \"/tmp/x\"\n\
+         publish_dir = \"/tmp/y\"\nmin_nodes = 1\nalert_command = [\"/opt/alert\", \"{{event}}\", \"{{detail}}\"]\n{top}\n\
+         [prover]\n{prover}\n[cosign]\n{cosign}\n{nodes}"
+    )
+}
+
+const COSIGN_OK: &str = "only = true\nlisten = \"127.0.0.1:8721\"\nkey_file = \"/home/jtm/keys/cosign.key\"";
+const ONE_NODE: &str = "[[nodes]]\nname = \"own\"\nrpc = \"http://127.0.0.1:9701\"\n";
+
+/// v1.7.4, condition of the operator: in cosign_only there is no way to the L1 but reads. A Base key, an endpoint
+/// account, a sending address, a prover, a standby, a second node or one off this machine, a listener off the
+/// loopback: jg-relay does not start.
+#[test]
+fn cosign_only_refuses_to_start_with_any_way_to_send_or_any_node_but_its_own() {
+    let ok = RelayConfig::parse(&cosign_toml("", "mode = \"none\"", COSIGN_OK, ONE_NODE)).unwrap();
+    assert_eq!(ok.cosign.as_ref().map(|c| c.only), Some(true));
+    assert_eq!(ok.min_nodes, 1);
+    let e = |top: &str, prover: &str, cosign: &str, nodes: &str| RelayConfig::parse(&cosign_toml(top, prover, cosign, nodes)).unwrap_err().to_string();
+    let none = "mode = \"none\"";
+    // a Base key, or any [signer] at all
+    let signer = "[signer]\nkey_file = \"/home/jtm/keys/relay.key\"\npriority_fee_wei = 1000\n";
+    let with_signer = cosign_toml("", none, COSIGN_OK, &format!("{ONE_NODE}{signer}"));
+    assert!(RelayConfig::parse(&with_signer).unwrap_err().to_string().contains("[signer]"), "a Base key");
+    let endpoint = cosign_toml("", none, COSIGN_OK, &format!("{ONE_NODE}[signer]\nmode = \"endpoint\"\n"));
+    assert!(RelayConfig::parse(&endpoint).unwrap_err().to_string().contains("[signer]"), "an endpoint account");
+    let empty_signer = cosign_toml("", none, COSIGN_OK, &format!("{ONE_NODE}[signer]\n"));
+    assert!(RelayConfig::parse(&empty_signer).unwrap_err().to_string().contains("[signer]"), "even an empty [signer]");
+    assert!(e("from_address = \"0x2222222222222222222222222222222222222222\"", none, COSIGN_OK, ONE_NODE).contains("from_address"));
+    // a prover
+    assert!(e("", "mode = \"command\"\ncommand = [\"/bin/prove\"]", COSIGN_OK, ONE_NODE).contains("prover"));
+    assert!(e("", "mode = \"none\"\nclaim_command = [\"/bin/claim\"]", COSIGN_OK, ONE_NODE).contains("prover"));
+    // a standby
+    assert!(e("standby_after_secs = 3600", none, COSIGN_OK, ONE_NODE).contains("standby"));
+    // its own node only
+    let two = format!("{ONE_NODE}[[nodes]]\nname = \"b\"\nrpc = \"http://127.0.0.1:19721\"\n");
+    assert!(e("", none, COSIGN_OK, &two).contains("exactly one node"));
+    let onion = "[[nodes]]\nname = \"far\"\nrpc = \"http://abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuv.onion:9701\"\n";
+    assert!(e("", none, COSIGN_OK, onion).contains("exactly one node"), "another machine's node, even ours");
+    // a listener off the loopback
+    let open = COSIGN_OK.replace("127.0.0.1:8721", "0.0.0.0:8721");
+    assert!(e("", none, &open, ONE_NODE).contains("loopback"));
+    // [cosign] only = false is refused; "none" without [cosign] too
+    let not_only = COSIGN_OK.replace("only = true", "only = false");
+    assert!(e("", none, &not_only, ONE_NODE).contains("remove it"));
+    let mainnet = hex::encode(crate::MAINNET_NETWORK);
+    let plain = relay_toml(&mainnet, 1, "0x1111111111111111111111111111111111111111", "[prover]\nmode = \"none\"\n");
+    assert!(RelayConfig::parse(&plain).unwrap_err().to_string().contains("co-signer only"));
+    // unknown fields in [cosign]
+    assert!(RelayConfig::parse(&cosign_toml("", none, &format!("{COSIGN_OK}\nsend = true"), ONE_NODE)).is_err());
+}
+
+#[test]
+fn loopback_urls_are_this_machines_only() {
+    for u in ["http://127.0.0.1:9701", "http://localhost:9701", "http://[::1]:9701", "http://127.0.0.1"] {
+        assert!(loopback_url(u), "{u}");
+    }
+    for u in ["http://10.0.0.1:9701", "http://127.0.0.1.evil.com:9701", "https://127.0.0.1:9701", "http://x.onion:9701", ""] {
+        assert!(!loopback_url(u), "{u}");
+    }
+}
