@@ -305,7 +305,11 @@ impl LockedSigner {
             Ok(Ok(a)) => a,
             Ok(Err(e)) => {
                 let _ = thread.join();
-                anyhow::bail!("{e}: the co-signer does not start (raise RLIMIT_MEMLOCK above {} KiB, or grant CAP_IPC_LOCK)", SIGNER_STACK_BYTES / 1024 + 8);
+                anyhow::bail!(
+                    "{e}: the co-signer does not start (RLIMIT_MEMLOCK must be at least {} KiB: its signing stack and the key's \
+                     pages, two if the key spans them; or grant CAP_IPC_LOCK)",
+                    SIGNER_STACK_BYTES / 1024 + 8
+                );
             }
             Err(_) => anyhow::bail!("the signing thread ended before its key was read"),
         };
