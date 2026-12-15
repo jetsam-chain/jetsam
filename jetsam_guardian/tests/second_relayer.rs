@@ -13,6 +13,9 @@
 //!   locks a block that is not on its nodes' chain, its alert command once when no point came for `alert_after_secs`
 //!   on the L1 clock, and never lets a command run past `command_timeout_secs`.
 
+#[path = "common/quorum_fake.rs"]
+mod quorum_fake;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -281,7 +284,7 @@ fn world(race: bool) -> (Arc<Mutex<Chain>>, Arc<Mutex<Bridge>>, Arc<AtomicBool>)
 
 /// The fake L1 of `bridge`.
 fn l1_port(bridge: Arc<Mutex<Bridge>>) -> u16 {
-    let submit = format!("0x{}", hex::encode(&l1::submit_checkpoint(&[0; 32], &testkit_cp(), 0, &Mn::default(), &[], &[])[..4]));
+    let submit = format!("0x{}", hex::encode(&l1::submit_checkpoint(&[0; 32], &testkit_cp(), 0, &Mn::default(), &[], &[], &[])[..4]));
     let (genesis_id, anchor_base, tip, tip_block, tip_locked, final_id, node_of) =
         (hexsel("genesisId()"), hexsel("anchorBase()"), hexsel("tip()"), hexsel("tipBlockId()"), hexsel("tipLockedBlockId()"), hexsel("finalId()"), hexsel("nodeOf(bytes32)"));
     let paused_until = hexsel("pausedUntil()");
@@ -349,6 +352,8 @@ fn l1_port(bridge: Arc<Mutex<Bridge>>) -> u16 {
                         Some((cp, at)) => word_hex(&[w64(cp.height), w64(cp.deposit_count), w64(1), w64(*at), w64(1), w64(cp.locked_height)]),
                         None => word_hex(&[[0; 32]; 6]),
                     }
+                } else if data.starts_with(&quorum_fake::signers_selector()) {
+                    quorum_fake::signers_answer()
                 } else {
                     word_hex(&[[0; 32]; 8])
                 };
@@ -405,6 +410,8 @@ fn relay_dir(l1_port: u16, nodes: &[u16], from: &str, extra: &str) -> (tempfile:
         dir.join("state").display(),
         dir.join("publish").display(),
     );
+    // v1.7.4 G2: five fake co-signers, the bridge's signers()
+    let text = format!("{text}{}", quorum_fake::spawn_cosigners());
     std::fs::write(dir.join("relay.toml"), text).unwrap();
     (root, dir)
 }

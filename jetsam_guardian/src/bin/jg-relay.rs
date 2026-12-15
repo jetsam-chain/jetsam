@@ -193,7 +193,23 @@ struct Relay {
     chain_kept: ([u8; 32], u64),
     /// v1.7.4: `[cosign] only = true`: this process only co-signs (no step sends anything).
     cosign: Option<CosignService>,
+    /// v1.7.4 G2: a submitting relayer's co-signers (checked against the bridge's `signers()` at the start).
+    quorum: Option<Quorum>,
 }
+
+/// v1.7.4 G2: the co-signers a submitting relayer asks, in the order of `[quorum]`.
+#[derive(Clone)]
+struct Quorum {
+    names: Vec<String>,
+    urls: Vec<String>,
+    signers: Vec<[u8; 20]>,
+    egress: jetsam_guardian::rpc::Egress,
+    chain_id: u64,
+    bridge: [u8; 20],
+}
+
+/// v1.7.4 G2: a co-signer's answer is awaited this long.
+const COSIGN_ASK_SECS: u64 = 60;
 
 /// v1.7.4: the co-signer's service: its key (one of the bridge's five signers, EIP-712 digests only), its loopback
 /// listener, what it read at its last step.
@@ -1073,8 +1089,35 @@ impl Relay {
         let proof = prover.prove_meanwhile(&req, every, &mut || self.while_proving())?;
         let proving = started.elapsed().as_secs();
         self.state.proof_secs = Some(planned.elapsed().as_secs());
+        // v1.7.4 G2: QUORUM co-signatures of this point (rounds of ten minutes, the chain read meanwhile); short of
+        // them nothing is sent
+        let q = self.quorum.clone().ok_or_else(|| anyhow::anyhow!("no [quorum]: nothing is submitted"))?;
+        let req = cosign::Request { bridge: self.bridge.clone(), chain_id: q.chain_id, parent: s.parent, checkpoint: s.next, omitted: s.omitted.clone() };
+        let digest = cosign::digest(q.chain_id, &q.bridge, &s.parent, &s.next);
+        let every = self.while_proving_every;
+        let collected = jetsam_guardian::quorum::collect(
+            &q.names,
+            &q.signers,
+            &digest,
+            &mut |i| jetsam_guardian::quorum::ask_http(&q.egress, &q.urls[i], &req, Duration::from_secs(COSIGN_ASK_SECS)),
+            &mut |d| {
+                let until = std::time::Instant::now() + d;
+                while std::time::Instant::now() < until && !STOP.load(Ordering::SeqCst) {
+                    std::thread::sleep(every.min(until.saturating_duration_since(std::time::Instant::now())));
+                    self.while_proving();
+                }
+            },
+        );
+        let cosignatures = match collected {
+            Ok(sigs) => sigs,
+            Err(missing) => {
+                self.alert("BRIDGE_QUORUM", &format!("the point T={} L={}: {missing}: not sent", s.next.height, s.next.locked_height));
+                self.event(json!({"event": "bridge_quorum", "height": s.next.height, "got": missing.got, "last": missing.last}));
+                return Ok(());
+            }
+        };
         // A5-4, N1: the proof names the tip it was made against (its block and its locked block); another
-        // point landed meanwhile: made again
+        // point landed meanwhile (or while the co-signatures were collected): made again
         let now_tip = word(&self.view("tipBlockId()", &[])?, 0);
         let now_locked = word(&self.view("tipLockedBlockId()", &[])?, 0);
         if now_tip != s.bridge_tip_block || now_locked != s.bridge_tip_locked_block {
@@ -1091,7 +1134,7 @@ impl Relay {
             self.state.work_rate_refused = true;
             return Ok(());
         }
-        let data = l1::submit_checkpoint(&s.parent, &s.next, s.fork_depth, &s.mn, &s.deposit_blocks, &proof);
+        let data = l1::submit_checkpoint(&s.parent, &s.next, s.fork_depth, &s.mn, &s.deposit_blocks, &proof, &cosignatures);
         let r = match self.tx.send(&self.l1, &self.bridge, &data, "submitCheckpoint") {
             Ok(r) => r,
             Err(e) => {
@@ -1497,6 +1540,28 @@ fn run() -> anyhow::Result<()> {
         Recovered::Dropped(label) => log(&format!("the {label} in flight at the stop was dropped")),
         Recovered::Cancelled(label) => log(&format!("the {label} in flight at the stop was cancelled")),
     }
+    // v1.7.4 G2: a submitting relayer's co-signers are the bridge's five signers, or it does not start
+    let quorum = match (&cfg.cosign, &cfg.quorum) {
+        (Some(_), _) => None,
+        (None, None) => anyhow::bail!("no [quorum]: the bridge takes a point with QUORUM co-signatures only: jg-relay does not start"),
+        (None, Some(q)) => {
+            let bridge = jetsam_guardian::fill::parse20(&cfg.l1_bridge)?;
+            let raw = l1.call(&hex0x(&bridge), &l1::selector("signers()"))?;
+            anyhow::ensure!(raw.len() == 5 * 32, "signers(): {} bytes, not five words: jg-relay does not start", raw.len());
+            let onchain: [[u8; 20]; 5] = std::array::from_fn(|i| raw[32 * i + 12..32 * i + 32].try_into().expect("20 bytes"));
+            let signers = q.signers()?;
+            jetsam_guardian::quorum::check_signers(&signers, &onchain).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            log(&format!("QUORUM: {} co-signers, the bridge's signers() ({} needed)", signers.len(), jetsam_guardian::quorum::QUORUM));
+            Some(Quorum {
+                names: q.cosigners.iter().map(|c| c.name.clone()).collect(),
+                urls: q.cosigners.iter().map(|c| c.url.clone()).collect(),
+                signers,
+                egress,
+                chain_id,
+                bridge,
+            })
+        }
+    };
     let domain = cfg.domain()?;
     let mut nodes = Vec::new();
     let mut genesis: Option<HeaderInfo> = None;
@@ -1601,6 +1666,7 @@ fn run() -> anyhow::Result<()> {
         catch_up: false,
         chain_kept: ([0u8; 32], 0),
         cosign,
+        quorum,
         cfg,
     };
     r.event(json!({"event": "start", "config_sha256": digest, "signer": hex0x(&r.tx.address()), "prover": r.prover.name()}));

@@ -538,6 +538,11 @@ fn io_error(url: &str, e: std::io::Error, deadline: std::time::Instant) -> anyho
     }
 }
 
+/// v1.7.4 G2: POST `body` (JSON, not JSON-RPC) to `url` by `egress`; the answer's JSON (a co-signer's).
+pub fn post_json_via(egress: &Egress, url: &str, body: &[u8], timeout: Duration) -> anyhow::Result<Value> {
+    post_json(egress, url, body, timeout, None)
+}
+
 /// POST `body` (JSON) to `url` by `egress`; the answer's JSON. E-2: within the call's deadline, and no more than
 /// [`MAX_ANSWER_BYTES`] read.
 fn post_json(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer: Option<&str>) -> anyhow::Result<Value> {

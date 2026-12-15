@@ -9,6 +9,9 @@
 //! * E-5: one node alone (stuck on a branch, or lying on `getBlockHash`) never makes the relayer drop more than
 //!   eight blocks of its chain (and with them its archive's entries); `min_nodes` nodes on the new branch do.
 
+#[path = "common/quorum_fake.rs"]
+mod quorum_fake;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -255,6 +258,8 @@ fn l1(world: Arc<Mutex<L1World>>) -> u16 {
                     word_hex(&[w.fin])
                 } else if data.starts_with(&node_of) {
                     word_hex(&[[0; 32], [0; 32], [0; 32], w64(w.accepted_at), w64(1), [0; 32], [0; 32], [0; 32]])
+                } else if data.starts_with(&quorum_fake::signers_selector()) {
+                    quorum_fake::signers_answer()
                 } else {
                     word_hex(&[[0; 32]; 8])
                 };
@@ -297,6 +302,8 @@ fn relay_dir(l1_port: u16, nodes: &[u16], min_nodes: usize, extra: &str) -> (tem
         dir.join("state").display(),
         dir.join("publish").display(),
     );
+    // v1.7.4 G2: five fake co-signers, the bridge's signers()
+    let text = format!("{text}{}", quorum_fake::spawn_cosigners());
     std::fs::write(dir.join("relay.toml"), text).unwrap();
     (root, dir)
 }
@@ -372,6 +379,35 @@ fn e10_jg_relay_built_for_another_deposit_height_does_not_start() {
         w.block_number_calls + w.filters.len() as u64
     };
     assert_eq!(dialled, 0, "nothing dialled");
+}
+
+// ---------------------------------------------------------------- v1.7.4 G2
+
+/// G2: a submitting jg-relay starts only with a `[quorum]` whose co-signers are exactly the bridge's `signers()`:
+/// none, one missing, or a stranger in its place, and it does not start, and says why.
+#[test]
+fn g2_jg_relay_does_not_start_without_the_bridges_five_signers() {
+    if no_v1_7_clock() {
+        return;
+    }
+    let world = Arc::new(Mutex::new(L1World::new(100)));
+    let (l1_port, n0, n1) = (l1(world.clone()), genesis_only(), genesis_only());
+    let (_root, dir) = relay_dir(l1_port, &[n0, n1], 2, "");
+    let text = std::fs::read_to_string(dir.join("relay.toml")).unwrap();
+    let head = text[..text.find("[quorum]").expect("a [quorum]")].to_string();
+    assert_eq!(text.matches("[[quorum.cosigners]]").count(), 5, "five co-signers");
+    // the four first co-signers only; then a stranger in the fifth's place
+    let four = text[..text.rfind("[[quorum.cosigners]]").unwrap()].to_string();
+    let stranger = format!("{four}[[quorum.cosigners]]\nname = \"x\"\nurl = \"http://127.0.0.1:9/cosign\"\nsigner = \"0x{}\"\n", "99".repeat(20));
+    for (name, toml, says) in [("none", head, "no [quorum]"), ("four", four, "not the bridge's signers()"), ("a stranger", stranger, "not the bridge's signers()")] {
+        std::fs::write(dir.join("q.toml"), &toml).unwrap();
+        let log = std::fs::File::create(dir.join("q.log")).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_jg-relay")).arg("--config").arg(dir.join("q.toml")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).spawn().unwrap();
+        let code = exited(child, 30);
+        let log = std::fs::read_to_string(dir.join("q.log")).unwrap_or_default();
+        assert_eq!(code, Some(1), "{name}: log:\n{log}");
+        assert!(log.contains(says) && log.contains("does not start"), "{name}: {log}");
+    }
 }
 
 // ---------------------------------------------------------------- E-1

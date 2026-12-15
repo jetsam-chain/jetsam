@@ -13,6 +13,9 @@
 //! every second: every block that came during the proof is read and archived while the proof runs (the prover finds
 //! it in the archive index before it answers), none is missing after it, and no MISSING_DEPOSIT_BODY is alerted.
 
+#[path = "common/quorum_fake.rs"]
+mod quorum_fake;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -227,6 +230,8 @@ fn l1(g: Checkpoint, accepted_at: u64, t_base: u64) -> u16 {
                     word_hex(&[g.locked_block_id])
                 } else if data.starts_with(&node_of) {
                     word_hex(&[w64(g.height), w64(g.deposit_count), w64(1), w64(accepted_at), w64(1), w64(g.locked_height)])
+                } else if data.starts_with(&quorum_fake::signers_selector()) {
+                    quorum_fake::signers_answer()
                 } else {
                     word_hex(&[[0; 32]; 8])
                 };
@@ -282,6 +287,8 @@ fn relay_dir(l1_port: u16, nodes: &[u16], f: u64) -> (tempfile::TempDir, PathBuf
         dir.join("publish").display(),
         prover(&dir),
     );
+    // v1.7.4 G2: five fake co-signers, the bridge's signers()
+    let text = format!("{text}{}", quorum_fake::spawn_cosigners());
     std::fs::write(dir.join("relay.toml"), text).unwrap();
     (root, dir)
 }

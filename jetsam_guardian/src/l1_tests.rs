@@ -38,13 +38,16 @@ fn call_data_matches_cast() {
     assert_eq!(k(&init_genesis(&cp(), 1_700_003_600, &sig)), "0x8259e4e8f58e5ec3f0aab1a98049a7f48cb7e649dcb5b3e3feffc697a7547d0d");
     // C1 (re-audit n°2, option B): the heights of the whole blocks the proof gave, `uint64[]` before the proof
     // (A5FIX3 vectors, 2026-11-05: `/opt/jetsam-v17-logs/A5FIX3/tools/cast-vectors.sh`)
-    let sub = submit_checkpoint(&rep(0x66), &cp(), 2, &mn(), &[129, 133], &rep(0x77));
-    assert_eq!(sub[..4], [0x71, 0x2c, 0x9f, 0x64]);
-    assert_eq!(sub.len(), 836);
-    assert_eq!(k(&sub), "0x594251ba82b94f1864b1bdb23d2de6e38f250964baca58bc9fd197e21f4a1a2c");
-    let none = submit_checkpoint(&rep(0x66), &cp(), 2, &mn(), &[], &rep(0x77));
-    assert_eq!(none.len(), 772);
-    assert_eq!(k(&none), "0x2851845914a4ae6afd662d2e0d80c19c8baf88768001c552515d8fc0375b1982");
+    // v1.7.4 G2 (Q-3): `bytes[] cosignatures` last (cast 1.4.4, 15/12: `cast calldata` of the signature with
+    // `[0xa1…(65),0xb2…(65),0xc3…(65)]`, then of `[]` with no deposit block)
+    let three: Vec<Vec<u8>> = [0xa1u8, 0xb2, 0xc3].iter().map(|b| vec![*b; 65]).collect();
+    let sub = submit_checkpoint(&rep(0x66), &cp(), 2, &mn(), &[129, 133], &rep(0x77), &three);
+    assert_eq!(sub[..4], [0x07, 0xa1, 0x57, 0x3a]);
+    assert_eq!(sub.len(), 1380);
+    assert_eq!(k(&sub), "0x3f85e423571aaca547f418d5c3ce95a4a64312b9107a199fba074aaa03849755");
+    let none = submit_checkpoint(&rep(0x66), &cp(), 2, &mn(), &[], &rep(0x77), &[]);
+    assert_eq!(none.len(), 836);
+    assert_eq!(k(&none), "0x61e89a8c37c052bd94e7b1ecdf9c0d52b2c503a164b4012d2cbd46efa921c346");
     assert_eq!(
         k(&submit_and_finalize_fast(&rep(0x66), &cp(), 2, &mn(), &rep(0x77), 1_700_003_600, &sig)),
         "0x4fe11c196d1ba7a5b9089f99971f044f79268c260421c17dd02f0333c422f4c8"

@@ -2130,6 +2130,10 @@ pub struct RelayConfig {
     /// only = true`), against its own node; absent: a relayer as before.
     #[serde(default)]
     pub cosign: Option<CosignConfig>,
+    /// v1.7.4 G2: the co-signers a submitting relayer asks before each `submitCheckpoint` (required to submit: the
+    /// bridge takes a point with QUORUM co-signatures only).
+    #[serde(default)]
+    pub quorum: Option<crate::quorum::QuorumConfig>,
 }
 
 /// `[cosign]` of `relay.toml` (v1.7.4): a co-signer reads its own node and the bridge, answers `POST /cosign`
@@ -2330,7 +2334,9 @@ impl RelayConfig {
     pub fn egress(&self) -> anyhow::Result<crate::rpc::Egress> {
         let nodes = self.nodes.iter().enumerate().map(|(i, n)| (format!("nodes[{i}]"), n.rpc.as_str()));
         let l1 = std::iter::once(("l1_rpc".to_string(), self.l1_rpc.as_str()));
-        crate::config::checked_egress(&self.egress, Some(&self.domain()?), nodes.chain(l1))
+        // v1.7.4 G2: the co-signers too
+        let cosigners = self.quorum.iter().flat_map(|q| q.cosigners.iter().map(|c| (format!("quorum {}", c.name), c.url.as_str())));
+        crate::config::checked_egress(&self.egress, Some(&self.domain()?), nodes.chain(l1).chain(cosigners))
     }
 
     pub fn from(&self) -> anyhow::Result<Option<[u8; 20]>> {

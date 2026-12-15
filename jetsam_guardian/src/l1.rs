@@ -32,6 +32,15 @@ pub enum Arg<'a> {
     Bytes(&'a [u8]),
     /// `uint64[]`: dynamic (its length, then one word per element).
     U64s(&'a [u64]),
+    /// `bytes[]`: dynamic (its length, the offsets of its elements from after the length, then each `bytes`).
+    BytesList(&'a [Vec<u8>]),
+}
+
+/// `bytes` in a tail: its length, then its bytes padded to a word.
+fn push_bytes(tail: &mut Vec<u8>, b: &[u8]) {
+    tail.extend_from_slice(&crate::checkpoint::w64(b.len() as u64));
+    tail.extend_from_slice(b);
+    tail.extend(std::iter::repeat_n(0u8, (32 - b.len() % 32) % 32));
 }
 
 /// `selector ‖ abi.encode(args)`.
@@ -40,7 +49,7 @@ pub fn encode_call(signature: &str, args: &[Arg<'_>]) -> Vec<u8> {
         .iter()
         .map(|a| match a {
             Arg::Words(w) => w.len(),
-            Arg::Bytes(_) | Arg::U64s(_) => 1,
+            Arg::Bytes(_) | Arg::U64s(_) | Arg::BytesList(_) => 1,
         })
         .sum();
     let mut head: Vec<[u8; 32]> = Vec::with_capacity(head_words);
@@ -50,10 +59,17 @@ pub fn encode_call(signature: &str, args: &[Arg<'_>]) -> Vec<u8> {
             Arg::Words(w) => head.extend_from_slice(w),
             Arg::Bytes(b) => {
                 head.push(crate::checkpoint::w64((head_words * 32 + tail.len()) as u64));
-                tail.extend_from_slice(&crate::checkpoint::w64(b.len() as u64));
-                tail.extend_from_slice(b);
-                let pad = (32 - b.len() % 32) % 32;
-                tail.extend(std::iter::repeat_n(0u8, pad));
+                push_bytes(&mut tail, b);
+            }
+            Arg::BytesList(xs) => {
+                head.push(crate::checkpoint::w64((head_words * 32 + tail.len()) as u64));
+                tail.extend_from_slice(&crate::checkpoint::w64(xs.len() as u64));
+                let mut elements = Vec::new();
+                for x in *xs {
+                    tail.extend_from_slice(&crate::checkpoint::w64((xs.len() * 32 + elements.len()) as u64));
+                    push_bytes(&mut elements, x);
+                }
+                tail.extend_from_slice(&elements);
             }
             Arg::U64s(xs) => {
                 head.push(crate::checkpoint::w64((head_words * 32 + tail.len()) as u64));
@@ -90,11 +106,14 @@ pub fn init_genesis(c: &Checkpoint, not_after: u64, sig256: &[u8]) -> Vec<u8> {
     )
 }
 
-/// `submitCheckpoint(parentId, next, forkDepth, mn, depositBlocks, proof)`: `deposit_blocks` are the heights of
-/// the whole blocks the proof gave (C1, re-audit n°2: public value 23, published in `CheckpointAccepted`).
-pub fn submit_checkpoint(parent: &[u8; 32], next: &Checkpoint, fork_depth: u8, mn: &Mn, deposit_blocks: &[u64], proof: &[u8]) -> Vec<u8> {
+/// `submitCheckpoint(parentId, next, forkDepth, mn, depositBlocks, proof, cosignatures)`: `deposit_blocks` are the
+/// heights of the whole blocks the proof gave (C1, re-audit n°2: public value 23, published in `CheckpointAccepted`);
+/// v1.7.4 (Q-3, G2): `cosignatures`, QUORUM 65-byte signatures of `cosignDigest(parent, next)` at least, by distinct
+/// signers in ascending address order.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_checkpoint(parent: &[u8; 32], next: &Checkpoint, fork_depth: u8, mn: &Mn, deposit_blocks: &[u64], proof: &[u8], cosignatures: &[Vec<u8>]) -> Vec<u8> {
     encode_call(
-        &format!("submitCheckpoint(bytes32,{CHECKPOINT_TUPLE},uint8,{MN_TUPLE},uint64[],bytes)"),
+        &format!("submitCheckpoint(bytes32,{CHECKPOINT_TUPLE},uint8,{MN_TUPLE},uint64[],bytes,bytes[])"),
         &[
             Arg::Words(vec![*parent]),
             Arg::Words(next.words().to_vec()),
@@ -102,6 +121,7 @@ pub fn submit_checkpoint(parent: &[u8; 32], next: &Checkpoint, fork_depth: u8, m
             Arg::Words(mn.words().to_vec()),
             Arg::U64s(deposit_blocks),
             Arg::Bytes(proof),
+            Arg::BytesList(cosignatures),
         ],
     )
 }

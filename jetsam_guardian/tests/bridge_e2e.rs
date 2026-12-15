@@ -127,7 +127,7 @@ fn deposit_advance_checkpoint_finality_and_repayment_on_the_real_contract() {
     // C1 (re-audit n°2): the heights of the whole blocks the proof gives, the deposit blocks of ]10 ; 52]
     assert_eq!(s.deposit_blocks, vec![30, 31, 33]);
     let pv = public_values(&s.parent, &s.next, s.fork_depth, anchor_base, &s.bridge_tip_block, &s.bridge_tip_locked_block, &s.mn, &s.deposit_blocks);
-    let r = relay.send(&l1, &bridge, &l1::submit_checkpoint(&s.parent, &s.next, s.fork_depth, &s.mn, &s.deposit_blocks, &mock_proof(&pv)), "submitCheckpoint").unwrap();
+    let r = relay.send(&l1, &bridge, &l1::submit_checkpoint(&s.parent, &s.next, s.fork_depth, &s.mn, &s.deposit_blocks, &mock_proof(&pv), &[]), "submitCheckpoint").unwrap();
     assert!(r.status, "submitCheckpoint");
     // C1: the real contract's CheckpointAccepted carries the heights, as the relayer reads them back
     let ev = r.logs.iter().find(|lg| lg["topics"][0].as_str() == Some(l1::TOPIC_CHECKPOINT_ACCEPTED)).expect("CheckpointAccepted");
@@ -148,7 +148,7 @@ fn deposit_advance_checkpoint_finality_and_repayment_on_the_real_contract() {
     let third = relayer::plan_submission(relayer::Mn5Rule::V3Tn1, &longer, &only_genesis, &gid, &gcp.cum_work, &s.next.tip_block_id, &s.next.locked_block_id, GL, &found, &[], now(&l1) + 60, relayer::deposit_blocks_bound(3_000_000, 25)).unwrap();
     assert!(third.mn.tip_on_branch && third.parent == gid && third.next.height == 61);
     let tpv = public_values(&third.parent, &third.next, 0, anchor_base, &s.next.tip_block_id, &s.next.locked_block_id, &third.mn, &third.deposit_blocks);
-    let refused = sender(GENESIS_KEY, &gd).send(&l1, &bridge, &l1::submit_checkpoint(&gid, &third.next, 0, &third.mn, &third.deposit_blocks, &mock_proof(&tpv)), "submitCheckpoint");
+    let refused = sender(GENESIS_KEY, &gd).send(&l1, &bridge, &l1::submit_checkpoint(&gid, &third.next, 0, &third.mn, &third.deposit_blocks, &mock_proof(&tpv), &[]), "submitCheckpoint");
     let err = format!("{:#}", refused.err().expect("a same-chain point that does not extend the tip"));
     assert!(err.contains(&hex::encode(l1::selector("MustExtendTip()"))), "MustExtendTip: {err}");
     assert_eq!(word_u64(&view(&l1, &bridge, "lastSwitchAt()", &[]), 0), switched);
