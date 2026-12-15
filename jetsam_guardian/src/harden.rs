@@ -57,11 +57,63 @@ pub fn memory_gate(h: &Hardened, holds_hot_key: bool, allow_unlocked: bool) -> a
 
 /// Harden this process (see the module).
 pub fn harden() -> Hardened {
+    harden_with(true)
+}
+
+/// v1.7.4 (cosign_only): [`harden`] without `mlockall` (the process may go to swap: it holds the chain's public data);
+/// the co-signing key and the stack it is used on are locked alone (`cosign::LockedSigner`, [`lock_region`],
+/// [`lock_this_threads_stack`]). `memory_locked` says so.
+pub fn harden_key_pages_only() -> Hardened {
+    harden_with(false)
+}
+
+/// `mlock` of `[ptr, ptr + len)` (the pages that hold it).
+pub fn lock_region(ptr: *const u8, len: usize) -> std::io::Result<()> {
+    // SAFETY: mlock reads no memory; the range is the caller's live object.
+    if unsafe { libc::mlock(ptr.cast(), len) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// `mlock` of the whole stack of the calling thread (a thread spawned with a bounded stack; not the main thread, whose
+/// stack grows on demand); its size in bytes.
+pub fn lock_this_threads_stack() -> std::io::Result<usize> {
+    // SAFETY: pthread_getattr_np fills `attr` for the calling thread, destroyed after; the stack range it gives is
+    // this thread's mapped stack.
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+            return Err(std::io::Error::other("pthread_getattr_np failed"));
+        }
+        let (mut addr, mut size) = (std::ptr::null_mut(), 0usize);
+        let r = libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
+        libc::pthread_attr_destroy(&mut attr);
+        if r != 0 {
+            return Err(std::io::Error::other("pthread_attr_getstack failed"));
+        }
+        lock_region(addr as *const u8, size)?;
+        Ok(size)
+    }
+}
+
+/// `VmLck` of this process (`/proc/self/status`), bytes.
+pub fn locked_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = s.lines().find(|l| l.starts_with("VmLck:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+fn harden_with(lock_all: bool) -> Hardened {
     // SAFETY: prctl, setrlimit, getrlimit and mlockall on this process, with valid arguments.
     unsafe {
         let dumpable_off = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0;
         let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         let core_off = libc::setrlimit(libc::RLIMIT_CORE, &zero) == 0;
+        if !lock_all {
+            return Hardened { dumpable_off, core_off, memory_locked: Err("not requested: cosign_only locks its key's pages only".into()) };
+        }
         let mut memlock = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         let soft = if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut memlock) == 0 { memlock.rlim_cur } else { 0 };
         let memory_locked = if !may_lock_all(soft, cap_eff()) {

@@ -299,3 +299,19 @@ fn the_http_reader_takes_one_bounded_post_cosign() {
     let resp = String::from_utf8(http_response(200, "{}")).unwrap();
     assert!(resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.ends_with("\r\n\r\n{}") && resp.contains("Content-Length: 2"));
 }
+
+/// v1.7.4 (c): a lock refused is no start, checked before the key file is even opened.
+#[test]
+fn a_refused_lock_is_no_start() {
+    let none = std::path::Path::new("/nonexistent/cosign.key");
+    let refuse_stack = || -> std::io::Result<usize> { Err(std::io::Error::from_raw_os_error(libc::ENOMEM)) };
+    let stack_ok = || -> std::io::Result<usize> { Ok(0) };
+    let lock_ok = |_: *const u8, _: usize| -> std::io::Result<()> { Ok(()) };
+    let refuse = |_: *const u8, _: usize| -> std::io::Result<()> { Err(std::io::Error::from_raw_os_error(libc::EPERM)) };
+    let e = LockedSigner::spawn_with(none, refuse_stack, lock_ok).err().unwrap().to_string();
+    assert!(e.contains("stack refused") && e.contains("does not start"), "{e}");
+    let e = LockedSigner::spawn_with(none, stack_ok, refuse).err().unwrap().to_string();
+    assert!(e.contains("key's page refused") && e.contains("does not start"), "{e}");
+    let e = LockedSigner::spawn_with(none, stack_ok, lock_ok).err().unwrap().to_string();
+    assert!(e.contains("/nonexistent/cosign.key"), "{e}");
+}

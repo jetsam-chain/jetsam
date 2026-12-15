@@ -198,7 +198,7 @@ struct Relay {
 /// v1.7.4: the co-signer's service: its key (one of the bridge's five signers, EIP-712 digests only), its loopback
 /// listener, what it read at its last step.
 struct CosignService {
-    key: jetsam_guardian::l1tx::HotKey,
+    key: cosign::LockedSigner,
     listener: std::net::TcpListener,
     chain_id: u64,
     bridge: [u8; 20],
@@ -1371,8 +1371,10 @@ fn operator(cfg: &RelayConfig, cmd: &[String]) -> anyhow::Result<()> {
 }
 
 fn run() -> anyhow::Result<()> {
-    // A5-15, decision 10 of the audit A5: hardened before anything is read (the hot key in clear, 0600)
-    let h = jetsam_guardian::harden::harden();
+    // A5-15, decision 10 of the audit A5: hardened before anything is read (the hot key in clear, 0600). v1.7.4:
+    // `jg-relay cosign` (a co-signer) locks its key's pages only, never the whole process (the operator's decision (c))
+    let cosign_cmd = std::env::args().nth(1).as_deref() == Some("cosign");
+    let h = if cosign_cmd { jetsam_guardian::harden::harden_key_pages_only() } else { jetsam_guardian::harden::harden() };
     log(&format!(
         "hardened: dumpable {}, core dumps {}, memory {}",
         if h.dumpable_off { "off" } else { "ON (prctl refused)" },
@@ -1383,8 +1385,13 @@ fn run() -> anyhow::Result<()> {
         }
     ));
     anyhow::ensure!(h.dumpable_off && h.core_off, "the process cannot be hardened: jg-relay does not start");
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
     let allow_unlocked = args.iter().any(|a| a == jetsam_guardian::harden::ALLOW_UNLOCKED_MEMORY);
+    if cosign_cmd {
+        anyhow::ensure!(!allow_unlocked, "jg-relay cosign: {} is refused (the key's pages are locked, or no start)", jetsam_guardian::harden::ALLOW_UNLOCKED_MEMORY);
+        args.remove(1);
+        anyhow::ensure!(args.len() == 3 && args[1] == "--config", "jg-relay cosign --config <relay.toml> (nothing else)");
+    }
     let args: Vec<String> = args.into_iter().filter(|a| a != jetsam_guardian::harden::ALLOW_UNLOCKED_MEMORY).collect();
     // The fast lane's dry run (RETOUR-RAPIDE SPEC §10): RPC reads only, a throwaway key, nothing sent.
     if args.get(1).map(String::as_str) == Some("fast-dry-run") {
@@ -1429,6 +1436,11 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     let (cfg, digest) = config(&args)?;
+    anyhow::ensure!(
+        cfg.cosign.is_some() == cosign_cmd,
+        "{}: jg-relay does not start",
+        if cosign_cmd { "jg-relay cosign needs a [cosign] section" } else { "a [cosign] configuration runs as `jg-relay cosign --config <file>`" }
+    );
     if let Some(i) = args.iter().position(|a| a == "--config") {
         let rest: Vec<String> = args.iter().skip(i + 2).cloned().collect();
         if !rest.is_empty() {
@@ -1437,9 +1449,20 @@ fn run() -> anyhow::Result<()> {
     }
     // E-2: the hot key is held in locked memory only, unless the operator's explicit flag (an ALERT then); a co-signer
     // holds its co-signing key
-    let gate = jetsam_guardian::harden::memory_gate(&h, cfg.cosign.is_some() || cfg.signer.holds_hot_key(cfg.profile()?), allow_unlocked);
-    if let Some(alert) = gate.map_err(|e| anyhow::anyhow!("{e:#}: jg-relay does not start"))? {
-        log(&alert);
+    // (a co-signer: its key's pages locked by cosign::LockedSigner, or no start; read before any socket)
+    let mut cosign_key = match &cfg.cosign {
+        Some(x) => {
+            let key = cosign::LockedSigner::spawn(&x.key_file).map_err(|e| anyhow::anyhow!("{e:#}: jg-relay does not start"))?;
+            log(&format!("COSIGN_ONLY: key and signing stack locked alone, VmLck {} bytes (no mlockall)", jetsam_guardian::harden::locked_bytes().unwrap_or(0)));
+            Some(key)
+        }
+        None => None,
+    };
+    if !cosign_cmd {
+        let gate = jetsam_guardian::harden::memory_gate(&h, cfg.signer.holds_hot_key(cfg.profile()?), allow_unlocked);
+        if let Some(alert) = gate.map_err(|e| anyhow::anyhow!("{e:#}: jg-relay does not start"))? {
+            log(&alert);
+        }
     }
     unsafe {
         libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
@@ -1540,10 +1563,10 @@ fn run() -> anyhow::Result<()> {
     let cosign = match &cfg.cosign {
         None => None,
         Some(x) => {
-            let key = jetsam_guardian::l1tx::HotKey::load(&x.key_file)?;
+            let key = cosign_key.take().ok_or_else(|| anyhow::anyhow!("the co-signing key was not read"))?;
             let listener = std::net::TcpListener::bind(&x.listen).map_err(|e| anyhow::anyhow!("[cosign] listen {}: {e}: jg-relay does not start", x.listen))?;
             listener.set_nonblocking(true)?;
-            log(&format!("COSIGN_ONLY: co-signer 0x{} listening on {}; this process sends nothing to the L1", hex::encode(key.address()), x.listen));
+            log(&format!("COSIGN_ONLY: co-signer 0x{} listening on {}; this process sends nothing to the L1", hex::encode(cosign::Cosigner::address(&key)), x.listen));
             Some(CosignService { key, listener, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
         }
     };

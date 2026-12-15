@@ -202,7 +202,7 @@ impl Response {
 /// up to its node's tip (`caught_up`), the bridge genesis's locked height `gl` (None: no genesis yet).
 #[allow(clippy::too_many_arguments)]
 pub fn answer(
-    key: &HotKey,
+    key: &dyn Cosigner,
     chain_id: u64,
     bridge: &[u8; 20],
     chain: &Chain,
@@ -220,15 +220,116 @@ pub fn answer(
         return Response::refused(Refusal::NotReady("this node's chain is still being read".into()).code());
     }
     match verdict(chain, index, gl, &req.checkpoint, &req.omitted) {
-        Ok(()) => {
-            let sig = sign(key, &digest(chain_id, bridge, &req.parent, &req.checkpoint));
-            Response {
+        Ok(()) => match key.sign_digest(&digest(chain_id, bridge, &req.parent, &req.checkpoint)) {
+            Ok(sig) => Response {
                 signer: Some(format!("0x{}", hex::encode(key.address()))),
                 signature: Some(format!("0x{}", hex::encode(sig))),
                 refusal: None,
-            }
-        }
+            },
+            Err(e) => Response::refused(Refusal::NotReady(format!("the signing thread: {e:#}")).code()),
+        },
         Err(r) => Response::refused(r.code()),
+    }
+}
+
+/// What signs a co-signature: the co-signer's [`LockedSigner`] (jg-relay), a [`HotKey`] in tests.
+pub trait Cosigner {
+    fn address(&self) -> [u8; 20];
+    fn sign_digest(&self, digest: &[u8; 32]) -> anyhow::Result<[u8; 65]>;
+}
+
+impl Cosigner for HotKey {
+    fn address(&self) -> [u8; 20] {
+        HotKey::address(self)
+    }
+    fn sign_digest(&self, digest: &[u8; 32]) -> anyhow::Result<[u8; 65]> {
+        Ok(sign(self, digest))
+    }
+}
+
+/// The stack of the co-signer's signing thread: locked whole (an ECDSA nonce is as secret as the key).
+pub const SIGNER_STACK_BYTES: usize = 128 * 1024;
+
+type SignRequest = ([u8; 32], std::sync::mpsc::SyncSender<[u8; 65]>);
+
+/// v1.7.4 (cosign_only, the operator's decision (c)): the co-signing key read, held and used in one thread whose whole
+/// stack is locked (`mlock`), in a heap slot locked before the key is written to it; nothing else of the process is
+/// locked (no `mlockall`). The key's scalar is zeroed when the thread ends (`ecdsa::SigningKey` drops with
+/// `zeroize`). A lock refused is no start, with no way around it.
+pub struct LockedSigner {
+    address: [u8; 20],
+    requests: Option<std::sync::mpsc::Sender<SignRequest>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LockedSigner {
+    pub fn spawn(key_file: &std::path::Path) -> anyhow::Result<Self> {
+        Self::spawn_with(key_file, crate::harden::lock_this_threads_stack, crate::harden::lock_region)
+    }
+
+    /// [`LockedSigner::spawn`] with its two locks given (a test makes one refuse).
+    pub fn spawn_with(
+        key_file: &std::path::Path,
+        lock_stack: fn() -> std::io::Result<usize>,
+        lock: fn(*const u8, usize) -> std::io::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let path = key_file.to_path_buf();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<[u8; 20], String>>(1);
+        let (requests, inbox) = std::sync::mpsc::channel::<SignRequest>();
+        let thread = std::thread::Builder::new().name("cosign-key".into()).stack_size(SIGNER_STACK_BYTES).spawn(move || {
+            if let Err(e) = lock_stack() {
+                let _ = ready_tx.send(Err(format!("mlock of the signing thread's stack refused: {e}")));
+                return;
+            }
+            let mut slot = Box::<HotKey>::new_uninit();
+            if let Err(e) = lock(slot.as_ptr().cast(), std::mem::size_of::<HotKey>()) {
+                let _ = ready_tx.send(Err(format!("mlock of the key's page refused: {e}")));
+                return;
+            }
+            let key = match HotKey::load(&path) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                    return;
+                }
+            };
+            slot.write(key);
+            // SAFETY: written just above.
+            let key = unsafe { slot.assume_init() };
+            let _ = ready_tx.send(Ok(key.address()));
+            while let Ok((d, reply)) = inbox.recv() {
+                let _ = reply.send(sign(&key, &d));
+            }
+        })?;
+        let address = match ready_rx.recv() {
+            Ok(Ok(a)) => a,
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                anyhow::bail!("{e}: the co-signer does not start (raise RLIMIT_MEMLOCK above {} KiB, or grant CAP_IPC_LOCK)", SIGNER_STACK_BYTES / 1024 + 8);
+            }
+            Err(_) => anyhow::bail!("the signing thread ended before its key was read"),
+        };
+        Ok(LockedSigner { address, requests: Some(requests), thread: Some(thread) })
+    }
+}
+
+impl Cosigner for LockedSigner {
+    fn address(&self) -> [u8; 20] {
+        self.address
+    }
+    fn sign_digest(&self, digest: &[u8; 32]) -> anyhow::Result<[u8; 65]> {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        self.requests.as_ref().ok_or_else(|| anyhow::anyhow!("signer stopped"))?.send((*digest, reply)).map_err(|_| anyhow::anyhow!("the signing thread ended"))?;
+        answer.recv().map_err(|_| anyhow::anyhow!("the signing thread ended"))
+    }
+}
+
+impl Drop for LockedSigner {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
