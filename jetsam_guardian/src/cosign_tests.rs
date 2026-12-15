@@ -3,6 +3,7 @@ use crate::checkpoint::Deposit;
 use crate::fill::FoundDeposit;
 use crate::relayer::{deposits_upto, honest};
 use crate::testkit;
+use std::cell::RefCell;
 
 /// The bridge genesis's locked height of these tests.
 const GL: u64 = 10;
@@ -387,4 +388,98 @@ fn the_switch_height_is_the_rotation_to_this_bridge_with_a_minter() {
     assert_eq!(switch_height(&table, &[0x3c; 20]), Some(73_920));
     assert_eq!(switch_height(&table, &[0x2b; 20]), None, "a rotation without a snapshot minter");
     assert_eq!(switch_height(&table, &[0x77; 20]), None);
+}
+
+// ---------------------------------------------------------------- G4: the cold key, by hand (`jg-relay cosign --manual`)
+
+/// The same checks as the service; the operator is asked (French summary) only once they pass, and signs only on OUI.
+#[test]
+fn the_cold_key_signs_by_hand_only_its_chains_point_and_only_when_confirmed() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    let req = ManualRequest::Checkpoint(request(cp));
+    let shown = RefCell::new(Vec::<String>::new());
+    let no = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut |s| { shown.borrow_mut().push(s.to_string()); false });
+    assert!(no.signature.is_none() && no.refusal.as_deref().unwrap().contains("did not confirm"), "{no:?}");
+    assert_eq!(shown.borrow().len(), 1);
+    let s = &shown.borrow()[0];
+    assert!(s.contains("Point de contrôle") && s.contains(&format!("hauteur {}", cp.height)) && s.contains(&format!("hauteur verrouillée {}", cp.locked_height)), "{s}");
+    assert!(s.contains(&hex::encode(manual_digest(&req).unwrap())), "the digest shown: {s}");
+    let yes = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut |_| true);
+    let sig: [u8; 65] = hex::decode(yes.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
+    assert_eq!(signer_of(&manual_digest(&req).unwrap(), &sig).unwrap(), key.address());
+    let mut bad = cp;
+    bad.deposit_root = [9; 32];
+    let asked = std::cell::Cell::new(false);
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &ManualRequest::Checkpoint(request(bad)), &mut |_| { asked.set(true); true });
+    assert_eq!(r.refusal.as_deref(), Some("MISMATCH depositRoot"));
+    assert!(!asked.get(), "never shown to the operator");
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, None, &req, &mut |_| { asked.set(true); true });
+    assert!(r.refusal.unwrap().starts_with("NOT_READY") && !asked.get(), "its chain still read");
+}
+
+/// The snapshot by hand: refused before R without asking; from R on, shown in French and signed on OUI.
+#[test]
+fn the_cold_key_signs_the_snapshot_by_hand_from_r_on() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let tip = c.tip_height();
+    let mut sr = snap_req(&[[0x0a; 20], [0x0b; 20], [0x0c; 20]], 3);
+    sr.bridge = format!("0x{}", hex::encode(BRIDGE));
+    let req = ManualRequest::Snapshot(sr);
+    let asked = std::cell::Cell::new(false);
+    let early = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip + 1), &req, &mut |_| { asked.set(true); true });
+    assert!(early.refusal.unwrap().contains("before R") && !asked.get());
+    let shown = RefCell::new(String::new());
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut |s| { *shown.borrow_mut() = s.to_string(); true });
+    assert!(r.signature.is_some(), "{r:?}");
+    let s = shown.borrow();
+    assert!(s.contains("Photo") && s.contains("3 détenteurs") && s.contains("N_G = 3"), "{s}");
+}
+
+/// The request file: a snapshot's or a checkpoint's, nothing else; its digest is the one the collector names.
+#[test]
+fn a_manual_request_is_a_checkpoints_or_the_snapshots() {
+    let (c, index) = setup();
+    let cp = honest_at(&c, &index, 60);
+    let rq = request(cp);
+    let parsed = parse_manual(&serde_json::to_vec(&rq).unwrap()).unwrap();
+    assert_eq!(parsed, ManualRequest::Checkpoint(rq.clone()));
+    assert_eq!(manual_digest(&parsed).unwrap(), digest(8453, &BRIDGE, &rep(0x66), &cp));
+    let sr = SnapshotRequest { bridge: format!("0x{}", hex::encode(BRIDGE)), ..snap_req(&[[0x0a; 20]], 3) };
+    let parsed = parse_manual(&serde_json::to_vec(&sr).unwrap()).unwrap();
+    assert_eq!(manual_digest(&parsed).unwrap(), snapshot_digest(8453, &BRIDGE, &[[0x0a; 20]], 3));
+    assert!(parse_manual(b"{\"anything\": 1}").is_err());
+    assert!(parse_manual(b"not json").is_err());
+}
+
+/// The end of `cosign --manual`: a signature of the named digest by this key goes to a NEW file; a refusal says why
+/// in French and writes nothing; an existing file is never overwritten.
+#[test]
+fn the_manual_signature_is_written_once_and_a_refusal_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let d = [0x5au8; 32];
+    let out = dir.path().join("signature.txt");
+    let good = Response { signer: None, signature: Some(format!("0x{}", hex::encode(sign(&key, &d)))), refusal: None };
+    let refused = |code: &str| Response { signer: None, signature: None, refusal: Some(code.into()) };
+    let e = finish_manual(&refused("MISMATCH depositRoot"), &d, &key.address(), &out).unwrap_err().to_string();
+    assert!(e.starts_with("NON signé") && e.contains("PAS notre chaîne"), "{e}");
+    assert!(finish_manual(&refused("NOT_READY the signing thread: the operator did not confirm"), &d, &key.address(), &out).unwrap_err().to_string().contains("pas tapé OUI"));
+    assert!(finish_manual(&refused("NOT_READY before R"), &d, &key.address(), &out).unwrap_err().to_string().contains("pas prêt"));
+    assert!(!out.exists(), "a refusal writes nothing");
+    let other = HotKey::from_bytes(&rep(0x43)).unwrap();
+    let theirs = Response { signature: Some(format!("0x{}", hex::encode(sign(&other, &d)))), ..good.clone() };
+    assert!(finish_manual(&theirs, &d, &key.address(), &out).is_err() && !out.exists(), "another key's");
+    let elsewhere = Response { signature: Some(format!("0x{}", hex::encode(sign(&key, &[1; 32])))), ..good.clone() };
+    assert!(finish_manual(&elsewhere, &d, &key.address(), &out).is_err() && !out.exists(), "another digest");
+    finish_manual(&good, &d, &key.address(), &out).unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.trim(), good.signature.clone().unwrap());
+    let a = crate::quorum::read_manual_signature(dir.path(), &[0u8; 32]);
+    assert!(a.is_err(), "named by its digest only");
+    std::fs::write(&out, "kept").unwrap();
+    assert!(finish_manual(&good, &d, &key.address(), &out).is_err(), "never over a file");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "kept");
 }

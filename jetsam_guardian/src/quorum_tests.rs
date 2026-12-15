@@ -122,3 +122,74 @@ fn the_cosigners_must_be_the_bridges_five_signers() {
     .unwrap();
     assert_eq!(cfg.signers().unwrap(), five.to_vec());
 }
+
+// ---------------------------------------------------------------- G4: the cold key (epyc1), signed by hand
+
+fn cfg_of(urls: &[&str]) -> QuorumConfig {
+    QuorumConfig {
+        cosigners: urls
+            .iter()
+            .enumerate()
+            .map(|(i, u)| CosignerEndpoint { name: format!("c{i}"), url: u.to_string(), signer: format!("0x{}", hex::encode([i as u8 + 1; 20])) })
+            .collect(),
+    }
+}
+
+/// A `manual:` co-signer (the cold key) is listed after every co-signer asked over HTTP (asked last: only when the
+/// hot ones fall short), with an absolute directory.
+#[test]
+fn the_cold_key_is_listed_last_with_an_absolute_directory() {
+    let h = "http://x.onion/cosign";
+    assert!(cfg_of(&[h, h, h, h, "manual:/var/lib/jg/cold"]).check_manual().is_ok());
+    assert!(cfg_of(&[h, h, h, h, h]).check_manual().is_ok(), "no cold key: nothing to check");
+    assert!(cfg_of(&[h, h, "manual:/var/lib/jg/cold", h, h]).check_manual().is_err(), "before a hot one");
+    assert!(cfg_of(&[h, h, h, h, "manual:cold"]).check_manual().is_err(), "relative");
+    assert!(cfg_of(&[h, h, h, h, "manual:"]).check_manual().is_err(), "empty");
+    assert_eq!(manual_dir("manual:/a/b"), Some(std::path::Path::new("/a/b")));
+    assert_eq!(manual_dir("http://a/cosign"), None);
+}
+
+/// The request is written once (for the operator to carry to epyc1), the signature read when it is put back; until
+/// then the cold key "waits"; a signature by another key does not count (`checked`).
+#[test]
+fn the_cold_keys_request_is_written_and_its_signature_read_from_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keys();
+    let req = serde_json::json!({"bridge": "0x77", "what": "a request"});
+    assert!(write_manual_request(dir.path(), &DIGEST, &req).unwrap(), "written the first time");
+    assert!(!write_manual_request(dir.path(), &DIGEST, &req).unwrap(), "kept the second time");
+    let (rq, sg) = manual_paths(dir.path(), &DIGEST);
+    assert_eq!(rq.file_name().unwrap().to_str().unwrap(), format!("request-{}.json", hex::encode(DIGEST)));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&rq).unwrap()).unwrap(), req);
+    let waiting = read_manual_signature(dir.path(), &DIGEST).unwrap_err().to_string();
+    assert!(waiting.contains("waiting for the cold key") && waiting.contains(rq.to_str().unwrap()), "{waiting}");
+    std::fs::write(&sg, format!("0x{}\n", hex::encode(sign(&k[4], &DIGEST)))).unwrap();
+    let a = read_manual_signature(dir.path(), &DIGEST).unwrap();
+    assert_eq!(checked("cold", &Cosigner::address(&k[4]), &DIGEST, &a).unwrap(), sign(&k[4], &DIGEST).to_vec());
+    assert!(checked("cold", &Cosigner::address(&k[3]), &DIGEST, &a).is_err(), "another key's signature");
+}
+
+/// Two seeds down: the two hot signatures and the cold key's, put back between two rounds, make the quorum.
+#[test]
+fn two_seeds_down_the_cold_key_signed_by_hand_makes_the_third() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = keys();
+    let signers: Vec<[u8; 20]> = k.iter().map(Cosigner::address).collect();
+    let req = serde_json::json!({"x": 1});
+    let sigs = collect(&names(), &signers, &DIGEST, &mut |i| match i {
+        0 | 1 => Ok(signed(&k[i], &DIGEST)),
+        4 => {
+            write_manual_request(dir.path(), &DIGEST, &req)?;
+            read_manual_signature(dir.path(), &DIGEST)
+        }
+        _ => anyhow::bail!("connection refused"),
+    }, &mut |_| {
+        // the operator, between two rounds: signs the request on epyc1 and puts the file back
+        let (rq, sg) = manual_paths(dir.path(), &DIGEST);
+        assert!(rq.exists());
+        std::fs::write(sg, hex::encode(sign(&k[4], &DIGEST))).unwrap();
+    })
+    .expect("the quorum with the cold key");
+    let by: Vec<[u8; 20]> = sigs.iter().map(|s| signer_of(&DIGEST, s.as_slice().try_into().unwrap()).unwrap()).collect();
+    assert!(by.contains(&signers[4]));
+}

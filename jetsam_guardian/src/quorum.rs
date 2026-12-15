@@ -140,6 +140,72 @@ pub fn ask_http(egress: &crate::rpc::Egress, url: &str, req: &impl serde::Serial
     Ok(serde_json::from_value(v)?)
 }
 
+// ---------------------------------------------------------------- G4: the cold key (epyc1), signed by hand
+
+/// A co-signer whose URL is `manual:<absolute directory>`: the cold key, never reached over the network. The
+/// collector writes the request there (`request-<digest>.json`), the operator carries it to epyc1, signs it with
+/// `jg-relay cosign --manual` and puts `signature-<digest>.txt` back.
+pub const MANUAL: &str = "manual:";
+
+/// The directory of a `manual:` co-signer.
+pub fn manual_dir(url: &str) -> Option<&std::path::Path> {
+    url.strip_prefix(MANUAL).map(std::path::Path::new)
+}
+
+impl QuorumConfig {
+    /// The cold key is asked last (only when the hot co-signers fall short): every `manual:` co-signer after every
+    /// HTTP one, its directory absolute.
+    pub fn check_manual(&self) -> anyhow::Result<()> {
+        let mut seen_manual = false;
+        for c in &self.cosigners {
+            match manual_dir(&c.url) {
+                Some(d) => {
+                    anyhow::ensure!(d.is_absolute(), "[quorum] {}: {} is not an absolute directory", c.name, c.url);
+                    seen_manual = true;
+                }
+                None => anyhow::ensure!(!seen_manual, "[quorum] {}: listed after a manual: co-signer (the cold key is asked last)", c.name),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The request's and the signature's files of `digest` in `dir`.
+pub fn manual_paths(dir: &std::path::Path, digest: &[u8; 32]) -> (std::path::PathBuf, std::path::PathBuf) {
+    let d = hex::encode(digest);
+    (dir.join(format!("request-{d}.json")), dir.join(format!("signature-{d}.txt")))
+}
+
+/// Writes the request of `digest` for the operator (whole, then renamed); false: already there.
+pub fn write_manual_request(dir: &std::path::Path, digest: &[u8; 32], req: &impl serde::Serialize) -> anyhow::Result<bool> {
+    let (rq, _) = manual_paths(dir, digest);
+    if rq.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = rq.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(req)?)?;
+    std::fs::rename(&tmp, &rq)?;
+    Ok(true)
+}
+
+/// The cold key's answer: the signature put back (hex, checked by [`checked`] as any other), or waiting.
+pub fn read_manual_signature(dir: &std::path::Path, digest: &[u8; 32]) -> anyhow::Result<Response> {
+    let (rq, sg) = manual_paths(dir, digest);
+    match std::fs::read_to_string(&sg) {
+        Ok(text) => {
+            let hex = text.trim().trim_start_matches("0x").to_string();
+            Ok(Response { signer: None, signature: Some(format!("0x{hex}")), refusal: None })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+            "waiting for the cold key: {} to sign on epyc1 (jg-relay cosign --manual), its signature into {}",
+            rq.display(),
+            sg.display()
+        ),
+        Err(e) => anyhow::bail!("{}: {e}", sg.display()),
+    }
+}
+
 #[cfg(test)]
 #[path = "quorum_tests.rs"]
 mod tests;

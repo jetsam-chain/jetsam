@@ -215,7 +215,8 @@ const COSIGN_ASK_SECS: u64 = 60;
 /// listener, what it read at its last step.
 struct CosignService {
     key: cosign::LockedSigner,
-    listener: std::net::TcpListener,
+    /// None: `cosign --manual` (G4, the cold key: one request read from a file, no socket).
+    listener: Option<std::net::TcpListener>,
     chain_id: u64,
     bridge: [u8; 20],
     /// The bridge genesis's locked height (`anchorBase() − 1`), None before the genesis.
@@ -1095,12 +1096,29 @@ impl Relay {
         let req = cosign::Request { bridge: self.bridge.clone(), chain_id: q.chain_id, parent: s.parent, checkpoint: s.next, omitted: s.omitted.clone() };
         let digest = cosign::digest(q.chain_id, &q.bridge, &s.parent, &s.next);
         let every = self.while_proving_every;
+        // G4: a request newly written for the cold key, alerted before the next round (the operator has the rounds
+        // left to sign it on epyc1)
+        let cold = std::cell::RefCell::new(Vec::<String>::new());
         let collected = jetsam_guardian::quorum::collect(
             &q.names,
             &q.signers,
             &digest,
-            &mut |i| jetsam_guardian::quorum::ask_http(&q.egress, &q.urls[i], &req, Duration::from_secs(COSIGN_ASK_SECS)),
+            &mut |i| match jetsam_guardian::quorum::manual_dir(&q.urls[i]) {
+                Some(dir) => {
+                    if jetsam_guardian::quorum::write_manual_request(dir, &digest, &req)? {
+                        cold.borrow_mut().push(jetsam_guardian::quorum::manual_paths(dir, &digest).0.display().to_string());
+                    }
+                    jetsam_guardian::quorum::read_manual_signature(dir, &digest)
+                }
+                None => jetsam_guardian::quorum::ask_http(&q.egress, &q.urls[i], &req, Duration::from_secs(COSIGN_ASK_SECS)),
+            },
             &mut |d| {
+                for path in cold.borrow_mut().drain(..) {
+                    self.alert(
+                        "BRIDGE_COLD_KEY",
+                        &format!("the point T={} needs the cold key: sign {path} on epyc1 (jg-relay cosign --manual) within {} min", s.next.height, (d.as_secs() / 60) * (jetsam_guardian::quorum::ROUNDS as u64 - 1)),
+                    );
+                }
                 let until = std::time::Instant::now() + d;
                 while std::time::Instant::now() < until && !STOP.load(Ordering::SeqCst) {
                     std::thread::sleep(every.min(until.saturating_duration_since(std::time::Instant::now())));
@@ -1188,8 +1206,9 @@ impl Relay {
     /// [`COSIGN_PER_MINUTE`] a minute, each read within 5 s and bounded, `cosign::read_request`).
     fn serve_cosign(&mut self) {
         let Some(c) = self.cosign.as_mut() else { return };
+        let Some(listener) = c.listener.as_ref() else { return };
         loop {
-            let (mut conn, _) = match c.listener.accept() {
+            let (mut conn, _) = match listener.accept() {
                 Ok(x) => x,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
                 Err(e) => {
@@ -1444,11 +1463,20 @@ fn run() -> anyhow::Result<()> {
     ));
     anyhow::ensure!(h.dumpable_off && h.core_off, "the process cannot be hardened: jg-relay does not start");
     let mut args: Vec<String> = std::env::args().collect();
+    let mut manual: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
     let allow_unlocked = args.iter().any(|a| a == jetsam_guardian::harden::ALLOW_UNLOCKED_MEMORY);
     if cosign_cmd {
         anyhow::ensure!(!allow_unlocked, "jg-relay cosign: {} is refused (the key's pages are locked, or no start)", jetsam_guardian::harden::ALLOW_UNLOCKED_MEMORY);
         args.remove(1);
-        anyhow::ensure!(args.len() == 3 && args[1] == "--config", "jg-relay cosign --config <relay.toml> (nothing else)");
+        // G4: `--manual <request.json> <signature.txt>`, the cold key on epyc1: one request signed by hand
+        if args.len() == 6 && args[3] == "--manual" {
+            manual = Some((std::path::PathBuf::from(&args[4]), std::path::PathBuf::from(&args[5])));
+            args.truncate(3);
+        }
+        anyhow::ensure!(
+            args.len() == 3 && args[1] == "--config",
+            "jg-relay cosign --config <relay.toml> [--manual <request.json> <signature.txt>] (nothing else)"
+        );
     }
     let args: Vec<String> = args.into_iter().filter(|a| a != jetsam_guardian::harden::ALLOW_UNLOCKED_MEMORY).collect();
     // The fast lane's dry run (RETOUR-RAPIDE SPEC §10): RPC reads only, a throwaway key, nothing sent.
@@ -1566,6 +1594,8 @@ fn run() -> anyhow::Result<()> {
             let onchain: [[u8; 20]; 5] = std::array::from_fn(|i| raw[32 * i + 12..32 * i + 32].try_into().expect("20 bytes"));
             let signers = q.signers()?;
             jetsam_guardian::quorum::check_signers(&signers, &onchain).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            // G4: the cold key (manual:) asked last, its directory absolute
+            q.check_manual().map_err(|e| anyhow::anyhow!("{e:#}: jg-relay does not start"))?;
             log(&format!("QUORUM: {} co-signers, the bridge's signers() ({} needed)", signers.len(), jetsam_guardian::quorum::QUORUM));
             Some(Quorum {
                 names: q.cosigners.iter().map(|c| c.name.clone()).collect(),
@@ -1648,9 +1678,15 @@ fn run() -> anyhow::Result<()> {
         None => None,
         Some(x) => {
             let key = cosign_key.take().ok_or_else(|| anyhow::anyhow!("the co-signing key was not read"))?;
-            let listener = std::net::TcpListener::bind(&x.listen).map_err(|e| anyhow::anyhow!("[cosign] listen {}: {e}: jg-relay does not start", x.listen))?;
-            listener.set_nonblocking(true)?;
-            log(&format!("COSIGN_ONLY: co-signer 0x{} listening on {}; this process sends nothing to the L1", hex::encode(cosign::Cosigner::address(&key)), x.listen));
+            let listener = if manual.is_some() {
+                log(&format!("COSIGN_MANUAL: cold key 0x{}, one request signed by hand, no socket; this process sends nothing to the L1", hex::encode(cosign::Cosigner::address(&key))));
+                None
+            } else {
+                let listener = std::net::TcpListener::bind(&x.listen).map_err(|e| anyhow::anyhow!("[cosign] listen {}: {e}: jg-relay does not start", x.listen))?;
+                listener.set_nonblocking(true)?;
+                log(&format!("COSIGN_ONLY: co-signer 0x{} listening on {}; this process sends nothing to the L1", hex::encode(cosign::Cosigner::address(&key)), x.listen));
+                Some(listener)
+            };
             Some(CosignService { key, listener, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
         }
     };
@@ -1690,6 +1726,9 @@ fn run() -> anyhow::Result<()> {
     if again > 0 {
         r.save();
     }
+    if let Some((request, signature)) = manual {
+        return manual_sign(&mut r, &request, &signature);
+    }
     while !STOP.load(Ordering::SeqCst) {
         let stepped = if r.cosign.is_some() { r.cosign_step() } else { r.step() };
         match stepped {
@@ -1716,6 +1755,40 @@ fn run() -> anyhow::Result<()> {
     r.save();
     r.keep_chain(true);
     log("stopped");
+    Ok(())
+}
+
+/// G4: `jg-relay cosign --manual <request.json> <signature.txt>` on epyc1 (the cold key): this machine's chain read
+/// up to its node's tip, the request checked as the service checks it, shown in French; signed only on OUI, the
+/// signature written to a new file (never over one). Exit 0: signed.
+fn manual_sign(r: &mut Relay, request: &std::path::Path, signature: &std::path::Path) -> anyhow::Result<()> {
+    let req = cosign::parse_manual(&std::fs::read(request).map_err(|e| anyhow::anyhow!("{}: {e}", request.display()))?)?;
+    let digest = cosign::manual_digest(&req)?;
+    anyhow::ensure!(!signature.exists(), "{} existe déjà : rien n'est écrasé, rien n'est signé", signature.display());
+    eprintln!("Lecture de la chaîne sur le nœud de cette machine…");
+    loop {
+        anyhow::ensure!(!STOP.load(Ordering::SeqCst), "arrêté : rien n'est signé");
+        if let Err(e) = r.cosign_step() {
+            log(&format!("step: {e:#}"));
+        }
+        r.save();
+        r.keep_chain(false);
+        if r.caught_up {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(r.cfg.poll_secs.max(1)));
+    }
+    let c = r.cosign.as_ref().ok_or_else(|| anyhow::anyhow!("no co-signing key"))?;
+    let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
+    let switch = cosign::switch_height(rotations, &c.bridge);
+    let a = cosign::answer_manual(&c.key, c.chain_id, &c.bridge, &r.chain, &r.archive.index, c.gl, r.caught_up, switch, &req, &mut |summary| {
+        eprintln!("\n{summary}\n\nTape OUI (en majuscules) puis Entrée pour signer ; n'importe quoi d'autre refuse :");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "OUI"
+    });
+    cosign::finish_manual(&a, &digest, &cosign::Cosigner::address(&c.key), signature)?;
+    log(&format!("COSIGN_MANUAL: signed 0x{} into {}", hex::encode(digest), signature.display()));
+    eprintln!("Signé. La signature est dans {} : la rapporter dans le dossier de la clé froide de r1 (même nom).", signature.display());
     Ok(())
 }
 

@@ -399,7 +399,16 @@ fn g2_jg_relay_does_not_start_without_the_bridges_five_signers() {
     // the four first co-signers only; then a stranger in the fifth's place
     let four = text[..text.rfind("[[quorum.cosigners]]").unwrap()].to_string();
     let stranger = format!("{four}[[quorum.cosigners]]\nname = \"x\"\nurl = \"http://127.0.0.1:9/cosign\"\nsigner = \"0x{}\"\n", "99".repeat(20));
-    for (name, toml, says) in [("none", head, "no [quorum]"), ("four", four, "not the bridge's signers()"), ("a stranger", stranger, "not the bridge's signers()")] {
+    // G4: the cold key (manual:) in the first place, before hot co-signers
+    let u = text.find("url = \"http://").expect("an http co-signer");
+    let end = u + text[u..].find('\n').unwrap();
+    let cold_first = format!("{}url = \"manual:/var/lib/jg/cold\"{}", &text[..u], &text[end..]);
+    for (name, toml, says) in [
+        ("none", head, "no [quorum]"),
+        ("four", four, "not the bridge's signers()"),
+        ("a stranger", stranger, "not the bridge's signers()"),
+        ("the cold key first", cold_first, "listed after a manual: co-signer"),
+    ] {
         std::fs::write(dir.join("q.toml"), &toml).unwrap();
         let log = std::fs::File::create(dir.join("q.log")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_jg-relay")).arg("--config").arg(dir.join("q.toml")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).spawn().unwrap();
@@ -408,6 +417,80 @@ fn g2_jg_relay_does_not_start_without_the_bridges_five_signers() {
         assert_eq!(code, Some(1), "{name}: log:\n{log}");
         assert!(log.contains(says) && log.contains("does not start"), "{name}: {log}");
     }
+}
+
+// ---------------------------------------------------------------- G4: the cold key by hand
+
+/// `jg-relay cosign --manual <request> <signature>` (the cold key on epyc1): its chain read, the request checked as
+/// the service checks it; a request for another bridge, or a snapshot this build has no R for, is refused in French
+/// before the operator is asked anything, and nothing is written; an existing signature file is never overwritten.
+#[test]
+fn g4_the_cold_key_by_hand_refuses_what_is_not_ours_without_asking_and_writes_nothing() {
+    if no_v1_7_clock() {
+        return;
+    }
+    let world = Arc::new(Mutex::new(L1World::new(100)));
+    let (l1_port, n0) = (l1(world.clone()), genesis_only());
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let key = dir.join("cold.key");
+    std::fs::write(&key, "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80").unwrap();
+    std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let toml = format!(
+        "network = \"{}\"\nl1_chain_id = 31337\nl1_bridge = \"{BRIDGE}\"\nl1_rpc = \"http://127.0.0.1:{l1_port}\"\ndeposits_from_height = {}\n\
+         state_dir = \"{}\"\npublish_dir = \"{}\"\npoll_secs = 1\nmin_nodes = 1\n\
+         [[nodes]]\nname = \"own\"\nrpc = \"http://127.0.0.1:{n0}\"\n[egress]\nmode = \"clearnet\"\n[prover]\nmode = \"none\"\n\
+         [cosign]\nonly = true\nlisten = \"127.0.0.1:0\"\nkey_file = {:?}\n",
+        hex::encode(testkit::genesis().id),
+        built_f().unwrap_or(128),
+        dir.join("state").display(),
+        dir.join("publish").display(),
+        key.display().to_string(),
+    );
+    std::fs::write(dir.join("cold.toml"), toml).unwrap();
+    let run = |request: &str, sig: &Path| -> (Option<i32>, String) {
+        std::fs::write(dir.join("request.json"), request).unwrap();
+        let log = std::fs::File::create(dir.join("cold.log")).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_jg-relay"))
+            .args(["cosign", "--config"])
+            .arg(dir.join("cold.toml"))
+            .arg("--manual")
+            .arg(dir.join("request.json"))
+            .arg(sig)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        // the operator would type OUI: never read when the request is refused first
+        let _ = child.stdin.take().unwrap().write_all(b"OUI\n");
+        let code = exited(child, 60);
+        (code, std::fs::read_to_string(dir.join("cold.log")).unwrap_or_default())
+    };
+    let sig = dir.join("signature.txt");
+    let other_bridge = json!({
+        "bridge": "0x1111111111111111111111111111111111111111", "chain_id": 31337, "parent": format!("0x{}", hex::encode([6u8; 32])),
+        "checkpoint": serde_json::to_value(point()).unwrap(), "omitted": []
+    });
+    let (code, log) = run(&other_bridge.to_string(), &sig);
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("COSIGN_MANUAL: cold key") && !log.contains("listening on"), "no socket: {log}");
+    assert!(log.contains("NON signé : ce n'est PAS notre chaîne") && !log.contains("Tape OUI"), "{log}");
+    assert!(!sig.exists());
+    let snapshot = json!({"bridge": BRIDGE, "chain_id": 31337, "holders": [format!("0x{}", "0a".repeat(20))], "next_burn_index": 3});
+    let (code, log) = run(&snapshot.to_string(), &sig);
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("NON signé") && log.contains("switches to no snapshot") && !log.contains("Tape OUI"), "{log}");
+    assert!(!sig.exists());
+    std::fs::write(&sig, "kept").unwrap();
+    let (code, log) = run(&snapshot.to_string(), &sig);
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("existe déjà"), "{log}");
+    assert_eq!(std::fs::read_to_string(&sig).unwrap(), "kept");
+    // a half form is no manual mode
+    let out = Command::new(env!("CARGO_BIN_EXE_jg-relay")).args(["cosign", "--config"]).arg(dir.join("cold.toml")).arg("--manual").arg(dir.join("request.json")).stdin(Stdio::null()).output().unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("[--manual <request.json> <signature.txt>]"));
 }
 
 // ---------------------------------------------------------------- E-1

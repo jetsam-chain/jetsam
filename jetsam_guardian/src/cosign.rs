@@ -299,6 +299,132 @@ pub fn answer_snapshot(key: &dyn Cosigner, chain_id: u64, bridge: &[u8; 20], tip
     }
 }
 
+// ---------------------------------------------------------------- v1.7.4 G4: the cold key, by hand
+
+/// What the cold key (epyc1) is asked to sign by hand: the request file the collector wrote, a checkpoint's or the
+/// snapshot's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualRequest {
+    Checkpoint(Request),
+    Snapshot(SnapshotRequest),
+}
+
+/// The request file: the snapshot's shape, else a checkpoint's (both refuse unknown fields).
+pub fn parse_manual(bytes: &[u8]) -> anyhow::Result<ManualRequest> {
+    if let Ok(s) = serde_json::from_slice::<SnapshotRequest>(bytes) {
+        return Ok(ManualRequest::Snapshot(s));
+    }
+    serde_json::from_slice::<Request>(bytes)
+        .map(ManualRequest::Checkpoint)
+        .map_err(|e| anyhow::anyhow!("neither a checkpoint's nor the snapshot's request: {e}"))
+}
+
+/// The digest a request asks to sign (the collector's file names carry it).
+pub fn manual_digest(req: &ManualRequest) -> anyhow::Result<[u8; 32]> {
+    match req {
+        ManualRequest::Checkpoint(r) => Ok(digest(r.chain_id, &crate::fill::parse20(&r.bridge)?, &r.parent, &r.checkpoint)),
+        ManualRequest::Snapshot(s) => {
+            let holders = s.holders.iter().map(|h| crate::fill::parse20(h)).collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(snapshot_digest(s.chain_id, &crate::fill::parse20(&s.bridge)?, &holders, s.next_burn_index))
+        }
+    }
+}
+
+/// What the operator reads before typing OUI (in French: the operator reads no English).
+pub fn summary_fr(req: &ManualRequest) -> String {
+    let d = manual_digest(req).map(hex::encode).unwrap_or_else(|e| format!("illisible ({e:#})"));
+    match req {
+        ManualRequest::Checkpoint(r) => format!(
+            "Point de contrôle du pont {} (chaîne {}) :\n  hauteur {}, hauteur verrouillée {}, {} dépôt(s)\n  racine des dépôts 0x{}\n  \
+             point parent 0x{}\n  ce point 0x{}\n  blocs de dépôt laissés hors fenêtre : {}\n\
+             Vérifié sur le nœud de CETTE machine : c'est notre chaîne.\nCe qui sera signé : 0x{d}",
+            r.bridge,
+            r.chain_id,
+            r.checkpoint.height,
+            r.checkpoint.locked_height,
+            r.checkpoint.deposit_count,
+            hex::encode(r.checkpoint.deposit_root),
+            hex::encode(r.parent),
+            hex::encode(r.checkpoint.id()),
+            if r.omitted.is_empty() { "aucun".to_string() } else { format!("{:?}", r.omitted) }
+        ),
+        ManualRequest::Snapshot(s) => format!(
+            "Photo de l'ancien wJTM pour le pont {} (chaîne {}) :\n  {} détenteurs, N_G = {} (nextBurnIndex de l'ancien pont)\n  \
+             premier 0x…{}, dernier 0x…{}\n\
+             Vérifié sur le nœud de CETTE machine : la hauteur R est atteinte. Le contrat vérifie lui-même les soldes,\n\
+             l'offre et la pause de l'ancien pont.\nCe qui sera signé : 0x{d}",
+            s.bridge,
+            s.chain_id,
+            s.holders.len(),
+            s.next_burn_index,
+            s.holders.first().map(|h| h.trim_start_matches("0x").chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>()).unwrap_or_default(),
+            s.holders.last().map(|h| h.trim_start_matches("0x").chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>()).unwrap_or_default(),
+        ),
+    }
+}
+
+/// A signer that asks the operator first: `confirm` is called only when every check passed (the service signs only
+/// then), and the key signs only if it says yes.
+struct Confirmed<'a> {
+    key: &'a dyn Cosigner,
+    summary: String,
+    confirm: std::cell::RefCell<&'a mut dyn FnMut(&str) -> bool>,
+}
+
+impl Cosigner for Confirmed<'_> {
+    fn address(&self) -> [u8; 20] {
+        self.key.address()
+    }
+
+    fn sign_digest(&self, digest: &[u8; 32]) -> anyhow::Result<[u8; 65]> {
+        anyhow::ensure!((self.confirm.borrow_mut())(&self.summary), "the operator did not confirm");
+        self.key.sign_digest(digest)
+    }
+}
+
+/// `jg-relay cosign --manual`: the service's answer (the same checks against this machine's own chain), the operator
+/// asked once they pass. `r`: the build's R for this bridge ([`switch_height`]).
+#[allow(clippy::too_many_arguments)]
+pub fn answer_manual(
+    key: &dyn Cosigner,
+    chain_id: u64,
+    bridge: &[u8; 20],
+    chain: &Chain,
+    index: &BTreeMap<u64, Body>,
+    gl: Option<u64>,
+    caught_up: bool,
+    r: Option<u64>,
+    req: &ManualRequest,
+    confirm: &mut dyn FnMut(&str) -> bool,
+) -> Response {
+    let c = Confirmed { key, summary: summary_fr(req), confirm: std::cell::RefCell::new(confirm) };
+    match req {
+        ManualRequest::Checkpoint(q) => answer(&c, chain_id, bridge, chain, index, gl, caught_up, q),
+        ManualRequest::Snapshot(s) => answer_snapshot(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s),
+    }
+}
+
+/// The end of `cosign --manual`: a refusal said in French (nothing written); a signature of `digest` by `address`
+/// written to `out`, a NEW file (never over one).
+pub fn finish_manual(a: &Response, digest: &[u8; 32], address: &[u8; 20], out: &std::path::Path) -> anyhow::Result<()> {
+    let Some(sig) = &a.signature else {
+        let code = a.refusal.clone().unwrap_or_default();
+        let why = if code.starts_with("MISMATCH") {
+            "ce n'est PAS notre chaîne (ou pas notre pont) : ne jamais signer"
+        } else if code.contains("did not confirm") {
+            "tu n'as pas tapé OUI"
+        } else {
+            "le nœud de cette machine n'est pas prêt : réessayer plus tard"
+        };
+        anyhow::bail!("NON signé : {why} ({code})");
+    };
+    let bytes: [u8; 65] = hex::decode(sig.trim_start_matches("0x"))?.try_into().map_err(|_| anyhow::anyhow!("not a 65-byte signature"))?;
+    anyhow::ensure!(signer_of(digest, &bytes)? == *address, "the signature is not this key's over this request's digest");
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|e| anyhow::anyhow!("{}: {e}: rien n'est écrasé", out.display()))?;
+    std::io::Write::write_all(&mut f, format!("{sig}\n").as_bytes())?;
+    Ok(())
+}
+
 /// What signs a co-signature: the co-signer's [`LockedSigner`] (jg-relay), a [`HotKey`] in tests.
 pub trait Cosigner {
     fn address(&self) -> [u8; 20];
