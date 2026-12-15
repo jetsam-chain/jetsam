@@ -315,3 +315,76 @@ fn a_refused_lock_is_no_start() {
     let e = LockedSigner::spawn_with(none, stack_ok, lock_ok).err().unwrap().to_string();
     assert!(e.contains("/nonexistent/cosign.key"), "{e}");
 }
+
+// ---------------------------------------------------------------- v1.7.4 G2: the snapshot
+
+/// `SnapshotMinter.snapshotDigest(holders, 3)` of the real contract (forge, 15/12: the bridge of `SnapshotMint.t.sol`
+/// at 0xc7183455a4C133Ae270771860664b6B7ec320bB1 on chain 31337, holders 0x11…, 0x22…, 0x33…).
+#[test]
+fn the_snapshot_digest_is_the_contracts() {
+    let bridge = crate::fill::parse20("0xc7183455a4C133Ae270771860664b6B7ec320bB1").unwrap();
+    assert_eq!(hex::encode(domain_separator(31337, &bridge)), "290eb24fac70f2cbfd07de69d01b35d1baeb97c875afc5c690977fe039cac274");
+    let holders = [[0x11u8; 20], [0x22; 20], [0x33; 20]];
+    assert_eq!(hex::encode(snapshot_digest(31337, &bridge, &holders, 3)), "db5ce3d4b79215bee29a61afd75dbe57ee4f938563a51519dfacdadaa7d5ed70");
+}
+
+fn snap_req(holders: &[[u8; 20]], n: u64) -> SnapshotRequest {
+    SnapshotRequest {
+        bridge: "0x1111111111111111111111111111111111111111".into(),
+        chain_id: 8453,
+        holders: holders.iter().map(|h| format!("0x{}", hex::encode(h))).collect(),
+        next_burn_index: n,
+    }
+}
+
+/// The co-signer signs the snapshot only at or above R (its own node's tip), caught up; never before R.
+#[test]
+fn the_snapshot_is_signed_only_from_r_on() {
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let bridge = [0x11u8; 20];
+    let holders = [[0x0au8; 20], [0x0b; 20]];
+    let req = snap_req(&holders, 3);
+    let r = 73_920;
+    let before = answer_snapshot(&key, 8453, &bridge, r - 1, Some(r), true, &req);
+    assert_eq!(before.signature, None);
+    assert!(before.refusal.as_deref().unwrap().starts_with("NOT_READY before R"), "{before:?}");
+    let behind = answer_snapshot(&key, 8453, &bridge, r, Some(r), false, &req);
+    assert!(behind.refusal.as_deref().unwrap().starts_with("NOT_READY"));
+    let at = answer_snapshot(&key, 8453, &bridge, r, Some(r), true, &req);
+    let sig: [u8; 65] = hex::decode(at.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
+    assert_eq!(signer_of(&snapshot_digest(8453, &bridge, &holders, 3), &sig).unwrap(), key.address());
+    assert!(answer_snapshot(&key, 8453, &bridge, r + 10_000, Some(r), true, &req).signature.is_some());
+}
+
+/// No switch to this bridge in the build, another bridge or chain, a list the contract refuses, N_G = 0: no signature.
+#[test]
+fn a_snapshot_the_contract_would_refuse_is_never_signed() {
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let bridge = [0x11u8; 20];
+    let refused = |tip, r, req: &SnapshotRequest| answer_snapshot(&key, 8453, &bridge, tip, r, true, req).signature.is_none();
+    let ok = [[0x0au8; 20], [0x0b; 20]];
+    assert!(refused(100, None, &snap_req(&ok, 3)), "no R in this build for this bridge");
+    assert!(refused(100, Some(50), &SnapshotRequest { chain_id: 1, ..snap_req(&ok, 3) }));
+    assert!(refused(100, Some(50), &SnapshotRequest { bridge: "0x2222222222222222222222222222222222222222".into(), ..snap_req(&ok, 3) }));
+    assert!(refused(100, Some(50), &snap_req(&[], 3)), "empty");
+    assert!(refused(100, Some(50), &snap_req(&[[0x0b; 20], [0x0a; 20]], 3)), "not ascending");
+    assert!(refused(100, Some(50), &snap_req(&[[0x0a; 20], [0x0a; 20]], 3)), "twice");
+    assert!(refused(100, Some(50), &snap_req(&[[0u8; 20]], 3)), "the zero address");
+    assert!(refused(100, Some(50), &snap_req(&ok, 0)), "N_G = 0 leaves it open");
+    let many: Vec<[u8; 20]> = (1..=257u32).map(|i| { let mut a = [0u8; 20]; a[16..].copy_from_slice(&i.to_be_bytes()); a }).collect();
+    assert!(refused(100, Some(50), &snap_req(&many, 3)), "more than 256");
+    assert!(!refused(100, Some(50), &snap_req(&many[..256], 3)), "256 is the bound");
+}
+
+/// The build's R for a bridge: the height of the rotation to it that keeps the old bridge's fast lane.
+#[test]
+fn the_switch_height_is_the_rotation_to_this_bridge_with_a_minter() {
+    use jetsam_chain::consensus::destination::l1_read::L1BridgeParams;
+    use jetsam_chain::consensus::destination::state::BridgeRotation;
+    let p = |a: u8| L1BridgeParams { address: [a; 20], code_hash: [1; 32], withdrawals_slot: 9, genesis_id_slot: 13, genesis_id: [2; 32] };
+    let rot = |h, a, m: Option<[u8; 20]>| BridgeRotation { height: h, bridge: p(a), first_burn: 1_000_000, outstanding_ceil: None, snapshot_minter: m };
+    let table = [rot(900, 0x2b, None), rot(73_920, 0x3c, Some([0x5d; 20]))];
+    assert_eq!(switch_height(&table, &[0x3c; 20]), Some(73_920));
+    assert_eq!(switch_height(&table, &[0x2b; 20]), None, "a rotation without a snapshot minter");
+    assert_eq!(switch_height(&table, &[0x77; 20]), None);
+}

@@ -232,6 +232,73 @@ pub fn answer(
     }
 }
 
+// ---------------------------------------------------------------- v1.7.4 G2: the snapshot
+
+/// `SNAPSHOT_TYPEHASH` of `SnapshotMinter`.
+pub const SNAPSHOT_TYPE: &str = "Snapshot(bytes32 holders,uint64 nextBurnIndex)";
+/// `MAX_SNAPSHOT_HOLDERS` of `SnapshotMinter`.
+pub const MAX_SNAPSHOT_HOLDERS: usize = 256;
+
+/// `snapshotDigest(holders, n)` of the bridge's `SnapshotMinter`: the bridge's domain, `abi.encodePacked(holders)`
+/// one word per address.
+pub fn snapshot_digest(chain_id: u64, bridge: &[u8; 20], holders: &[[u8; 20]], n: u64) -> [u8; 32] {
+    let packed: Vec<u8> = holders.iter().flat_map(word_addr).collect();
+    let mut s = Vec::with_capacity(3 * 32);
+    s.extend_from_slice(&keccak256(SNAPSHOT_TYPE.as_bytes()));
+    s.extend_from_slice(&keccak256(&packed));
+    s.extend_from_slice(&word_u64(n));
+    let mut pre = Vec::with_capacity(2 + 64);
+    pre.extend_from_slice(b"\x19\x01");
+    pre.extend_from_slice(&domain_separator(chain_id, bridge));
+    pre.extend_from_slice(&keccak256(&s));
+    keccak256(&pre)
+}
+
+/// The snapshot's request (G, after R): the old wJTM's holders, ascending, and N_G (the old bridge's
+/// `nextBurnIndex`). The contract checks the rest in the same transaction (the old bridge paused, its
+/// `nextBurnIndex`, the balances, the supply).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRequest {
+    pub bridge: String,
+    pub chain_id: u64,
+    pub holders: Vec<String>,
+    pub next_burn_index: u64,
+}
+
+/// R for `bridge` in a build's bridge table: the height of the rotation to it that keeps the old bridge's fast lane
+/// (a snapshot minter); None: this build switches to no such bridge.
+pub fn switch_height(rotations: &[jetsam_chain::consensus::destination::state::BridgeRotation], bridge: &[u8; 20]) -> Option<u64> {
+    rotations.iter().find(|r| r.bridge.address == *bridge && r.snapshot_minter.is_some()).map(|r| r.height)
+}
+
+/// The co-signer's answer to a snapshot request: signed only from R on (`tip`, its own node's, at or above `r`),
+/// caught up, for its own chain and bridge, with a list and an N_G the contract takes.
+pub fn answer_snapshot(key: &dyn Cosigner, chain_id: u64, bridge: &[u8; 20], tip: u64, r: Option<u64>, caught_up: bool, req: &SnapshotRequest) -> Response {
+    if crate::fill::parse20(&req.bridge).ok() != Some(*bridge) || req.chain_id != chain_id {
+        return Response::refused("MISMATCH bridge or chain id".into());
+    }
+    let Some(r) = r else { return Response::refused("MISMATCH this build switches to no snapshot of this bridge".into()) };
+    if !caught_up {
+        return Response::refused(Refusal::NotReady("this node's chain is still being read".into()).code());
+    }
+    if tip < r {
+        return Response::refused(Refusal::NotReady(format!("before R: this node's tip {tip} is below the switch height {r}")).code());
+    }
+    let holders: Option<Vec<[u8; 20]>> = req.holders.iter().map(|h| crate::fill::parse20(h).ok()).collect();
+    let Some(holders) = holders else { return Response::refused("MISMATCH holders: not addresses".into()) };
+    if holders.is_empty() || holders.len() > MAX_SNAPSHOT_HOLDERS || holders[0] == [0u8; 20] || holders.windows(2).any(|w| w[0] >= w[1]) {
+        return Response::refused("MISMATCH holders: 1 to 256 non-zero addresses, strictly ascending".into());
+    }
+    if req.next_burn_index == 0 {
+        return Response::refused("MISMATCH next_burn_index 0".into());
+    }
+    match key.sign_digest(&snapshot_digest(chain_id, bridge, &holders, req.next_burn_index)) {
+        Ok(sig) => Response { signer: Some(format!("0x{}", hex::encode(key.address()))), signature: Some(format!("0x{}", hex::encode(sig))), refusal: None },
+        Err(e) => Response::refused(Refusal::NotReady(format!("the signing thread: {e:#}")).code()),
+    }
+}
+
 /// What signs a co-signature: the co-signer's [`LockedSigner`] (jg-relay), a [`HotKey`] in tests.
 pub trait Cosigner {
     fn address(&self) -> [u8; 20];

@@ -1209,9 +1209,24 @@ impl Relay {
             let _ = conn.set_nonblocking(false);
             let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
-            let (status, body) = match cosign::read_request(&mut conn)
-                .and_then(|b| serde_json::from_slice::<cosign::Request>(&b).map_err(anyhow::Error::from))
-            {
+            let raw = cosign::read_request(&mut conn);
+            // v1.7.4 G2: the snapshot's request (its own shape), signed from R on only
+            if let Some(req) = raw.as_ref().ok().and_then(|b| serde_json::from_slice::<cosign::SnapshotRequest>(b).ok()) {
+                let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
+                let r = cosign::switch_height(rotations, &c.bridge);
+                let tip = self.chain.tip_height();
+                let a = cosign::answer_snapshot(&c.key, c.chain_id, &c.bridge, tip, r, self.caught_up, &req);
+                log(&format!(
+                    "cosign: snapshot of {} holders, N_G {} (tip {tip}, R {}): {}",
+                    req.holders.len(),
+                    req.next_burn_index,
+                    r.map_or("none".into(), |r| r.to_string()),
+                    a.refusal.as_deref().unwrap_or("SIGNED")
+                ));
+                let _ = std::io::Write::write_all(&mut conn, &cosign::http_response(200, &serde_json::to_string(&a).unwrap_or_default()));
+                continue;
+            }
+            let (status, body) = match raw.and_then(|b| serde_json::from_slice::<cosign::Request>(&b).map_err(anyhow::Error::from)) {
                 Ok(req) => {
                     let r = cosign::answer(&c.key, c.chain_id, &c.bridge, &self.chain, &self.archive.index, c.gl, self.caught_up, &req);
                     log(&format!(
