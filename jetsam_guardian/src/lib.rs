@@ -42,6 +42,7 @@ pub mod fast_release;
 pub mod fast_run;
 pub mod feed;
 pub mod fill;
+pub mod g_gates;
 pub mod harden;
 pub mod ipc;
 pub mod journal;

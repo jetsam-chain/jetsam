@@ -1419,6 +1419,10 @@ fn run() -> anyhow::Result<()> {
     }
     // A-2: the passive watcher (no key, sends nothing): the contract's tip against its own nodes, the operator's pause
     // and alert commands (`watch.toml`, `jetsam_guardian::watch`)
+    // v1.7.4: the gates of G, read only (`jetsam_guardian::g_gates`)
+    if args.get(1).map(String::as_str) == Some("g-gates") {
+        return jetsam_guardian::g_gates::cli(&args[2..]);
+    }
     if args.get(1).map(String::as_str) == Some("watch") {
         return jetsam_guardian::watch::watch_cli(&args[2..]);
     }

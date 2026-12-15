@@ -702,6 +702,9 @@ pub fn http_body(raw: &[u8]) -> anyhow::Result<(String, Vec<u8>)> {
 }
 
 /// A node client restricted to `allow`.
+/// The most calls a Jetsam node takes in one JSON-RPC batch.
+pub const NODE_BATCH_MAX: usize = 16;
+
 pub struct NodeClient {
     pub url: String,
     pub allow: &'static [&'static str],
@@ -744,6 +747,25 @@ impl NodeClient {
     }
 
     /// `jetsam_<method>`, refused unless allow-listed.
+    /// The headers at `heights`, read in JSON-RPC batches of [`NODE_BATCH_MAX`] (the node's bound, measured
+    /// 15/12: "Exceeded max limit of 16"); `None` where the node has no header.
+    pub fn headers(&self, heights: &[u64]) -> anyhow::Result<Vec<Option<HeaderInfo>>> {
+        if !self.allow.contains(&"getHeaderByHeight") {
+            anyhow::bail!("method getHeaderByHeight is not in this client's allow-list");
+        }
+        let mut out = Vec::with_capacity(heights.len());
+        for chunk in heights.chunks(NODE_BATCH_MAX) {
+            let calls: Vec<(&str, Value)> = chunk.iter().map(|h| ("jetsam_getHeaderByHeight", json!([h]))).collect();
+            for v in call_batch_via(&self.egress, &self.url, &calls, self.timeout)? {
+                out.push(match v.as_str() {
+                    Some(text) => Some(HeaderInfo::from_hex(text)?),
+                    None => None,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         if !self.allow.contains(&method) {
             anyhow::bail!("method {method} is not in this client's allow-list");

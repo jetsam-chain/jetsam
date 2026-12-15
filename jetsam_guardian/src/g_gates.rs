@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 the Jetsam developers.
+
+//! v1.7.4: the gates of G, read only (`jg-relay g-gates --config gates.toml`). G (the old bridge paused, the
+//! snapshot, the new bridge's genesis at L_new = L_old) goes ahead only when every gate is GREEN; a RED gate
+//! postpones G.
+//!
+//! * A: every deposit up to L_old (the locked height of the old bridge's final point, which is also its tip) is
+//!   minted on the old bridge (`isMinted`). The deposits come from a relayer's archive of bodies (the only source
+//!   back to F: a node serves a deposit block for 14 days, `BRIDGE_DEPOSIT_BODY_RETENTION_DEPTH`), checked against
+//!   the deposit blocks the old bridge's canonical points list (`CheckpointAccepted`) and, where they still serve
+//!   them, against every node.
+//! * B: no deposit in ]L_old ; H(G − 24 h)], read on at least two nodes (`getDepositBlock`) and in the archive; a
+//!   node's "no deposit" is believed only if it served every deposit block of the archive it should still hold.
+//! * R: the switch height R, at the chain's measured pace slowed by 30 %, comes before G + 120 h.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::checkpoint::Checkpoint;
+use crate::fill::FoundDeposit;
+use crate::relayer::Body;
+
+/// One gate's verdict: GREEN when no reason is red (ORANGE lines are shown, they do not block).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gate {
+    pub name: &'static str,
+    /// Why it is RED (empty: GREEN).
+    pub red: Vec<String>,
+    /// What the operator must look at, without blocking G.
+    pub orange: Vec<String>,
+    /// What the operator should know.
+    pub notes: Vec<String>,
+}
+
+impl Gate {
+    fn named(name: &'static str) -> Self {
+        Gate { name, ..Default::default() }
+    }
+
+    pub fn green(&self) -> bool {
+        self.red.is_empty()
+    }
+
+    /// The report: `GATE A: GREEN` / `GATE A: RED`, then one line per reason (at most 40 of each kind).
+    pub fn report(&self) -> String {
+        let mut out = format!("GATE {}: {}\n", self.name, if self.green() { "GREEN" } else { "RED" });
+        for (tag, list) in [("RED", &self.red), ("ORANGE", &self.orange), ("note", &self.notes)] {
+            for r in list.iter().take(40) {
+                out.push_str(&format!("  {tag}: {r}\n"));
+            }
+            if list.len() > 40 {
+                out.push_str(&format!("  {tag}: … and {} more\n", list.len() - 40));
+            }
+        }
+        out
+    }
+}
+
+/// One point the old bridge accepted (`CheckpointAccepted`): its parent, its checkpoint, the deposit blocks its proof
+/// gave (C1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    pub parent: [u8; 32],
+    pub cp: Checkpoint,
+    pub deposit_blocks: Vec<u64>,
+}
+
+/// The old bridge's canonical chain of points, from its genesis to `final_id` (genesis first); an error if a link is
+/// missing or the walk does not reach the genesis.
+pub fn canonical(points: &HashMap<[u8; 32], Accepted>, genesis: [u8; 32], final_id: [u8; 32]) -> anyhow::Result<Vec<[u8; 32]>> {
+    let mut chain = vec![final_id];
+    let mut at = final_id;
+    while at != genesis {
+        let p = points.get(&at).ok_or_else(|| anyhow::anyhow!("point {} not among the CheckpointAccepted read", hex::encode(at)))?;
+        anyhow::ensure!(chain.len() <= points.len(), "the parents of {} loop", hex::encode(final_id));
+        at = p.parent;
+        chain.push(at);
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+/// The deposits of a body that is read (`None`: its deposits are unknown).
+fn read_deposits(b: &Body) -> Option<&[FoundDeposit]> {
+    match b {
+        Body::Read { deposits, .. } => Some(deposits),
+        Body::CoinbaseOnly { .. } => Some(&[]),
+        _ => None,
+    }
+}
+
+/// What makes two reads of one deposit the same deposit.
+fn key(d: &FoundDeposit) -> (u64, [u8; 32], [u8; 32], [u8; 20], u64) {
+    (d.height, d.block_id, d.txid, d.recipient, d.amount)
+}
+
+fn same(a: &[FoundDeposit], b: &[FoundDeposit]) -> bool {
+    let set = |x: &[FoundDeposit]| x.iter().map(key).collect::<BTreeSet<_>>();
+    a.len() == b.len() && set(a) == set(b)
+}
+
+/// The archive read again, never taken on trust: over ]gl ; l_old], each block id is the node's canonical header id
+/// (`canonical_ids`, read from a node), and each body kept (one with deposits) is read again from disk (`body(h, id)`)
+/// and its deposits recomputed (`deposits_of(raw, id)`: the id recomputed from the header, `tx_root`, the node's vault
+/// rule) equal to the index's. Red reasons.
+pub fn archive_reverified(
+    archive: &BTreeMap<u64, Body>,
+    gl: u64,
+    l_old: u64,
+    canonical_ids: &BTreeMap<u64, [u8; 32]>,
+    body: &dyn Fn(u64, &[u8; 32]) -> anyhow::Result<Option<Vec<u8>>>,
+    deposits_of: &dyn Fn(&[u8], &[u8; 32]) -> anyhow::Result<Vec<FoundDeposit>>,
+) -> Vec<String> {
+    let mut red = Vec::new();
+    for h in gl + 1..=l_old {
+        let Some(b) = archive.get(&h) else { continue }; // a hole is gate A's own reason
+        let id = b.block_id();
+        if canonical_ids.get(&h) != Some(&id) {
+            red.push(format!("archive: block {h} {} is not the node's canonical block at {h}", hex::encode(id)));
+            continue;
+        }
+        let Some(deps) = read_deposits(b) else { continue };
+        if deps.is_empty() {
+            continue;
+        }
+        match body(h, &id) {
+            Ok(Some(raw)) => match deposits_of(&raw, &id) {
+                Ok(again) if same(&again, deps) => {}
+                Ok(_) => red.push(format!("archive: block {h}: its body read again gives other deposits than its index")),
+                Err(e) => red.push(format!("archive: block {h}: its body read again is refused: {e:#}")),
+            },
+            Ok(None) => red.push(format!("archive: block {h}: its deposits are indexed but its body is not on disk")),
+            Err(e) => red.push(format!("archive: block {h}: {e:#}")),
+        }
+    }
+    red
+}
+
+/// A node's answers to `getDepositBlock(h)`, read: its deposits (none for a block it serves without deposit), or
+/// `None` (it served no body), or an error (unreadable, or another block than the archive's).
+pub type NodeAnswers = BTreeMap<u64, Result<Option<Vec<FoundDeposit>>, String>>;
+
+/// A node against the archive: what it does not serve (`missing`: the node is incomplete, set aside) and where it
+/// says otherwise (`disagree`: RED, whatever the node).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeCheck {
+    pub missing: Vec<String>,
+    pub disagree: Vec<String>,
+}
+
+/// The node `name` against the archive over `[from, to]` (heights it should still serve, < 14 days): every deposit
+/// block of the archive served with the same deposits, no deposit the archive does not hold.
+pub fn node_against_archive(archive: &BTreeMap<u64, Body>, name: &str, answers: &NodeAnswers, from: u64, to: u64) -> NodeCheck {
+    let mut c = NodeCheck::default();
+    for h in from..=to {
+        let Some(ours) = archive.get(&h).and_then(read_deposits) else { continue };
+        match answers.get(&h) {
+            Some(Ok(Some(theirs))) if !same(ours, theirs) => c.disagree.push(format!("node {name}: the deposits of block {h} differ from the archive's")),
+            Some(Ok(Some(_))) => {}
+            Some(Ok(None)) if ours.is_empty() => {}
+            Some(Ok(None)) => c.missing.push(format!("node {name}: does not serve deposit block {h}")),
+            Some(Err(e)) => c.disagree.push(format!("node {name}: block {h}: {e}")),
+            None if ours.is_empty() => {}
+            None => c.missing.push(format!("node {name}: deposit block {h} not asked")),
+        }
+    }
+    c
+}
+
+/// One node as the gates read it.
+#[derive(Clone, Debug, Default)]
+pub struct NodeRead {
+    pub name: String,
+    /// mseed1 and mseed4 (the operator's rule): unreachable or incomplete, RED.
+    pub required: bool,
+    /// Why it could not be read (None: it answered).
+    pub unreachable: Option<String>,
+    /// Over ]L_old ; H(G − 24 h)].
+    pub answers: NodeAnswers,
+    /// Its block id at H(G − 24 h).
+    pub cut_id: Option<[u8; 32]>,
+    /// Against the archive over the heights it should still serve.
+    pub check: NodeCheck,
+}
+
+impl NodeRead {
+    fn complete(&self) -> bool {
+        self.unreachable.is_none() && self.check.missing.is_empty()
+    }
+}
+
+/// The old wJTM's supply and the old bridge's burns, read at one L1 block (the lead's rule, 15/12: a wJTM minted by a
+/// counterfeit point would otherwise enter the snapshot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Supply {
+    /// `token.totalSupply()` (µJTM).
+    pub total_supply: u128,
+    /// Σ `Burned.amount` (µJTM) and the number of `Burned` events.
+    pub burned: u128,
+    pub burns: u64,
+    /// `Config.firstBurnIndex` of the old bridge (its deployment record; not readable on chain) and `nextBurnIndex()`.
+    pub first_burn_index: u64,
+    pub next_burn_index: u64,
+}
+
+/// Gate A (see the module). `archive_red`: [`archive_reverified`]; `minted(txid)`: `isMinted` on the old bridge.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_a(
+    archive: &BTreeMap<u64, Body>,
+    gl: u64,
+    l_old: u64,
+    tip_is_final: bool,
+    listed: &BTreeSet<u64>,
+    archive_red: &[String],
+    nodes: &[NodeRead],
+    supply: Option<Supply>,
+    proven_count: Option<u64>,
+    minted: &dyn Fn(&[u8; 32]) -> anyhow::Result<bool>,
+) -> Gate {
+    let mut g = Gate::named("A (every deposit up to L_old is minted on the old bridge, and nothing else)");
+    let mut minted_sum: u128 = 0;
+    if !tip_is_final {
+        g.red.push("the old bridge's tip is not its final point: a point is still pending (L_old not final)".into());
+    }
+    g.red.extend(archive_red.iter().cloned());
+    for n in nodes.iter().filter(|n| n.unreachable.is_none()) {
+        g.red.extend(n.check.disagree.iter().cloned());
+    }
+    let mut count = 0usize;
+    let mut omitted = Vec::new();
+    let mut unknown = Vec::new();
+    for h in gl + 1..=l_old {
+        match archive.get(&h) {
+            None => g.red.push(format!("block {h}: not in the archive")),
+            Some(b) => match read_deposits(b) {
+                None if listed.contains(&h) => g.red.push(format!("block {h}: listed as a deposit block, its deposits are unknown in the archive ({b:?})")),
+                None => unknown.push(h),
+                Some(deps) => {
+                    if listed.contains(&h) && deps.is_empty() {
+                        g.red.push(format!("block {h}: a canonical point lists it as a deposit block, the archive has no deposit there"));
+                    }
+                    if !deps.is_empty() && !listed.contains(&h) {
+                        omitted.push(h);
+                    }
+                    for d in deps {
+                        count += 1;
+                        match minted(&d.txid) {
+                            Ok(true) => minted_sum += u128::from(d.amount),
+                            Ok(false) => g.red.push(format!("deposit {} at {h} ({} µJTM): NOT minted", hex::encode(d.txid), d.amount)),
+                            Err(e) => g.red.push(format!("deposit {} at {h}: isMinted unreadable: {e:#}", hex::encode(d.txid))),
+                        }
+                    }
+                }
+            },
+        }
+    }
+    // The final point's depositCount is proven (the checkpoint program counts every deposit from the genesis): equal
+    // to the deposits known, the blocks whose deposits the archive does not know hold none.
+    match proven_count {
+        Some(c) if c == count as u64 => {
+            if !unknown.is_empty() {
+                g.notes.push(format!(
+                    "{} block(s) whose deposits the archive does not know hold none: the final point's proven depositCount {c} is the {count} deposits known: {unknown:?}",
+                    unknown.len()
+                ));
+            }
+        }
+        Some(c) => {
+            g.red.push(format!("the final point's proven depositCount is {c}, the archive knows {count} deposits in ]{gl} ; {l_old}]"));
+            g.red.extend(unknown.iter().map(|h| format!("block {h}: its deposits are unknown in the archive")));
+        }
+        None => g.red.extend(unknown.iter().map(|h| format!("block {h}: its deposits are unknown in the archive (no proven count to settle it)"))),
+    }
+    if !omitted.is_empty() {
+        g.orange.push(format!(
+            "{} deposit block(s) no canonical point lists (left out of a proof, C1), judged by isMinted like the others: {omitted:?}",
+            omitted.len()
+        ));
+    }
+    g.notes.push(format!("{count} deposits in ]{gl} ; {l_old}], {} deposit blocks listed by the canonical points", listed.range(gl + 1..=l_old).count()));
+    match supply {
+        None => g.red.push("the old wJTM's supply was not read".into()),
+        Some(s) => {
+            if Some(s.burns) != s.next_burn_index.checked_sub(s.first_burn_index) {
+                g.red.push(format!("{} Burned events read, burn indices {}..{}: the burns are not all known", s.burns, s.first_burn_index, s.next_burn_index));
+            }
+            let expected = minted_sum.checked_sub(s.burned);
+            if expected != Some(s.total_supply) {
+                g.red.push(format!(
+                    "old wJTM totalSupply {} µJTM ≠ the real deposits minted {} − burned {} = {}: some wJTM no real deposit covers (or a deposit not counted)",
+                    s.total_supply,
+                    minted_sum,
+                    s.burned,
+                    expected.map_or("negative".to_string(), |e| e.to_string())
+                ));
+            } else {
+                g.notes.push(format!("old wJTM totalSupply {} µJTM = deposits minted {minted_sum} − burned {} ({} burns)", s.total_supply, s.burned, s.burns));
+            }
+        }
+    }
+    g
+}
+
+/// Gate B (see the module). The operator's rule: the required nodes complete, at least two complete nodes, any
+/// disagreement RED; an optional node unreachable or incomplete is set aside (a note).
+pub fn gate_b(archive: &BTreeMap<u64, Body>, nodes: &[NodeRead], l_old: u64, h_cut: u64) -> Gate {
+    let mut g = Gate::named("B (no deposit in ]L_old ; H(G - 24 h)], on two complete nodes and the archive)");
+    if h_cut <= l_old {
+        g.notes.push(format!("H(G - 24 h) = {h_cut} is at or below L_old = {l_old}: the window is empty"));
+    }
+    let archive_cut = archive.get(&h_cut).map(|b| b.block_id());
+    if h_cut > l_old && archive_cut.is_none() {
+        g.red.push(format!("block {h_cut} (H(G - 24 h)) is not in the archive"));
+    }
+    for h in l_old + 1..=h_cut {
+        match archive.get(&h).map(|b| (b, read_deposits(b))) {
+            Some((_, Some(d))) if d.is_empty() => {}
+            Some((_, Some(d))) => g.red.push(format!("archive: {} deposit(s) at {h}", d.len())),
+            Some((b, None)) => g.red.push(format!("archive: block {h}: deposits unknown ({b:?})")),
+            None => g.red.push(format!("archive: block {h} missing")),
+        }
+    }
+    let mut complete = 0;
+    for n in nodes {
+        let name = &n.name;
+        if let Some(e) = &n.unreachable {
+            if n.required {
+                g.red.push(format!("required node {name} unreachable: {e}"));
+            } else {
+                g.notes.push(format!("node {name} unreachable, set aside: {e}"));
+            }
+            continue;
+        }
+        // what a node that answered says against the others is never set aside
+        g.red.extend(n.check.disagree.iter().cloned());
+        for h in l_old + 1..=h_cut {
+            match n.answers.get(&h) {
+                Some(Ok(Some(d))) if !d.is_empty() => g.red.push(format!("node {name}: {} deposit(s) at {h}", d.len())),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => g.red.push(format!("node {name}: block {h}: {e}")),
+                None => g.red.push(format!("node {name}: block {h} not asked")),
+            }
+        }
+        if h_cut > l_old && n.cut_id != archive_cut {
+            g.red.push(format!("node {name}: its block at {h_cut} is not the archive's (another chain, or not read)"));
+        }
+        if n.complete() {
+            complete += 1;
+        } else if n.required {
+            g.red.push(format!("required node {name} is incomplete ({} deposit block(s) not served, first: {})", n.check.missing.len(), n.check.missing[0]));
+        } else {
+            g.notes.push(format!("node {name} incomplete, set aside ({} deposit block(s) not served, first: {})", n.check.missing.len(), n.check.missing[0]));
+        }
+    }
+    if complete < 2 {
+        g.red.push(format!("{complete} complete node(s) answered: at least two are needed"));
+    } else {
+        g.notes.push(format!("{complete} complete nodes agree"));
+    }
+    g
+}
+
+/// H(t): the highest height whose header timestamp is at or below `t`, among `headers` ((height, timestamp)); None
+/// if none is.
+pub fn height_at_time(headers: &[(u64, u64)], t: u64) -> Option<u64> {
+    headers.iter().filter(|(_, ts)| *ts <= t).map(|(h, _)| *h).max()
+}
+
+/// Gate R (see the module): `recent` = (height, timestamp) of the chain's last blocks (480 or so, increasing), `g` the
+/// planned G (unix seconds).
+pub fn gate_r(recent: &[(u64, u64)], r: u64, g: u64) -> Gate {
+    let mut gate = Gate::named("R (the switch height comes before G + 120 h at a pace 30 % slower)");
+    let (Some(first), Some(last)) = (recent.first(), recent.last()) else {
+        gate.red.push("no header read".into());
+        return gate;
+    };
+    if last.0 <= first.0 || last.1 <= first.1 {
+        gate.red.push("the headers read give no pace".into());
+        return gate;
+    }
+    if last.0 >= r {
+        gate.red.push(format!("the chain is at {} : R = {r} has passed", last.0));
+        return gate;
+    }
+    let span = (last.1 - first.1) as u128;
+    let blocks = (last.0 - first.0) as u128;
+    // (R − tip) blocks at the measured block time divided by 0.7 (a pace 30 % slower): × 10 / 7
+    let eta = last.1 as u128 + (r - last.0) as u128 * span * 10 / (blocks * 7);
+    let limit = g as u128 + 120 * 3600;
+    gate.notes.push(format!(
+        "measured {:.1} s a block over {} blocks; R = {r} expected at {} at that pace slowed by 30 %, limit G + 120 h = {}",
+        span as f64 / blocks as f64,
+        blocks,
+        eta,
+        limit
+    ));
+    if eta >= limit {
+        gate.red.push(format!("R is expected at {eta}, not before G + 120 h = {limit}: an old wJTM minted at G + 120 h could be burned before R"));
+    }
+    gate
+}
+
+// ---------------------------------------------------------------- the command (reads only)
+
+/// `gates.toml`.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatesConfig {
+    /// The Jetsam network (genesis block id, hex), the L1 chain and the OLD bridge: the domain (its profile decides the
+    /// egress: Tor only off the private rehearsal).
+    pub network: String,
+    pub l1_chain_id: u64,
+    pub old_bridge: String,
+    pub l1_rpc: String,
+    /// The old bridge's deployment block (its `CheckpointAccepted` are read from it).
+    pub l1_from_block: u64,
+    /// L1 blocks per `eth_getLogs` (the endpoint's bound; 5 000 by default, as the robots).
+    #[serde(default = "default_logs_span")]
+    pub logs_span: u64,
+    /// `Config.firstBurnIndex` of the old bridge, from its deployment record (1 for the first bridge).
+    pub first_burn_index: u64,
+    /// A relayer's archive directory (`<state_dir>/archive`: `index.json`, `blocks/`), read only.
+    pub archive: std::path::PathBuf,
+    /// The planned G, unix seconds.
+    pub g: u64,
+    /// The switch height R.
+    pub r: u64,
+    #[serde(default)]
+    pub egress: crate::config::EgressConfig,
+    pub nodes: Vec<GateNodeConfig>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateNodeConfig {
+    pub name: String,
+    pub rpc: String,
+    /// mseed1 and mseed4 (the operator's rule).
+    #[serde(default)]
+    pub required: bool,
+}
+
+fn default_logs_span() -> u64 {
+    5_000
+}
+
+/// topic0 of the old bridge's `Burned(uint64,address,bytes32,uint64)` (`cast keccak`, 15/12).
+pub const TOPIC_BURNED: &str = "0x2097fd5befd53bc27f6f6deb7fca7b5af11abe9c76273392b181d042cf70c0ef";
+
+/// A node keeps a deposit block this long; the gates ask it only this far back, less a margin.
+const RETENTION_MARGIN: u64 = 100;
+/// How far back from a node's tip H(G − 24 h) and the pace are looked for.
+const MAX_HEADERS_BACK: u64 = 3_000;
+/// The blocks the pace of gate R is measured over.
+const PACE_BLOCKS: u64 = 480;
+
+fn word(data: &[u8], i: usize) -> [u8; 32] {
+    data.get(32 * i..32 * i + 32).and_then(|w| w.try_into().ok()).unwrap_or([0u8; 32])
+}
+
+fn word_u64(data: &[u8], i: usize) -> u64 {
+    let w = word(data, i);
+    u64::from_be_bytes(w[24..].try_into().expect("8 bytes"))
+}
+
+/// `jg-relay g-gates --config gates.toml`: prints each gate, GREEN or RED; an error (exit 1) unless all are GREEN.
+/// Reads only: the L1 (`eth_call`, `eth_getLogs`), the nodes (headers, `getDepositBlock`), the archive's files.
+pub fn cli(args: &[String]) -> anyhow::Result<()> {
+    use crate::observer::NodeSource;
+    let path = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).ok_or_else(|| anyhow::anyhow!("g-gates --config <gates.toml>"))?;
+    let cfg: GatesConfig = toml::from_str(&std::fs::read_to_string(path)?)?;
+    let domain = crate::Domain { network: crate::parse32(&cfg.network)?, l1_chain_id: cfg.l1_chain_id, l1_bridge: crate::fill::parse20(&cfg.old_bridge)? };
+    let sources = cfg.nodes.iter().map(|n| (format!("node {}", n.name), n.rpc.as_str())).chain(std::iter::once(("l1_rpc".to_string(), cfg.l1_rpc.as_str())));
+    let egress = crate::config::checked_egress(&cfg.egress, Some(&domain), sources)?;
+    let rules = jetsam_chain::consensus::vault::VaultRules::current();
+    let say = |m: &str| eprintln!("{} g-gates {m}", crate::now_unix());
+
+    // the old bridge
+    let l1 = crate::l1::L1::via(&cfg.l1_rpc, egress.clone());
+    let chain_id = crate::l1::hex_u64(&l1.rpc("eth_chainId", serde_json::json!([]))?)?;
+    anyhow::ensure!(chain_id == cfg.l1_chain_id, "the L1 endpoint is chain {chain_id}, not {}", cfg.l1_chain_id);
+    let bridge = format!("0x{}", hex::encode(domain.l1_bridge));
+    let view = |sig: &str, arg: &[u8]| -> anyhow::Result<Vec<u8>> { l1.call(&bridge, &[&crate::l1::selector(sig)[..], arg].concat()) };
+    let genesis = word(&view("genesisId()", &[])?, 0);
+    let final_id = word(&view("finalId()", &[])?, 0);
+    let tip_id = word(&view("tip()", &[])?, 0);
+    let gl = word_u64(&view("anchorBase()", &[])?, 0).checked_sub(1).ok_or_else(|| anyhow::anyhow!("the old bridge has no genesis"))?;
+    let (head, _) = l1.readable_head(crate::relayer::DEFAULT_L1_CONFIRMATIONS)?;
+    let mut points = HashMap::new();
+    let (mut burned, mut burns, mut burn_indices) = (0u128, 0u64, BTreeSet::new());
+    let mut from = cfg.l1_from_block;
+    while from <= head {
+        let to = head.min(from + cfg.logs_span.max(1) - 1);
+        for lg in l1.logs(&bridge, serde_json::json!([[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED]]), from, to)? {
+            let topics: Vec<String> = lg["topics"].as_array().cloned().unwrap_or_default().iter().map(|t| t.as_str().unwrap_or_default().to_string()).collect();
+            if topics.first().map(String::as_str) == Some(TOPIC_BURNED) {
+                // Burned(uint64 indexed index, address indexed from, bytes32 jetsamRecipient, uint64 amount)
+                let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
+                anyhow::ensure!(data.len() == 64, "Burned data of {} bytes", data.len());
+                let index = topics.get(1).and_then(|t| crate::parse32(t).ok()).map(|w| word_u64(&w, 0)).ok_or_else(|| anyhow::anyhow!("Burned without its index"))?;
+                anyhow::ensure!(burn_indices.insert(index), "Burned index {index} read twice");
+                burned += u128::from(word_u64(&data, 1));
+                burns += 1;
+                continue;
+            }
+            let (Some(id), Some(parent)) = (topics.get(1).and_then(|t| crate::parse32(t).ok()), topics.get(2).and_then(|t| crate::parse32(t).ok())) else { continue };
+            let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
+            let (cp, _, deposit_blocks) = crate::l1::checkpoint_accepted(&data)?;
+            anyhow::ensure!(cp.id() == id, "CheckpointAccepted {}: its checkpoint's id is {}", hex::encode(id), hex::encode(cp.id()));
+            points.insert(id, Accepted { parent, cp, deposit_blocks });
+        }
+        from = to + 1;
+        if points.len() % 50 == 0 || from > head {
+            say(&format!("CheckpointAccepted read up to L1 block {to} of {head}: {} points", points.len()));
+        }
+    }
+    let token = format!("0x{}", hex::encode(&word(&view("token()", &[])?, 0)[12..]));
+    let total_supply = u128::from_be_bytes(word(&l1.call(&token, &crate::l1::selector("totalSupply()"))?, 0)[16..].try_into().expect("16 bytes"));
+    let next_burn_index = word_u64(&view("nextBurnIndex()", &[])?, 0);
+    anyhow::ensure!(
+        burn_indices.iter().all(|i| (cfg.first_burn_index..next_burn_index).contains(i)),
+        "a Burned index outside {}..{next_burn_index}: {burn_indices:?}",
+        cfg.first_burn_index
+    );
+    let supply = Supply { total_supply, burned, burns, first_burn_index: cfg.first_burn_index, next_burn_index };
+    say(&format!("old wJTM {token}: totalSupply {total_supply} µJTM; {burns} burns of {burned} µJTM read, nextBurnIndex {next_burn_index}"));
+    let canon = canonical(&points, genesis, final_id)?;
+    let l_old = points[&final_id].cp.locked_height;
+    let canon_final_count = u64::from(points[&final_id].cp.deposit_count);
+    let listed: BTreeSet<u64> = canon.iter().flat_map(|id| points[id].deposit_blocks.iter().copied()).collect();
+    // No deposit is valid at or below depositsFromHeight (the bridge's immutable): the deposits start above it.
+    let f_old = word_u64(&view("depositsFromHeight()", &[])?, 0);
+    let start = gl.max(f_old);
+    say(&format!("old bridge {bridge}: genesis L {gl}, depositsFromHeight {f_old}, {} points read, {} canonical, final L_old {l_old}, tip {} final", points.len(), canon.len(), if tip_id == final_id { "=" } else { "≠" }));
+
+    // the archive (read only: its files, never Archive::open)
+    let index: BTreeMap<u64, Body> = serde_json::from_str(&std::fs::read_to_string(cfg.archive.join("index.json"))?)?;
+    say(&format!("archive {}: {} bodies, {}..={}", cfg.archive.display(), index.len(), index.keys().next().unwrap_or(&0), index.keys().last().unwrap_or(&0)));
+    let archive_top = *index.keys().last().unwrap_or(&0);
+
+    // H(G − 24 h) and the pace, from the first required node that answers
+    let mut reads: Vec<NodeRead> = Vec::new();
+    let mut canonical_ids: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+    let mut stamps: Vec<(u64, u64)> = Vec::new();
+    let mut h_cut: Option<u64> = None;
+    let cut_time = cfg.g.saturating_sub(24 * 3600);
+    let too_early = crate::now_unix() < cut_time;
+    let order: Vec<&GateNodeConfig> = cfg.nodes.iter().filter(|n| n.required).chain(cfg.nodes.iter().filter(|n| !n.required)).collect();
+    for n in order {
+        let mut c = crate::rpc::NodeClient::fill(&n.rpc, egress.clone());
+        let mut read = NodeRead { name: n.name.clone(), required: n.required, ..Default::default() };
+        let tip = match c.tip_height() {
+            Ok(t) => t,
+            Err(e) => {
+                read.unreachable = Some(format!("{e:#}"));
+                reads.push(read);
+                continue;
+            }
+        };
+        let result = (|| -> anyhow::Result<()> {
+            if canonical_ids.is_empty() {
+                say(&format!("node {}: tip {tip}; reading the canonical ids of ]{start} ; {l_old}] and {} headers back", n.name, MAX_HEADERS_BACK));
+                let ids: Vec<u64> = (start + 1..=l_old).collect();
+                for (h, hd) in ids.iter().zip(c.headers(&ids)?) {
+                    let hd = hd.ok_or_else(|| anyhow::anyhow!("no header at {h}"))?;
+                    canonical_ids.insert(*h, hd.id);
+                }
+                let back: Vec<u64> = (tip.saturating_sub(MAX_HEADERS_BACK)..=tip).collect();
+                for (h, hd) in back.iter().zip(c.headers(&back)?) {
+                    if let Some(hd) = hd {
+                        stamps.push((*h, hd.timestamp));
+                    }
+                }
+                h_cut = height_at_time(&stamps, cut_time);
+            }
+            let retained_from = (start + 1).max(tip.saturating_sub(jetsam_chain::consensus::params::BRIDGE_DEPOSIT_BODY_RETENTION_DEPTH - RETENTION_MARGIN));
+            let ask = |c: &crate::rpc::NodeClient, h: u64, expected: Option<[u8; 32]>| -> Result<Option<Vec<FoundDeposit>>, String> {
+                match c.raw_deposit_block(h) {
+                    Ok(None) => Ok(None),
+                    Ok(Some(raw)) => {
+                        let id = expected.ok_or_else(|| format!("no archive id at {h} to check its bytes against"))?;
+                        crate::fill::deposits_of_block(&raw, &id, &rules).map(Some).map_err(|e| format!("{e:#}"))
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                }
+            };
+            let mut against = NodeAnswers::new();
+            for h in retained_from..=archive_top.min(tip) {
+                if index.get(&h).and_then(|b| read_deposits(b)).is_some_and(|d| !d.is_empty()) {
+                    against.insert(h, ask(&c, h, index.get(&h).map(|b| b.block_id())));
+                }
+            }
+            read.check = node_against_archive(&index, &n.name, &against, retained_from, archive_top.min(tip));
+            if let Some(cut) = h_cut.filter(|_| !too_early) {
+                for h in l_old + 1..=cut {
+                    read.answers.insert(h, ask(&c, h, index.get(&h).map(|b| b.block_id())));
+                }
+                read.cut_id = c.header(cut)?.map(|hd| hd.id);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            read.unreachable = Some(format!("{e:#}"));
+        }
+        say(&format!("node {}: {}", n.name, match &read.unreachable { Some(e) => format!("unreachable: {e}"), None => format!("{} missing, {} disagree", read.check.missing.len(), read.check.disagree.len()) }));
+        reads.push(read);
+    }
+
+    // the gates
+    let body = |h: u64, id: &[u8; 32]| -> anyhow::Result<Option<Vec<u8>>> {
+        match std::fs::read(cfg.archive.join("blocks").join(format!("{h}-{}.bin", hex::encode(id)))) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let deposits_of = |raw: &[u8], id: &[u8; 32]| crate::fill::deposits_of_block(raw, id, &rules);
+    let archive_red = if canonical_ids.is_empty() {
+        vec!["no required node answered: the archive's ids were not checked against a canonical chain".to_string()]
+    } else {
+        archive_reverified(&index, start, l_old, &canonical_ids, &body, &deposits_of)
+    };
+    let mut archive_red = archive_red;
+    for h in listed.range(..=start).copied() {
+        archive_red.push(format!("block {h}: a canonical point lists it as a deposit block, at or below depositsFromHeight {f_old} or the genesis"));
+    }
+    let minted = |txid: &[u8; 32]| -> anyhow::Result<bool> { Ok(word(&view("isMinted(bytes32)", txid)?, 0)[31] == 1) };
+    let a = gate_a(&index, start, l_old, tip_id == final_id, &listed, &archive_red, &reads, Some(supply), Some(canon_final_count), &minted);
+    let b = match h_cut {
+        _ if too_early => Gate { red: vec![format!("too early: G − 24 h = {cut_time} is still to come (now {})", crate::now_unix())], ..Gate::named("B") },
+        None => Gate { red: vec![format!("H(G − 24 h) not found within {MAX_HEADERS_BACK} blocks of the first required node's tip")], ..Gate::named("B") },
+        Some(cut) => gate_b(&index, &reads, l_old, cut),
+    };
+    let recent: Vec<(u64, u64)> = stamps.iter().rev().take(PACE_BLOCKS as usize + 1).rev().copied().collect();
+    let r = gate_r(&recent, cfg.r, cfg.g);
+    let all = [a, b, r];
+    for g in &all {
+        print!("{}", g.report());
+    }
+    if all.iter().all(Gate::green) {
+        println!("ALL GATES GREEN: G may go ahead (L_old = {l_old}, H(G - 24 h) = {})", h_cut.map_or("?".into(), |h| h.to_string()));
+        Ok(())
+    } else {
+        println!("G IS POSTPONED: {} gate(s) RED", all.iter().filter(|g| !g.green()).count());
+        anyhow::bail!("a gate is RED")
+    }
+}
+
+#[cfg(test)]
+#[path = "g_gates_tests.rs"]
+mod tests;
