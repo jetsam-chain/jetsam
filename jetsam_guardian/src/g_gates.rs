@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 the Jetsam developers.
 
-//! v1.7.4: the gates of G, read only (`jg-relay g-gates --config gates.toml`). G (the old bridge paused, the
-//! snapshot, the new bridge's genesis at L_new = L_old) goes ahead only when every gate is GREEN; a RED gate
-//! postpones G.
+//! v1.7.4: the gates of G0, read only (`jg-relay g-gates --config gates.toml`). Final order (jetsamDEV, 15/12):
+//! G0 <= R <= G <= G0 + 95 h 50 — G0 the new bridge deployed with its genesis at L_new = L_old and the old bridge
+//! paused (before the release), R the switch height, G the snapshot (`snapshot()`, after R, while the old bridge is
+//! still paused). G0 goes ahead only when every gate is GREEN; a RED gate postpones G0.
 //!
 //! * A: every deposit up to L_old (the locked height of the old bridge's final point, which is also its tip) is
 //!   minted on the old bridge (`isMinted`). The deposits come from a relayer's archive of bodies (the only source
 //!   back to F: a node serves a deposit block for 14 days, `BRIDGE_DEPOSIT_BODY_RETENTION_DEPTH`), checked against
 //!   the deposit blocks the old bridge's canonical points list (`CheckpointAccepted`) and, where they still serve
 //!   them, against every node.
-//! * B: no deposit in ]L_old ; H(G − 24 h)], read on at least two nodes (`getDepositBlock`) and in the archive; a
+//! * B: no deposit in ]L_old ; H(G0 − 24 h)], read on at least two nodes (`getDepositBlock`) and in the archive; a
 //!   node's "no deposit" is believed only if it served every deposit block of the archive it should still hold.
-//! * R: the switch height R, at the chain's measured pace slowed by 30 %, comes before G + 120 h.
+//! * R: the switch height R, at the chain's measured pace slowed by 30 %, comes after G0 (not reached yet) and before
+//!   G0 + 95 h 50 ([`SNAPSHOT_DEADLINE_SECS`]): the snapshot needs the old bridge paused, 2 x 48 h from G0 at most.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -26,7 +28,7 @@ pub struct Gate {
     pub name: &'static str,
     /// Why it is RED (empty: GREEN).
     pub red: Vec<String>,
-    /// What the operator must look at, without blocking G.
+    /// What the operator must look at, without blocking G0.
     pub orange: Vec<String>,
     /// What the operator should know.
     pub notes: Vec<String>,
@@ -175,9 +177,9 @@ pub struct NodeRead {
     pub required: bool,
     /// Why it could not be read (None: it answered).
     pub unreachable: Option<String>,
-    /// Over ]L_old ; H(G − 24 h)].
+    /// Over ]L_old ; H(G0 − 24 h)].
     pub answers: NodeAnswers,
-    /// Its block id at H(G − 24 h).
+    /// Its block id at H(G0 − 24 h).
     pub cut_id: Option<[u8; 32]>,
     /// Against the archive over the heights it should still serve.
     pub check: NodeCheck,
@@ -304,13 +306,13 @@ pub fn gate_a(
 /// Gate B (see the module). The operator's rule: the required nodes complete, at least two complete nodes, any
 /// disagreement RED; an optional node unreachable or incomplete is set aside (a note).
 pub fn gate_b(archive: &BTreeMap<u64, Body>, nodes: &[NodeRead], l_old: u64, h_cut: u64) -> Gate {
-    let mut g = Gate::named("B (no deposit in ]L_old ; H(G - 24 h)], on two complete nodes and the archive)");
+    let mut g = Gate::named("B (no deposit in ]L_old ; H(G0 - 24 h)], on two complete nodes and the archive)");
     if h_cut <= l_old {
-        g.notes.push(format!("H(G - 24 h) = {h_cut} is at or below L_old = {l_old}: the window is empty"));
+        g.notes.push(format!("H(G0 - 24 h) = {h_cut} is at or below L_old = {l_old}: the window is empty"));
     }
     let archive_cut = archive.get(&h_cut).map(|b| b.block_id());
     if h_cut > l_old && archive_cut.is_none() {
-        g.red.push(format!("block {h_cut} (H(G - 24 h)) is not in the archive"));
+        g.red.push(format!("block {h_cut} (H(G0 - 24 h)) is not in the archive"));
     }
     for h in l_old + 1..=h_cut {
         match archive.get(&h).map(|b| (b, read_deposits(b))) {
@@ -366,10 +368,13 @@ pub fn height_at_time(headers: &[(u64, u64)], t: u64) -> Option<u64> {
     headers.iter().filter(|(_, ts)| *ts <= t).map(|(h, _)| *h).max()
 }
 
-/// Gate R (see the module): `recent` = (height, timestamp) of the chain's last blocks (480 or so, increasing), `g` the
-/// planned G (unix seconds).
-pub fn gate_r(recent: &[(u64, u64)], r: u64, g: u64) -> Gate {
-    let mut gate = Gate::named("R (the switch height comes before G + 120 h at a pace 30 % slower)");
+/// The snapshot's deadline after G0: the old bridge's two pauses of 48 h (its budget), less 10 minutes.
+pub const SNAPSHOT_DEADLINE_SECS: u64 = 95 * 3600 + 50 * 60;
+
+/// Gate R (see the module): `recent` = (height, timestamp) of the chain's last blocks (480 or so, increasing), `g0`
+/// the planned G0 (unix seconds).
+pub fn gate_r(recent: &[(u64, u64)], r: u64, g0: u64) -> Gate {
+    let mut gate = Gate::named("R (the switch height comes after G0 and before G0 + 95 h 50 at a pace 30 % slower)");
     let (Some(first), Some(last)) = (recent.first(), recent.last()) else {
         gate.red.push("no header read".into());
         return gate;
@@ -379,23 +384,25 @@ pub fn gate_r(recent: &[(u64, u64)], r: u64, g: u64) -> Gate {
         return gate;
     }
     if last.0 >= r {
-        gate.red.push(format!("the chain is at {} : R = {r} has passed", last.0));
+        gate.red.push(format!("the chain is at {} : R = {r} has passed (G0 must come before R)", last.0));
         return gate;
     }
     let span = (last.1 - first.1) as u128;
     let blocks = (last.0 - first.0) as u128;
     // (R − tip) blocks at the measured block time divided by 0.7 (a pace 30 % slower): × 10 / 7
     let eta = last.1 as u128 + (r - last.0) as u128 * span * 10 / (blocks * 7);
-    let limit = g as u128 + 120 * 3600;
+    let limit = g0 as u128 + SNAPSHOT_DEADLINE_SECS as u128;
     gate.notes.push(format!(
-        "measured {:.1} s a block over {} blocks; R = {r} expected at {} at that pace slowed by 30 %, limit G + 120 h = {}",
+        "measured {:.1} s a block over {} blocks; R = {r} expected at {} at that pace slowed by 30 %, limit G0 + 95 h 50 = {}",
         span as f64 / blocks as f64,
         blocks,
         eta,
         limit
     ));
     if eta >= limit {
-        gate.red.push(format!("R is expected at {eta}, not before G + 120 h = {limit}: an old wJTM minted at G + 120 h could be burned before R"));
+        gate.red.push(format!(
+            "R is expected at {eta}, not before G0 + 95 h 50 = {limit}: the snapshot (after R) would come when the old bridge's pause is over"
+        ));
     }
     gate
 }
@@ -421,8 +428,8 @@ pub struct GatesConfig {
     pub first_burn_index: u64,
     /// A relayer's archive directory (`<state_dir>/archive`: `index.json`, `blocks/`), read only.
     pub archive: std::path::PathBuf,
-    /// The planned G, unix seconds.
-    pub g: u64,
+    /// The planned G0, unix seconds.
+    pub g0: u64,
     /// The switch height R.
     pub r: u64,
     #[serde(default)]
@@ -449,7 +456,7 @@ pub const TOPIC_BURNED: &str = "0x2097fd5befd53bc27f6f6deb7fca7b5af11abe9c762733
 
 /// A node keeps a deposit block this long; the gates ask it only this far back, less a margin.
 const RETENTION_MARGIN: u64 = 100;
-/// How far back from a node's tip H(G − 24 h) and the pace are looked for.
+/// How far back from a node's tip H(G0 − 24 h) and the pace are looked for.
 const MAX_HEADERS_BACK: u64 = 3_000;
 /// The blocks the pace of gate R is measured over.
 const PACE_BLOCKS: u64 = 480;
@@ -538,12 +545,12 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
     say(&format!("archive {}: {} bodies, {}..={}", cfg.archive.display(), index.len(), index.keys().next().unwrap_or(&0), index.keys().last().unwrap_or(&0)));
     let archive_top = *index.keys().last().unwrap_or(&0);
 
-    // H(G − 24 h) and the pace, from the first required node that answers
+    // H(G0 − 24 h) and the pace, from the first required node that answers
     let mut reads: Vec<NodeRead> = Vec::new();
     let mut canonical_ids: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
     let mut stamps: Vec<(u64, u64)> = Vec::new();
     let mut h_cut: Option<u64> = None;
-    let cut_time = cfg.g.saturating_sub(24 * 3600);
+    let cut_time = cfg.g0.saturating_sub(24 * 3600);
     let too_early = crate::now_unix() < cut_time;
     let order: Vec<&GateNodeConfig> = cfg.nodes.iter().filter(|n| n.required).chain(cfg.nodes.iter().filter(|n| !n.required)).collect();
     for n in order {
@@ -627,21 +634,21 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
     let minted = |txid: &[u8; 32]| -> anyhow::Result<bool> { Ok(word(&view("isMinted(bytes32)", txid)?, 0)[31] == 1) };
     let a = gate_a(&index, start, l_old, tip_id == final_id, &listed, &archive_red, &reads, Some(supply), Some(canon_final_count), &minted);
     let b = match h_cut {
-        _ if too_early => Gate { red: vec![format!("too early: G − 24 h = {cut_time} is still to come (now {})", crate::now_unix())], ..Gate::named("B") },
-        None => Gate { red: vec![format!("H(G − 24 h) not found within {MAX_HEADERS_BACK} blocks of the first required node's tip")], ..Gate::named("B") },
+        _ if too_early => Gate { red: vec![format!("too early: G0 − 24 h = {cut_time} is still to come (now {})", crate::now_unix())], ..Gate::named("B") },
+        None => Gate { red: vec![format!("H(G0 − 24 h) not found within {MAX_HEADERS_BACK} blocks of the first required node's tip")], ..Gate::named("B") },
         Some(cut) => gate_b(&index, &reads, l_old, cut),
     };
     let recent: Vec<(u64, u64)> = stamps.iter().rev().take(PACE_BLOCKS as usize + 1).rev().copied().collect();
-    let r = gate_r(&recent, cfg.r, cfg.g);
+    let r = gate_r(&recent, cfg.r, cfg.g0);
     let all = [a, b, r];
     for g in &all {
         print!("{}", g.report());
     }
     if all.iter().all(Gate::green) {
-        println!("ALL GATES GREEN: G may go ahead (L_old = {l_old}, H(G - 24 h) = {})", h_cut.map_or("?".into(), |h| h.to_string()));
+        println!("ALL GATES GREEN: G0 may go ahead (L_old = {l_old}, H(G0 - 24 h) = {})", h_cut.map_or("?".into(), |h| h.to_string()));
         Ok(())
     } else {
-        println!("G IS POSTPONED: {} gate(s) RED", all.iter().filter(|g| !g.green()).count());
+        println!("G0 IS POSTPONED: {} gate(s) RED", all.iter().filter(|g| !g.green()).count());
         anyhow::bail!("a gate is RED")
     }
 }
