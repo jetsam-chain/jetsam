@@ -203,6 +203,9 @@ pub struct Supply {
     /// `Config.firstBurnIndex` of the old bridge (its deployment record; not readable on chain) and `nextBurnIndex()`.
     pub first_burn_index: u64,
     pub next_burn_index: u64,
+    /// The supply the new bridge recorded at its initGenesis (G0: `snapshotter().genesisSupply()`); None: no new
+    /// bridge in the configuration, or its genesis not installed yet.
+    pub recorded: Option<u128>,
 }
 
 /// Gate A (see the module). `archive_red`: [`archive_reverified`]; `minted(txid)`: `isMinted` on the old bridge.
@@ -297,6 +300,15 @@ pub fn gate_a(
                 ));
             } else {
                 g.notes.push(format!("old wJTM totalSupply {} µJTM = deposits minted {minted_sum} − burned {} ({} burns)", s.total_supply, s.burned, s.burns));
+            }
+            // jetsamDEV (15/12): the snapshot refuses a supply above the one recorded at G0, which must be the real one
+            match (s.recorded, expected) {
+                (None, _) => g.notes.push("the supply the new bridge recorded at G0: not read (no new_bridge, or its genesis not installed yet)".into()),
+                (Some(r), Some(e)) if r == e => g.notes.push(format!("the new bridge recorded at G0 {r} µJTM = deposits minted − burned")),
+                (Some(r), _) => g.red.push(format!(
+                    "the new bridge recorded at G0 {r} µJTM ≠ deposits minted {minted_sum} − burned {}: the snapshot would take a supply no real deposit covers, or refuse",
+                    s.burned
+                )),
             }
         }
     }
@@ -428,6 +440,9 @@ pub struct GatesConfig {
     pub first_burn_index: u64,
     /// A relayer's archive directory (`<state_dir>/archive`: `index.json`, `blocks/`), read only.
     pub archive: std::path::PathBuf,
+    /// The new bridge (v1.7.4), once its genesis is installed (G0): the supply its snapshotter recorded is checked.
+    #[serde(default)]
+    pub new_bridge: Option<String>,
     /// The planned G0, unix seconds.
     pub g0: u64,
     /// The switch height R.
@@ -529,7 +544,20 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         "a Burned index outside {}..{next_burn_index}: {burn_indices:?}",
         cfg.first_burn_index
     );
-    let supply = Supply { total_supply, burned, burns, first_burn_index: cfg.first_burn_index, next_burn_index };
+    // the supply the new bridge recorded at G0 (its genesis installed)
+    let recorded = match &cfg.new_bridge {
+        None => None,
+        Some(nb) => {
+            let call = |to: &str, sig: &str| -> anyhow::Result<[u8; 32]> { Ok(word(&l1.call(to, &crate::l1::selector(sig))?, 0)) };
+            if call(nb, "genesisId()")? == [0u8; 32] {
+                None
+            } else {
+                let minter = format!("0x{}", hex::encode(&call(nb, "snapshotter()")?[12..]));
+                Some(u128::from_be_bytes(call(&minter, "genesisSupply()")?[16..].try_into().expect("16 bytes")))
+            }
+        }
+    };
+    let supply = Supply { total_supply, burned, burns, first_burn_index: cfg.first_burn_index, next_burn_index, recorded };
     say(&format!("old wJTM {token}: totalSupply {total_supply} µJTM; {burns} burns of {burned} µJTM read, nextBurnIndex {next_burn_index}"));
     let canon = canonical(&points, genesis, final_id)?;
     let l_old = points[&final_id].cp.locked_height;

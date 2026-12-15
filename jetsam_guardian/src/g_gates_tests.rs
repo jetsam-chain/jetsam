@@ -37,7 +37,7 @@ fn listed() -> BTreeSet<u64> {
 /// The supply of an old bridge that minted every deposit of the archive up to `l` and burned nothing.
 fn sup(a: &BTreeMap<u64, Body>, l: u64) -> Option<Supply> {
     let total: u128 = a.range(..=l).filter_map(|(_, b)| read_deposits(b)).flatten().map(|d| u128::from(d.amount)).sum();
-    Some(Supply { total_supply: total, burned: 0, burns: 0, first_burn_index: 1, next_burn_index: 1 })
+    Some(Supply { total_supply: total, burned: 0, burns: 0, first_burn_index: 1, next_burn_index: 1, recorded: None })
 }
 
 fn all_minted(_: &[u8; 32]) -> anyhow::Result<bool> {
@@ -323,7 +323,7 @@ fn gate_a_checks_the_old_wjtm_supply_against_the_real_deposits_and_the_burns() {
     let a = archive();
     let total = sup(&a, L_OLD).unwrap().total_supply;
     let with = |s: Supply| gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], Some(s), None, &all_minted);
-    let ok = Supply { total_supply: total - 2_000_000, burned: 2_000_000, burns: 2, first_burn_index: 1, next_burn_index: 3 };
+    let ok = Supply { total_supply: total - 2_000_000, burned: 2_000_000, burns: 2, first_burn_index: 1, next_burn_index: 3, recorded: None };
     assert!(with(ok).green(), "{}", with(ok).report());
     assert!(with(ok).notes.iter().any(|n| n.contains("totalSupply") && n.contains("2 burns")));
     let forged = Supply { total_supply: total - 2_000_000 + 1, ..ok };
@@ -333,9 +333,26 @@ fn gate_a_checks_the_old_wjtm_supply_against_the_real_deposits_and_the_burns() {
     let unread = Supply { next_burn_index: 4, ..ok };
     assert!(with(unread).red.iter().any(|r| r.contains("2 Burned events read, burn indices 1..4")));
     assert!(!with(Supply { first_burn_index: 4, ..ok }).green(), "an index below the first");
-    let over = Supply { total_supply: 0, burned: total + 1, burns: 1, first_burn_index: 1, next_burn_index: 2 };
+    let over = Supply { total_supply: 0, burned: total + 1, burns: 1, first_burn_index: 1, next_burn_index: 2, recorded: None };
     assert!(with(over).red.iter().any(|r| r.contains("negative")));
     assert!(gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], None, None, &all_minted).red.iter().any(|r| r.contains("supply was not read")));
+}
+
+/// jetsamDEV (15/12): the new bridge records the old wJTM's supply at its initGenesis (G0), and snapshot() refuses a
+/// higher one; gate A, run at G0, checks that record against the real deposits minted less the burns.
+#[test]
+fn gate_a_checks_the_supply_the_new_bridge_recorded_at_g0() {
+    let a = archive();
+    let total = sup(&a, L_OLD).unwrap().total_supply;
+    let with = |s: Supply| gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], Some(s), None, &all_minted);
+    let ok = Supply { total_supply: total - 2_000_000, burned: 2_000_000, burns: 2, first_burn_index: 1, next_burn_index: 3, recorded: Some(total - 2_000_000) };
+    assert!(with(ok).green(), "{}", with(ok).report());
+    assert!(with(ok).notes.iter().any(|n| n.contains("recorded at G0")));
+    let higher = Supply { recorded: Some(total - 2_000_000 + 1), ..ok };
+    assert!(with(higher).red.iter().any(|r| r.contains("recorded at G0")), "{}", with(higher).report());
+    assert!(!with(Supply { recorded: Some(total - 2_000_000 - 1), ..ok }).green(), "lower too: not the supply of G0");
+    let none = Supply { recorded: None, ..ok };
+    assert!(with(none).green() && with(none).notes.iter().any(|n| n.contains("not read")));
 }
 
 /// The final point's proven depositCount settles the blocks whose deposits the archive does not know: equal to the
