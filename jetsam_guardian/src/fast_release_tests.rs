@@ -621,3 +621,38 @@ fn v1_7_2_r_a_game_of_a_learned_implementation_is_read_only_where_the_pins_learn
     assert!(matches!(under(&learning, &[]), Err(AssemblyRefusal::Game(_))));
     assert!(matches!(under(&unpinned, &[implementation]), Err(AssemblyRefusal::Game(_))), "pins that do not learn");
 }
+
+/// G5 (v1.7.4): a Base endpoint that refuses `eth_getProof` `fails` times, then answers; counts the calls.
+struct Flaky {
+    fails: std::cell::Cell<u32>,
+    calls: std::cell::Cell<u32>,
+}
+
+impl crate::base_capture::BaseRpc for Flaky {
+    fn rpc(&self, method: &str, _params: Value) -> anyhow::Result<Value> {
+        assert_eq!(method, "eth_getProof");
+        self.calls.set(self.calls.get() + 1);
+        if self.fails.get() > 0 {
+            self.fails.set(self.fails.get() - 1);
+            bail!("503 Service Unavailable");
+        }
+        Ok(json!({"answer": self.calls.get()}))
+    }
+}
+
+#[test]
+fn g5_eth_get_proof_is_tried_again_within_the_same_pass() {
+    let twice = Flaky { fails: 2.into(), calls: 0.into() };
+    let got = get_proof_retrying(&twice, json!([]), std::time::Duration::ZERO).unwrap();
+    assert_eq!(got, json!({"answer": 3}), "failed twice, answered the third time");
+    assert_eq!(twice.calls.get(), 3);
+
+    let first = Flaky { fails: 0.into(), calls: 0.into() };
+    get_proof_retrying(&first, json!([]), std::time::Duration::ZERO).unwrap();
+    assert_eq!(first.calls.get(), 1, "no second call when the first answers");
+
+    let dead = Flaky { fails: 100.into(), calls: 0.into() };
+    let e = get_proof_retrying(&dead, json!([]), std::time::Duration::ZERO).unwrap_err();
+    assert_eq!(dead.calls.get(), GET_PROOF_ATTEMPTS, "bounded");
+    assert!(format!("{e:#}").contains(&format!("{GET_PROOF_ATTEMPTS} attempts")) && format!("{e:#}").contains("503"), "{e:#}");
+}

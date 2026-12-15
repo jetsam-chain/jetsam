@@ -490,6 +490,29 @@ pub fn fast_release_intent(
 // Reading the game's proof (eth_call, eth_getProof)
 // ---------------------------------------------------------------------------
 
+/// G5 (v1.7.4): `eth_getProof` tries in one pass (a public endpoint refuses one now and then: 503, rate limit).
+pub const GET_PROOF_ATTEMPTS: u32 = 4;
+
+/// G5: `eth_getProof` with `params`, tried up to [`GET_PROOF_ATTEMPTS`] times, `pause` × the attempt between two;
+/// the last refusal when none answers.
+pub fn get_proof_retrying(l1: &dyn BaseRpc, params: Value, pause: std::time::Duration) -> anyhow::Result<Value> {
+    let mut last = None;
+    for attempt in 1..=GET_PROOF_ATTEMPTS {
+        match l1.rpc("eth_getProof", params.clone()) {
+            Ok(v) => return Ok(v),
+            Err(e) => last = Some(e),
+        }
+        if attempt < GET_PROOF_ATTEMPTS {
+            std::thread::sleep(pause * attempt);
+        }
+    }
+    let e = last.expect("at least one attempt");
+    Err(e.context(format!("eth_getProof: {GET_PROOF_ATTEMPTS} attempts, none answered")))
+}
+
+/// G5: the pause between two `eth_getProof` attempts (× the attempt number).
+const GET_PROOF_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One contract's proof out of an `eth_getProof` reply for `address` and
 /// `keys`, in their order (the RPC must answer exactly them).
 pub fn contract_proof_of(
@@ -576,8 +599,8 @@ pub fn read_game_proof(
         anyhow!("the game's arguments are not of a pinned implementation's length")
     })?;
     let prove = |address: &[u8; 20], keys: &[[u8; 32]]| -> anyhow::Result<ContractProof> {
-        let reply = l1.rpc(
-            "eth_getProof",
+        let reply = get_proof_retrying(
+            l1,
             json!([
                 format!("0x{}", hex::encode(address)),
                 keys.iter()
@@ -585,6 +608,7 @@ pub fn read_game_proof(
                     .collect::<Vec<_>>(),
                 tag
             ]),
+            GET_PROOF_PAUSE,
         )?;
         contract_proof_of(&reply, address, keys)
     };
@@ -631,7 +655,7 @@ pub fn read_anchor_proof(l1: &dyn BaseRpc, params: &BaseParams, block: u64) -> a
         .ok_or_else(|| anyhow!("the anchor game's arguments are not of an anchored read's length"))?;
     let prove = |address: &[u8; 20], keys: &[[u8; 32]]| -> anyhow::Result<ContractProof> {
         let keys_hex: Vec<String> = keys.iter().map(|k| format!("0x{}", hex::encode(k))).collect();
-        contract_proof_of(&l1.rpc("eth_getProof", json!([at(address), keys_hex, tag]))?, address, keys)
+        contract_proof_of(&get_proof_retrying(l1, json!([at(address), keys_hex, tag]), GET_PROOF_PAUSE)?, address, keys)
     };
     Ok(GameProof {
         game,
@@ -681,7 +705,7 @@ pub fn read_game_code_proof(
     let code = crate::base_capture::hex_bytes(code.as_str().ok_or_else(|| anyhow!("eth_getCode: not a string"))?)?;
     let prove = |address: &[u8; 20], keys: &[[u8; 32]]| -> anyhow::Result<ContractProof> {
         let keys_hex: Vec<String> = keys.iter().map(|k| format!("0x{}", hex::encode(k))).collect();
-        contract_proof_of(&l1.rpc("eth_getProof", json!([at(address), keys_hex, tag]))?, address, keys)
+        contract_proof_of(&get_proof_retrying(l1, json!([at(address), keys_hex, tag]), GET_PROOF_PAUSE)?, address, keys)
     };
     let implementation_account = prove(implementation, &[])?.account;
     let anchor_state_registry = prove(&params.anchor_state_registry, &[IMPLEMENTATION_SLOT])?;
