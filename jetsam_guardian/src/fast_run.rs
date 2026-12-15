@@ -469,7 +469,7 @@ pub fn burn_gaps(burns: &BTreeMap<u64, BurnSeen>, first_burn: u64) -> Vec<u64> {
 /// this bridge says nothing of its burn (the nodes refuse its contradiction, `FastRecordOfAnotherBridge`); it expires
 /// at its horizon.
 pub fn records_of_this_bridge(records: Vec<FastPaid>, rules: &jetsam_chain::consensus::destination::state::DestinationRules) -> Vec<FastPaid> {
-    records.into_iter().filter(|r| rules.fast_record_under_this_bridge(r.height)).collect()
+    records.into_iter().filter(|r| rules.fast_record_under_this_bridge(r.height, r.n)).collect()
 }
 
 /// FR-1, FR-5: the `n` each capture asks: every burn seen and every fast record watched, but those settled; M-8: nor

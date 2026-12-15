@@ -2821,3 +2821,328 @@ fn r_from_v1_7_2_a_contradiction_reads_bases_final_state_under_the_anchor() {
     assert_eq!(effect.vault.releases, vec![(3, BOB, 7 * JTM)]);
     assert!(applied(&parent, &effect).fast.is_closed(&l.relay_key()));
 }
+
+// ---------------------------------------------------------------------------
+// v1.7.4: two bridges from R on — the slow lane the new bridge's only, the
+// fast lane and its contradictions the old bridge's too, below the new first
+// burn and below N_G (the snapshot minter's snapshotBurnIndex, 0: no snapshot)
+// ---------------------------------------------------------------------------
+
+mod two_bridges {
+    use super::*;
+    use crate::consensus::destination::base_read::tests::synthetic_game_at;
+    use crate::consensus::destination::base_read::{output_root, OutputRootPreimage};
+    use crate::consensus::destination::l1_read::withdrawal_commitment;
+    use crate::consensus::destination::tests::synthetic_bridge_and_minter;
+    use crate::consensus::vault::VAULT_OUTSTANDING_CEIL_MICRO;
+
+    const MINTER: [u8; 20] = [0x5d; 20];
+    /// R in these tests.
+    const R: u64 = HEIGHT + 100;
+
+    /// The lane's rules with the new bridge from R on; `keep`: the old one keeps its fast lane.
+    fn rules(l: &Lane, keep: bool) -> DestinationRules {
+        let table: &'static [BridgeRotation] = Box::leak(Box::new([BridgeRotation {
+            height: R,
+            bridge: second_bridge(),
+            first_burn: SECOND_FIRST_BURN,
+            outstanding_ceil: Some(VAULT_OUTSTANDING_CEIL_MICRO),
+            snapshot_minter: keep.then_some(MINTER),
+        }]));
+        DestinationRules {
+            base_return: BaseReturnRules {
+                bridge: Some(prototype_bridge()),
+                bridge_rotations: table,
+                ..l.rules.base_return
+            },
+            ..l.rules
+        }
+    }
+
+    /// Base holding the old bridge with `r`'s burn and the minter `minter` with N_G `n_g`.
+    fn old_world(r: &VaultRelease, minter: &[u8; 20], n_g: Option<u64>, knobs: Knobs, times: (u64, u64, u64)) -> BaseWorld {
+        let bridge = prototype_bridge();
+        let (state_root, account, storage_proof) = synthetic_bridge_and_minter(
+            &bridge,
+            r.n,
+            withdrawal_commitment(&r.owner.0, r.amount),
+            bridge.genesis_id,
+            minter,
+            n_g,
+        );
+        let preimage = OutputRootPreimage {
+            version: [0u8; 32],
+            state_root,
+            message_passer_storage_root: [0x4d; 32],
+            block_hash: [0xb1; 32],
+        };
+        let (l1_root, game) = synthetic_game_at(knobs, Some(output_root(&preimage)), times);
+        BaseWorld { l1_root, game, preimage, account, storage_proof }
+    }
+
+    fn att(l: &Lane, world: &BaseWorld, bridge: &L1BridgeParams) -> FastAttestation {
+        let mut statement = l.statement(world);
+        statement.bridge = bridge.address;
+        attest(&l.relay, statement)
+    }
+
+    fn check(rules: &DestinationRules, l: &Lane, b: &Block, parent: &DestinationState) -> Result<DestinationEffect, DestinationBlockError> {
+        validate_block_destination(b, parent, rules, &l.keys)
+    }
+
+    /// An old burn paid by the fast lane at `height` (N_G `n_g`).
+    fn old_fast(l: &Lane, height: u64, n: u64, n_g: Option<u64>) -> Block {
+        let r = release(n, ALICE, 5 * JTM);
+        let world = old_world(&r, &MINTER, n_g, PROPOSED, PROPOSED_TIMES);
+        fast_block(height, &r, ALICE, &l.c0, &world, &att(l, &world, &prototype_bridge()))
+    }
+
+    // ----- the fast lane, the old bridge, after R
+
+    /// Lead's precision 1: after R, before the snapshot (N_G = 0), an honest old burn is paid by the fast lane —
+    /// sound only because the old bridge is frozen from G0 (no old wJTM without its deposit).
+    #[test]
+    fn after_r_before_the_snapshot_an_old_burn_is_paid_by_the_fast_lane() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        let effect = check(&rules, &l, &old_fast(&l, R, 3, None), &parent).expect("N_G = 0: paid");
+        assert_eq!(effect.vault.releases, vec![(3, ALICE, 5 * JTM)]);
+        assert_eq!(effect.fast.created[0].0, 3);
+        let effect = check(&rules, &l, &old_fast(&l, R + 50, 3, Some(0)), &state_at(R + 49, known(&l.c0))).expect("a zero word: no snapshot");
+        assert_eq!(effect.vault.releases.len(), 1);
+    }
+
+    #[test]
+    fn after_r_after_the_snapshot_an_old_burn_below_n_g_is_paid() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        assert!(check(&rules, &l, &old_fast(&l, R, 3, Some(4)), &parent).is_ok());
+        assert!(check(&rules, &l, &old_fast(&l, R, SECOND_FIRST_BURN - 1, Some(SECOND_FIRST_BURN)), &parent).is_ok());
+    }
+
+    /// The double withdrawal the snapshot closes: a burn at or above N_G holds the new wJTM already.
+    #[test]
+    fn after_r_an_old_burn_at_or_above_n_g_is_refused() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        for (n, n_g) in [(3, 3), (4, 3), (999, 3)] {
+            assert_eq!(
+                check(&rules, &l, &old_fast(&l, R, n, Some(n_g)), &parent),
+                Err(DestinationBlockError::AtOrAboveTheSnapshot { n, snapshot: n_g }),
+                "n {n} N_G {n_g}"
+            );
+        }
+    }
+
+    #[test]
+    fn after_r_the_old_lane_pays_no_index_of_the_new_bridge() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R, SECOND_FIRST_BURN, None), &parent),
+            Err(DestinationBlockError::NotThePreviousBridgesIndex { n: SECOND_FIRST_BURN })
+        );
+    }
+
+    #[test]
+    fn after_r_the_old_lane_needs_the_minters_proof() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        // the old bridge's account alone (two lists): malformed
+        let r = release(3, ALICE, 5 * JTM);
+        let plain = base_world(&r, PROPOSED, PROPOSED_TIMES);
+        let b = fast_block(R, &r, ALICE, &l.c0, &plain, &att(&l, &plain, &prototype_bridge()));
+        assert_eq!(
+            check(&rules, &l, &b, &parent),
+            Err(DestinationBlockError::MalformedObject { kind: DestinationObjectKind::BridgeAccountProof })
+        );
+        // another minter's account: not the pinned one
+        let other = old_world(&r, &[0x6e; 20], Some(9), PROPOSED, PROPOSED_TIMES);
+        let b = fast_block(R, &r, ALICE, &l.c0, &other, &att(&l, &other, &prototype_bridge()));
+        assert!(matches!(check(&rules, &l, &b, &parent), Err(DestinationBlockError::SnapshotMinter(_))));
+    }
+
+    // ----- the fast lane, the new bridge; before R
+
+    #[test]
+    fn after_r_the_new_bridge_pays_its_own_indices_only_and_needs_no_minter() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        let r = release(SECOND_FIRST_BURN, ALICE, 5 * JTM);
+        let world = base_world_on(&second_bridge(), &r, PROPOSED, PROPOSED_TIMES);
+        let b = fast_block(R, &r, ALICE, &l.c0, &world, &att(&l, &world, &second_bridge()));
+        assert!(check(&rules, &l, &b, &parent).is_ok());
+        let r = release(3, ALICE, 5 * JTM);
+        let world = base_world_on(&second_bridge(), &r, PROPOSED, PROPOSED_TIMES);
+        let b = fast_block(R, &r, ALICE, &l.c0, &world, &att(&l, &world, &second_bridge()));
+        assert_eq!(check(&rules, &l, &b, &parent), Err(DestinationBlockError::BelowTheBridgesFirstBurn { n: 3 }));
+    }
+
+    #[test]
+    fn before_r_nothing_changes() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 2, known(&l.c0));
+        let r = release(3, ALICE, 5 * JTM);
+        let world = base_world(&r, PROPOSED, PROPOSED_TIMES);
+        let b = fast_block(R - 1, &r, ALICE, &l.c0, &world, &att(&l, &world, &prototype_bridge()));
+        assert!(check(&rules, &l, &b, &parent).is_ok(), "the old bridge, the plain proof");
+        // the minter's proof is no proof of the old bridge before R
+        assert!(check(&rules, &l, &old_fast(&l, R - 1, 3, None), &parent).is_err());
+        let world = base_world_on(&second_bridge(), &r, PROPOSED, PROPOSED_TIMES);
+        let b = fast_block(R - 1, &r, ALICE, &l.c0, &world, &att(&l, &world, &second_bridge()));
+        assert_eq!(check(&rules, &l, &b, &parent), Err(DestinationBlockError::FastStatementMismatch));
+        let (with, without) = (rules.effective_at(R - 1), without_minter(&l).effective_at(R - 1));
+        assert_eq!((with.bridge, with.first_burn()), (without.bridge, without.first_burn()), "the same bridge below R");
+        assert_eq!(with.previous_fast_lane(), None);
+    }
+
+    fn without_minter(l: &Lane) -> DestinationRules {
+        rules(l, false)
+    }
+
+    /// BRIDGE2's rotation (no minter): the old bridge's fast lane closes at R, as before.
+    #[test]
+    fn a_rotation_without_a_minter_abandons_the_old_fast_lane() {
+        let l = lane();
+        let rules = rules(&l, false);
+        let parent = state_at(R - 1, known(&l.c0));
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R, 3, None), &parent),
+            Err(DestinationBlockError::FastStatementMismatch)
+        );
+    }
+
+    // ----- the slow lane
+
+    #[test]
+    fn after_r_the_slow_lane_is_the_new_bridges_only() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        let r = release(3, ALICE, 5 * JTM);
+        let old = base_world(&r, VALID, TIMES);
+        let b = base_release_block(R, &r, ALICE, &l.c0, &old);
+        assert_eq!(check(&rules, &l, &b, &parent), Err(DestinationBlockError::BelowTheBridgesFirstBurn { n: 3 }));
+        let r = release(SECOND_FIRST_BURN, ALICE, 5 * JTM);
+        let new = base_world_on(&second_bridge(), &r, VALID, TIMES);
+        assert!(check(&rules, &l, &base_release_block(R, &r, ALICE, &l.c0, &new), &parent).is_ok());
+        // below R the old bridge's slow lane pays
+        let r = release(3, ALICE, 5 * JTM);
+        let parent = state_at(R - 2, known(&l.c0));
+        assert!(check(&rules, &l, &base_release_block(R - 1, &r, ALICE, &l.c0, &old), &parent).is_ok());
+    }
+
+    // ----- one n, paid once, across R and the lanes (lead's precision 2)
+
+    #[test]
+    fn one_n_is_paid_once_across_r_and_the_lanes() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let r = release(3, ALICE, 5 * JTM);
+        // slow before R, then fast after R
+        let parent = state_at(R - 2, known(&l.c0));
+        let slow = base_release_block(R - 1, &r, ALICE, &l.c0, &base_world(&r, VALID, TIMES));
+        let after = applied(&parent, &check(&rules, &l, &slow, &parent).expect("slow before R"));
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R, 3, None), &after),
+            Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 3 }))
+        );
+        // fast before R, then fast after R
+        let world = base_world(&r, PROPOSED, PROPOSED_TIMES);
+        let fast = fast_block(R - 1, &r, ALICE, &l.c0, &world, &att(&l, &world, &prototype_bridge()));
+        let after = applied(&parent, &check(&rules, &l, &fast, &parent).expect("fast before R"));
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R, 3, None), &after),
+            Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 3 }))
+        );
+        // fast after R, then again
+        let parent = state_at(R - 1, known(&l.c0));
+        let after = applied(&parent, &check(&rules, &l, &old_fast(&l, R, 3, None), &parent).expect("fast after R"));
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R + 1, 3, Some(9)), &after),
+            Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 3 }))
+        );
+    }
+
+    // ----- contradictions
+
+    /// A slow block at `height` contradicting the record of 3 under `world` (no release), its marker paid.
+    fn contradiction(l: &Lane, height: u64, world: &BaseWorld, record: &FastRecord, releases: &[(VaultRelease, Address)]) -> Block {
+        contradiction_block(height, l, world, &[(3, world.storage_proof.clone())], &[entry_for(l, 3, record)], releases)
+    }
+
+    /// The truth under the old bridge's final state: withdrawals[3] is BOB's 7, not ALICE's 5.
+    fn old_truth() -> BaseWorld {
+        base_world(&release(3, BOB, 7 * JTM), VALID, TIMES)
+    }
+
+    #[test]
+    fn after_r_an_old_fast_release_is_contradicted_under_the_old_bridge_only() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 1, known(&l.c0));
+        let effect = check(&rules, &l, &old_fast(&l, R, 3, None), &parent).expect("fast after R");
+        let record = effect.fast.created[0].1;
+        let after = applied(&parent, &effect);
+        let effect = check(&rules, &l, &contradiction(&l, R + 1, &old_truth(), &record, &[]), &after)
+            .expect("contradicted under the old bridge");
+        assert_eq!(effect.fast.contradicted.len(), 1);
+        // under the new bridge's state: that bridge did not pay it
+        let new_truth = base_world_on(&second_bridge(), &release(3, BOB, 7 * JTM), VALID, TIMES);
+        assert!(check(&rules, &l, &contradiction(&l, R + 1, &new_truth, &record, &[]), &after).is_err());
+        // with a release of the new bridge in the same block: one bridge account per block
+        let r = release(SECOND_FIRST_BURN, ALICE, 5 * JTM);
+        assert_eq!(
+            check(&rules, &l, &contradiction(&l, R + 1, &old_truth(), &record, &[(r, ALICE)]), &after),
+            Err(DestinationBlockError::SlowBlockMixesBridges)
+        );
+    }
+
+    /// An old fast release paid before R stays contradictable after R (the bridge that paid it is kept).
+    #[test]
+    fn a_fast_release_paid_before_r_is_contradicted_after_r_under_the_old_bridge() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let parent = state_at(R - 2, known(&l.c0));
+        let r = release(3, ALICE, 5 * JTM);
+        let world = base_world(&r, PROPOSED, PROPOSED_TIMES);
+        let fast = fast_block(R - 1, &r, ALICE, &l.c0, &world, &att(&l, &world, &prototype_bridge()));
+        let effect = check(&rules, &l, &fast, &parent).expect("fast before R");
+        let record = effect.fast.created[0].1;
+        let after = applied(&parent, &effect);
+        assert!(check(&rules, &l, &contradiction(&l, R, &old_truth(), &record, &[]), &after).is_ok());
+        // BRIDGE2 without a minter: abandoned, never contradicted after R
+        assert!(matches!(
+            check(&without_minter(&l), &l, &contradiction(&l, R, &old_truth(), &record, &[]), &after),
+            Err(DestinationBlockError::BridgeAccount(_) | DestinationBlockError::FastRecordOfAnotherBridge { n: 3 })
+        ));
+    }
+
+    #[test]
+    fn the_record_s_bridge_follows_its_n_and_its_height() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let (below, above) = (rules.effective_at(R - 1), rules.effective_at(R));
+        let old = Some(prototype_bridge());
+        let new = Some(second_bridge());
+        for (h, n, on_old) in [(R - 1, 3, true), (R, 3, true), (R, SECOND_FIRST_BURN - 1, true), (R, SECOND_FIRST_BURN, false), (R + 9, 5_000, false)] {
+            assert_eq!(above.fast_record_under(h, n, old), on_old, "{h} {n}");
+            assert_eq!(above.fast_record_under(h, n, new), !on_old, "{h} {n}");
+        }
+        assert!(below.fast_record_under_this_bridge(R - 1, 3));
+        assert_eq!(above.previous_fast_lane().map(|p| (p.bridge, p.minter, p.first_burn)), Some((prototype_bridge(), MINTER, SECOND_FIRST_BURN)));
+        assert_eq!(below.previous_fast_lane(), None);
+        assert_eq!(rules_without(&l).effective_at(R).previous_fast_lane(), None);
+    }
+
+    fn rules_without(l: &Lane) -> DestinationRules {
+        rules(l, false)
+    }
+}

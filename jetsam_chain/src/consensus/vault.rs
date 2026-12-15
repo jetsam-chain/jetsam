@@ -538,6 +538,38 @@ pub fn decode_bridge_account_proof(
     Ok((account, genesis))
 }
 
+/// v1.7.4: the account proof of a fast block under the bridge before the one in force
+/// ([`super::destination::state::BridgeRotation::snapshot_minter`]): the bridge's account and genesis proofs as
+/// [`encode_bridge_account_proof`], then the snapshot minter's account proof and the proof of its slot
+/// `snapshotBurnIndex`.
+pub fn encode_bridge_account_proof_with_snapshot(
+    account: &[Vec<u8>],
+    genesis: &[Vec<u8>],
+    minter: &[Vec<u8>],
+    burn_index: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut out = encode_bridge_account_proof(account, genesis);
+    encode_proof_nodes(minter, &mut out);
+    encode_proof_nodes(burn_index, &mut out);
+    out
+}
+
+/// Decode [`encode_bridge_account_proof_with_snapshot`]: the four lists present and nothing after them.
+#[allow(clippy::type_complexity)]
+pub fn decode_bridge_account_proof_with_snapshot(
+    bytes: &[u8],
+) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>), VaultPayloadError> {
+    let mut src = bytes;
+    let account = decode_proof_nodes(&mut src)?;
+    let genesis = decode_proof_nodes(&mut src)?;
+    let minter = decode_proof_nodes(&mut src)?;
+    let burn_index = decode_proof_nodes(&mut src)?;
+    if !src.is_empty() {
+        return Err(VaultPayloadError::TrailingBytes);
+    }
+    Ok((account, genesis, minter, burn_index))
+}
+
 /// Bytes of a release's fields: `n:u64 LE ‖ owner ‖ amount:u64 LE`.
 pub const RELEASE_FIELDS_BYTES: usize = 8 + 32 + 8;
 

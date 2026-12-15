@@ -2316,6 +2316,7 @@ pub(super) fn switched(rules: DestinationRules, h2: u64) -> DestinationRules {
         bridge: second_bridge(),
         first_burn: SECOND_FIRST_BURN,
         outstanding_ceil: Some(VAULT_OUTSTANDING_CEIL_MICRO),
+        snapshot_minter: None,
     }]));
     DestinationRules {
         base_return: BaseReturnRules {
@@ -2473,16 +2474,16 @@ fn bridge2_a_fast_release_is_judged_only_under_the_bridge_that_paid_it() {
     let rules = switched(base_rules(&c0), h2);
     let (below, above) = (rules.effective_at(h2 - 1), rules.effective_at(h2));
     for paid_at in [HB, HEIGHT, h2 - 1] {
-        assert!(below.fast_record_under_this_bridge(paid_at), "{paid_at}");
-        assert!(!above.fast_record_under_this_bridge(paid_at), "{paid_at}");
+        assert!(below.fast_record_under_this_bridge(paid_at, 0), "{paid_at}");
+        assert!(!above.fast_record_under_this_bridge(paid_at, 0), "{paid_at}");
     }
     for paid_at in [h2, h2 + 1] {
-        assert!(!below.fast_record_under_this_bridge(paid_at), "{paid_at}");
-        assert!(above.fast_record_under_this_bridge(paid_at), "{paid_at}");
+        assert!(!below.fast_record_under_this_bridge(paid_at, 0), "{paid_at}");
+        assert!(above.fast_record_under_this_bridge(paid_at, 0), "{paid_at}");
     }
     // without a table every fast release is the bridge's, as before
     let before = base_rules(&c0).effective_at(h2);
-    assert!(before.fast_record_under_this_bridge(HEIGHT) && before.fast_record_under_this_bridge(h2));
+    assert!(before.fast_record_under_this_bridge(HEIGHT, 0) && before.fast_record_under_this_bridge(h2, 0));
 }
 
 /// The table's own rule: empty with a dormant height; else starting at it,
@@ -2495,6 +2496,7 @@ fn bridge2_the_bridge_table_sits_only_beside_its_height() {
         bridge,
         first_burn,
         outstanding_ceil: Some(VAULT_OUTSTANDING_CEIL_MICRO),
+        snapshot_minter: None,
     };
     let ok = [rotation(900, second_bridge(), 1_000_000)];
     assert!(bridge_rotations_are_valid(&[], first, Some(800), None));
@@ -2787,6 +2789,7 @@ fn capped(height: u64, first_burn: u64, outstanding_ceil: Option<u64>) -> Bridge
         },
         first_burn,
         outstanding_ceil,
+        snapshot_minter: None,
     }
 }
 

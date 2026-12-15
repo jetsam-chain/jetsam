@@ -297,6 +297,7 @@ mod tests {
             },
             first_burn: 1_000_000,
             outstanding_ceil: Some(crate::consensus::vault::VAULT_OUTSTANDING_CEIL_MICRO),
+            snapshot_minter: None,
         }];
         let a = Activations::of(&d, &c, &g, [0; 32]);
         // The bridge of `H` stays the first one; the second is in the table.
@@ -340,12 +341,14 @@ mod tests {
                 bridge: L1BridgeParams { address: [0x22; 20], ..bridge(0) },
                 first_burn: 1_000_000,
                 outstanding_ceil: Some(crate::consensus::vault::VAULT_OUTSTANDING_CEIL_MICRO),
+                snapshot_minter: None,
             },
             BridgeRotation {
                 height: 3_000,
                 bridge: L1BridgeParams { address: [0x33; 20], ..bridge(0) },
                 first_burn: 2_000_000,
                 outstanding_ceil: None,
+                snapshot_minter: None,
             },
         ]));
         let v = serde_json::to_value(Activations::of(&d, &c, &g, [0; 32])).unwrap();

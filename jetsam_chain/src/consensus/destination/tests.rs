@@ -388,7 +388,7 @@ fn hex_prefix(path: &[u8], leaf: bool) -> Vec<u8> {
 /// A trie holding two keys: one branch at the first nibble where their
 /// hashed paths part (below an extension over the nibbles they share, if
 /// any), a leaf under it for each: (root, proof of `a`, proof of `b`).
-fn two_leaf_trie(a: (&[u8], Vec<u8>), b: (&[u8], Vec<u8>)) -> (Root, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+pub(crate) fn two_leaf_trie(a: (&[u8], Vec<u8>), b: (&[u8], Vec<u8>)) -> (Root, Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let nibbles = |key: &[u8]| -> Vec<u8> {
         keccak256(key)
             .iter()
@@ -482,6 +482,50 @@ pub(crate) fn synthetic_bridge_with_genesis(
         storage_proof,
         genesis_proof,
     }
+}
+
+/// v1.7.4: a Base state root holding two accounts — the bridge `bridge` with `withdrawals[n] = value` and its
+/// genesis `genesis`, and the snapshot minter `minter` whose `snapshotBurnIndex` slot holds `n_g` (`None`:
+/// the slot is empty, N_G = 0) — with the fast block's account payload
+/// ([`crate::consensus::vault::encode_bridge_account_proof_with_snapshot`]) and the proof of
+/// `withdrawals[n]`: (state root, payload, storage proof).
+pub(crate) fn synthetic_bridge_and_minter(
+    bridge: &L1BridgeParams,
+    n: u64,
+    value: Root,
+    genesis: Root,
+    minter: &[u8; 20],
+    n_g: Option<u64>,
+) -> (Root, Vec<u8>, Vec<Vec<u8>>) {
+    let (storage_root, storage_proof, genesis_proof) = two_leaf_trie(
+        (&withdrawal_slot(n, bridge.withdrawals_slot), rlp_bytes(&stripped(&value))),
+        (&genesis_slot(bridge.genesis_id_slot), rlp_bytes(&stripped(&genesis))),
+    );
+    let account = |storage_root: &Root, code_hash: &Root| {
+        rlp_list(&[rlp_bytes(&[1]), rlp_bytes(&[]), rlp_bytes(storage_root), rlp_bytes(code_hash)])
+    };
+    let slot = genesis_slot(crate::consensus::destination::state::SNAPSHOT_BURN_INDEX_SLOT);
+    let (minter_storage_root, slot_node) = match n_g {
+        Some(v) => {
+            let mut word = [0u8; 32];
+            // snapshotBurnIndex (offset 0, the low 8 bytes) and snapshotHolderCount (offset 8) share the word
+            word[20..24].copy_from_slice(&7u32.to_be_bytes());
+            word[24..].copy_from_slice(&v.to_be_bytes());
+            one_leaf_trie(&slot, rlp_bytes(&stripped(&word)))
+        }
+        None => one_leaf_trie(&[0x77u8; 32], rlp_bytes(&[1])),
+    };
+    let (state_root, bridge_account, minter_account) = two_leaf_trie(
+        (&bridge.address, account(&storage_root, &bridge.code_hash)),
+        (minter, account(&minter_storage_root, &[0x5a; 32])),
+    );
+    let payload = crate::consensus::vault::encode_bridge_account_proof_with_snapshot(
+        &bridge_account,
+        &genesis_proof,
+        &minter_account,
+        &[slot_node],
+    );
+    (state_root, payload, storage_proof)
 }
 
 /// The fork vector: `burn(1 000 000, u256(4242))` wrote withdrawals[1].

@@ -2440,8 +2440,8 @@ fn fixextcap_the_configured_bridges_ceiling_is_the_tables() {
     let b = |byte: u8| L1BridgeParams { address: [byte; 20], code_hash: [0; 32], withdrawals_slot: 9, genesis_id_slot: 13, genesis_id: [0; 32] };
     let c = Some(VAULT_OUTSTANDING_CEIL_MICRO);
     let table = [
-        BridgeRotation { height: 900, bridge: b(2), first_burn: 10, outstanding_ceil: c },
-        BridgeRotation { height: 950, bridge: b(3), first_burn: 20, outstanding_ceil: None },
+        BridgeRotation { height: 900, bridge: b(2), first_burn: 10, outstanding_ceil: c, snapshot_minter: None },
+        BridgeRotation { height: 950, bridge: b(3), first_burn: 20, outstanding_ceil: None, snapshot_minter: None },
     ];
     assert_eq!(bridge_outstanding_ceil(&[1; 20], Some(b(1)), c, &table), Some(c));
     assert_eq!(bridge_outstanding_ceil(&[2; 20], Some(b(1)), c, &table), Some(c));

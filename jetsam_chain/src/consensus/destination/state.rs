@@ -64,7 +64,7 @@ use super::fast::{
 use super::bls::{committee_keys, CommitteeKeys};
 use super::forks::{period_of_slot, L1Network};
 use super::l1_read::{
-    read_account, read_storage_word, verify_bridge_account, verify_withdrawal,
+    genesis_slot, read_account, read_storage_word, verify_bridge_account, verify_withdrawal,
     withdrawal_commitment, withdrawal_slot, L1BridgeParams, L1ReadError,
 };
 use super::light_client::{
@@ -80,7 +80,7 @@ use crate::consensus::params::{
     BASE_READ_MAX_AGE_SECONDS,
 };
 use crate::consensus::vault::{
-    decode_bridge_account_proof, destination_marker_kind, validate_block_vault_with,
+    decode_bridge_account_proof, decode_bridge_account_proof_with_snapshot, destination_marker_kind, validate_block_vault_with,
     DestinationMarkerKind, ReleasedSet, VaultContext, VaultEffect, VaultError, VaultRelease,
     VaultRules, LIGHT_CLIENT_UPDATE_MARKER_TAG, VAULT_OUTSTANDING_CEIL_MICRO,
 };
@@ -366,6 +366,32 @@ pub struct BridgeRotation {
     /// applied while the bridge in force has one, never from the height of the
     /// first that has none ([`outstanding_ceil_lifted_at`]).
     pub outstanding_ceil: Option<u64>,
+    /// v1.7.4 (jetsamDEV, 15/12): `Some(minter)` keeps the bridge before this one for the fast lane and its
+    /// contradictions only, for an `n` below [`Self::first_burn`] and below N_G; its slow lane closes at this
+    /// height (BRIDGE2's [`DestinationRules::first_burn`]). N_G is `snapshotBurnIndex` of the `SnapshotMinter`
+    /// `minter` (created by this bridge's constructor, at an address bound to it), at slot
+    /// [`SNAPSHOT_BURN_INDEX_SLOT`], read under the fast release's Base state root: written once by its
+    /// `snapshot()`, never changed after.
+    ///
+    /// N_G = 0 (no snapshot yet) bounds nothing. That is sound ONLY because the bridge before is frozen from
+    /// G0 (this bridge's genesis) on — its mint paths paused, `snapshot()` refusing while it is not — so no
+    /// old wJTM without its deposit exists to burn: every old burn then is an honest one, and the snapshot
+    /// counts the old wJTM still held, not those burnt. `None`: the bridge before is abandoned at this
+    /// height, its fast lane too (BRIDGE2).
+    pub snapshot_minter: Option<[u8; 20]>,
+}
+
+/// v1.7.4: the storage slot of `SnapshotMinter.snapshotBurnIndex` (a `uint64` at offset 0 of slot 1: the
+/// word's low 8 bytes; solc 0.8.30 storage layout of `src/SnapshotMinter.sol`, contracts 7697b6d).
+pub const SNAPSHOT_BURN_INDEX_SLOT: u64 = 1;
+
+/// v1.7.4: the bridge before the one in force, kept for the fast lane ([`BridgeRotation::snapshot_minter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviousFastLane {
+    pub bridge: L1BridgeParams,
+    pub minter: [u8; 20],
+    /// The first burn of the bridge in force: every old `n` is below it.
+    pub first_burn: u64,
 }
 
 /// FIXEXT-CAP: the outstanding ceiling (C-6) of the return's first bridge on
@@ -507,6 +533,7 @@ pub const BASE_RETURN_BRIDGE_ROTATIONS: &[BridgeRotation] = &[
         first_burn: 1_000_000,
         // FIXEXT-CAP: BRIDGE2B's code (b54fa07) has C-6.
         outstanding_ceil: Some(VAULT_OUTSTANDING_CEIL_MICRO),
+        snapshot_minter: None,
     },
     BridgeRotation {
         height: match crate::consensus::params::V1_7_BRIDGE3_HEIGHT {
@@ -518,6 +545,7 @@ pub const BASE_RETURN_BRIDGE_ROTATIONS: &[BridgeRotation] = &[
         first_burn: 2_000_000,
         // FIXEXT-CAP: the code of v3-fixext (9aac4fc) has no C-6.
         outstanding_ceil: None,
+        snapshot_minter: None,
     },
 ];
 
@@ -742,20 +770,43 @@ impl DestinationRules {
             .map_or(0, |r| r.first_burn)
     }
 
-    /// BRIDGE2: under these rules (a block's), whether the fast release a
-    /// branch made at `record_height` was paid under the bridge in force —
+    /// v1.7.4: under these rules (a block's), the bridge before the one in force when the rotation in force
+    /// keeps its fast lane ([`BridgeRotation::snapshot_minter`]); `None` otherwise.
+    pub fn previous_fast_lane(&self) -> Option<PreviousFastLane> {
+        let bridge = self.bridge?;
+        let rotations = self.base_return.bridge_rotations;
+        let i = rotations.iter().position(|r| r.bridge.address == bridge.address)?;
+        let minter = rotations[i].snapshot_minter?;
+        let previous = if i == 0 { self.base_return.bridge? } else { rotations[i - 1].bridge };
+        Some(PreviousFastLane { bridge: previous, minter, first_burn: rotations[i].first_burn })
+    }
+
+    /// BRIDGE2: under these rules (a block's), whether the fast release of `n`
+    /// a branch made at `record_height` was paid under the bridge in force —
     /// only then may Base's word under it contradict that release.
-    pub fn fast_record_under_this_bridge(&self, record_height: u64) -> bool {
-        let Some(bridge) = self.bridge else { return true };
-        match self.base_return.rotation_at(record_height) {
-            // paid under a later bridge: that one must be in force
-            Some(rotation) => rotation.bridge.address == bridge.address,
-            // paid under the first: no later one may be in force (their addresses are their own)
-            None => !self
-                .base_return
-                .bridge_rotations
-                .iter()
-                .any(|r| r.bridge.address == bridge.address),
+    pub fn fast_record_under_this_bridge(&self, record_height: u64, n: u64) -> bool {
+        self.fast_record_under(record_height, n, self.bridge)
+    }
+
+    /// Whether the fast release of `n` made at `record_height` was paid under `bridge` (`None`: no bridge, any).
+    /// v1.7.4: under a rotation that keeps the bridge before it for the fast lane, an `n` below its first burn
+    /// was paid under the bridge before.
+    pub fn fast_record_under(&self, record_height: u64, n: u64, bridge: Option<L1BridgeParams>) -> bool {
+        let Some(bridge) = bridge else { return true };
+        let rotations = self.base_return.bridge_rotations;
+        // the first bridge: no later one is `bridge` (their addresses are their own)
+        let is_first = || !rotations.iter().any(|r| r.bridge.address == bridge.address);
+        match rotations.iter().rposition(|r| r.height <= record_height) {
+            Some(i) if rotations[i].snapshot_minter.is_some() && n < rotations[i].first_burn => {
+                if i == 0 {
+                    is_first()
+                } else {
+                    rotations[i - 1].bridge.address == bridge.address
+                }
+            }
+            // paid under a later bridge: that one must be `bridge`
+            Some(i) => rotations[i].bridge.address == bridge.address,
+            None => is_first(),
         }
     }
 
@@ -2260,6 +2311,17 @@ pub enum DestinationBlockError {
     /// BRIDGE2: a release of an `n` below the first burn index of the bridge
     /// in force (an index the bridges before it gave).
     BelowTheBridgesFirstBurn { n: u64 },
+    /// v1.7.4: a slow block that both contradicts fast releases the bridge before the one in force paid and
+    /// releases or contradicts under the bridge in force (one bridge account per block).
+    SlowBlockMixesBridges,
+    /// v1.7.4: a fast release under the bridge before the one in force of an `n` at or above the first burn
+    /// of the one in force (not that bridge's index).
+    NotThePreviousBridgesIndex { n: u64 },
+    /// v1.7.4: a fast release under the bridge before the one in force of an `n` at or above N_G, the
+    /// snapshot's `snapshotBurnIndex`: its burner holds the new wJTM of the snapshot already.
+    AtOrAboveTheSnapshot { n: u64, snapshot: u64 },
+    /// v1.7.4: the snapshot minter's account or slot is not proven under the Base state root.
+    SnapshotMinter(L1ReadError),
     /// v1.7.2 R: a `BaseGameCode` object below v1.7.2's height.
     GameCodeBeforeActivation,
     /// v1.7.2 R: a `BaseGameCode` object with a release, a contradiction, a
@@ -2694,11 +2756,14 @@ pub fn validate_block_destination(
                     })
                     .collect();
             } else {
-                let base = verify_releases_on_base(
+                let (bridge, first_burn) =
+                    slow_block_bridge(rules, !to_prove.is_empty(), &contradictions, &parent.fast)?;
+                let base = verify_releases_on_base_under(
                     &objects,
                     &to_prove,
                     &committees,
                     rules,
+                    (&bridge, first_burn),
                     &learned,
                     keys,
                 )?;
@@ -2709,6 +2774,7 @@ pub fn validate_block_destination(
                     &objects,
                     &parent.fast,
                     rules,
+                    bridge,
                 )?;
                 fast.consumed = consumed;
             }
@@ -2908,9 +2974,10 @@ pub fn verify_fast_contradiction(
             kind: DestinationObjectKind::FastContradiction,
         }
     })?;
-    let base = verify_releases_on_base(objects, &[], committees, rules, learned, keys)?;
+    let (bridge, first_burn) = slow_block_bridge(rules, false, std::slice::from_ref(&contradiction), lane)?;
+    let base = verify_releases_on_base_under(objects, &[], committees, rules, (&bridge, first_burn), learned, keys)?;
     let mut entries =
-        check_contradictions(&[contradiction], &[marker], &base, objects, lane, rules)?;
+        check_contradictions(&[contradiction], &[marker], &base, objects, lane, rules, bridge)?;
     Ok(entries.remove(0))
 }
 
@@ -3019,11 +3086,18 @@ fn verify_fast_releases_on_base(
     learned: &CommitteeKeyCache,
     keys: &CommitteeKeyCache,
 ) -> Result<BaseState, DestinationBlockError> {
-    let bridge = rules.bridge.ok_or(DestinationBlockError::BridgeUnset)?;
-    if attestation.statement.bridge != bridge.address {
-        return Err(DestinationBlockError::FastStatementMismatch);
-    }
-    let decoded = decode_base_objects(objects)?;
+    let in_force = rules.bridge.ok_or(DestinationBlockError::BridgeUnset)?;
+    // v1.7.4: the attested bridge is the one in force, or the one before it while the rotation in force keeps
+    // its fast lane (BridgeRotation::snapshot_minter).
+    let previous = rules
+        .previous_fast_lane()
+        .filter(|p| attestation.statement.bridge == p.bridge.address && attestation.statement.bridge != in_force.address);
+    let (bridge, first_burn) = match previous {
+        Some(p) => (p.bridge, 0),
+        None if attestation.statement.bridge == in_force.address => (in_force, rules.first_burn()),
+        None => return Err(DestinationBlockError::FastStatementMismatch),
+    };
+    let decoded = decode_base_objects_with(objects, previous.is_some())?;
     let finalized = finalized_execution(&decoded.finality, committees, rules, learned, keys)?;
     let l1_time = finalized
         .timestamp
@@ -3051,8 +3125,41 @@ fn verify_fast_releases_on_base(
         state_root: open_output_root(&game.root_claim, &decoded.preimage)
             .map_err(DestinationBlockError::BaseReturn)?,
     };
-    verify_bridge_reads(&base, &bridge, rules.first_burn(), &decoded, releases)?;
+    if let Some(previous) = previous {
+        check_previous_bridge_indices(&base, &previous, &decoded, releases)?;
+    }
+    verify_bridge_reads(&base, &bridge, first_burn, &decoded, releases)?;
     Ok(base)
+}
+
+/// v1.7.4: the releases of a fast block under the bridge before the one in force (`previous`): each `n`
+/// below the first burn of the one in force, and below N_G — `snapshotBurnIndex` of the snapshot minter,
+/// read under the Base state root `base` — once the snapshot is taken (N_G ≠ 0). N_G = 0 bounds nothing:
+/// sound only because the bridge before is frozen from G0 on ([`BridgeRotation::snapshot_minter`]). The
+/// minter writes N_G once (its `snapshot()` refuses a second time), so the value read is fixed.
+fn check_previous_bridge_indices(
+    base: &BaseState,
+    previous: &PreviousFastLane,
+    decoded: &DecodedBaseObjects,
+    releases: &[VaultRelease],
+) -> Result<(), DestinationBlockError> {
+    if let Some(release) = releases.iter().find(|r| r.n >= previous.first_burn) {
+        return Err(DestinationBlockError::NotThePreviousBridgesIndex { n: release.n });
+    }
+    let (minter_nodes, slot_nodes) = decoded.snapshot.as_ref().ok_or(DestinationBlockError::MalformedObject {
+        kind: DestinationObjectKind::BridgeAccountProof,
+    })?;
+    let minter = read_account(base.state_root, &previous.minter, minter_nodes)
+        .map_err(DestinationBlockError::SnapshotMinter)?;
+    let word = read_storage_word(minter.storage_root, &genesis_slot(SNAPSHOT_BURN_INDEX_SLOT), slot_nodes)
+        .map_err(DestinationBlockError::SnapshotMinter)?;
+    let snapshot = u64::from_be_bytes(word[24..32].try_into().expect("8 bytes"));
+    if snapshot != 0 {
+        if let Some(release) = releases.iter().find(|r| r.n >= snapshot) {
+            return Err(DestinationBlockError::AtOrAboveTheSnapshot { n: release.n, snapshot });
+        }
+    }
+    Ok(())
 }
 
 /// The contradictions of a slow block, under the Base state root `base` of
@@ -3068,11 +3175,11 @@ fn check_contradictions(
     objects: &BaseReleaseObjects<'_>,
     lane: &FastLaneState,
     rules: &DestinationRules,
+    bridge: L1BridgeParams,
 ) -> Result<Vec<ContradictionEntry>, DestinationBlockError> {
     if contradictions.is_empty() {
         return Ok(Vec::new());
     }
-    let bridge = rules.bridge.ok_or(DestinationBlockError::BridgeUnset)?;
     let (account_nodes, _) = decode_bridge_account_proof(objects.account_proof).map_err(|_| {
         DestinationBlockError::MalformedObject {
             kind: DestinationObjectKind::BridgeAccountProof,
@@ -3093,7 +3200,7 @@ fn check_contradictions(
         // BRIDGE2: only under the bridge that paid it (an abandoned bridge's
         // fast release expires at its horizon, never contradicted by another
         // bridge's word).
-        if !rules.fast_record_under_this_bridge(record.height) {
+        if !rules.fast_record_under(record.height, n, Some(bridge)) {
             return Err(DestinationBlockError::FastRecordOfAnotherBridge { n });
         }
         if base.l2_block_number < record.l2_block {
@@ -3327,6 +3434,47 @@ pub fn verify_releases_on_base(
     keys: &CommitteeKeyCache,
 ) -> Result<BaseState, DestinationBlockError> {
     let bridge = rules.bridge.ok_or(DestinationBlockError::BridgeUnset)?;
+    verify_releases_on_base_under(objects, releases, committees, rules, (&bridge, rules.first_burn()), learned, keys)
+}
+
+/// v1.7.4: the bridge a slow block over Base reads, with its first burn: the bridge in force; the bridge before
+/// it (kept for the fast lane, [`BridgeRotation::snapshot_minter`]) when the block only contradicts fast
+/// releases that bridge paid — no release (its slow lane is closed), no contradiction of another bridge's.
+fn slow_block_bridge(
+    rules: &DestinationRules,
+    has_releases: bool,
+    contradictions: &[FastContradiction],
+    lane: &FastLaneState,
+) -> Result<(L1BridgeParams, u64), DestinationBlockError> {
+    let bridge = rules.bridge.ok_or(DestinationBlockError::BridgeUnset)?;
+    let Some(previous) = rules.previous_fast_lane() else {
+        return Ok((bridge, rules.first_burn()));
+    };
+    let paid_by_previous = |c: &&FastContradiction| {
+        lane.records
+            .get(&c.n)
+            .is_some_and(|r| rules.fast_record_under(r.height, c.n, Some(previous.bridge)))
+    };
+    let olds = contradictions.iter().filter(paid_by_previous).count();
+    if olds == 0 {
+        return Ok((bridge, rules.first_burn()));
+    }
+    if has_releases || olds != contradictions.len() {
+        return Err(DestinationBlockError::SlowBlockMixesBridges);
+    }
+    Ok((previous.bridge, 0))
+}
+
+/// [`verify_releases_on_base`] under `bridge` and its first burn.
+fn verify_releases_on_base_under(
+    objects: &BaseReleaseObjects<'_>,
+    releases: &[VaultRelease],
+    committees: &[CommitteeRef],
+    rules: &DestinationRules,
+    (bridge, first_burn): (&L1BridgeParams, u64),
+    learned: &CommitteeKeyCache,
+    keys: &CommitteeKeyCache,
+) -> Result<BaseState, DestinationBlockError> {
     let decoded = decode_base_objects(objects)?;
     let finalized = finalized_execution(&decoded.finality, committees, rules, learned, keys)?;
     let l1_time = finalized
@@ -3340,7 +3488,7 @@ pub fn verify_releases_on_base(
         &decoded.preimage,
     )
     .map_err(DestinationBlockError::BaseReturn)?;
-    verify_bridge_reads(&base, &bridge, rules.first_burn(), &decoded, releases)?;
+    verify_bridge_reads(&base, bridge, first_burn, &decoded, releases)?;
     Ok(base)
 }
 
@@ -3351,10 +3499,21 @@ struct DecodedBaseObjects {
     preimage: super::base_read::OutputRootPreimage,
     account_nodes: Vec<Vec<u8>>,
     genesis_nodes: Vec<Vec<u8>>,
+    /// v1.7.4: under the bridge before the one in force, the snapshot minter's account proof and its
+    /// `snapshotBurnIndex` slot's proof ([`decode_bridge_account_proof_with_snapshot`]).
+    snapshot: Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)>,
 }
 
 fn decode_base_objects(
     objects: &BaseReleaseObjects<'_>,
+) -> Result<DecodedBaseObjects, DestinationBlockError> {
+    decode_base_objects_with(objects, false)
+}
+
+/// [`decode_base_objects`]; `with_snapshot`: the account proof carries the snapshot minter's too.
+fn decode_base_objects_with(
+    objects: &BaseReleaseObjects<'_>,
+    with_snapshot: bool,
 ) -> Result<DecodedBaseObjects, DestinationBlockError> {
     let malformed = |kind| DestinationBlockError::MalformedObject { kind };
     let finality = LightClientFinalityUpdate::decode_payload(objects.finality)
@@ -3363,14 +3522,22 @@ fn decode_base_objects(
         .map_err(|_| malformed(DestinationObjectKind::BaseGameProof))?;
     let preimage = decode_output_root_preimage(objects.output_preimage)
         .map_err(|_| malformed(DestinationObjectKind::OutputRootPreimage))?;
-    let (account_nodes, genesis_nodes) = decode_bridge_account_proof(objects.account_proof)
-        .map_err(|_| malformed(DestinationObjectKind::BridgeAccountProof))?;
+    let (account_nodes, genesis_nodes, snapshot) = if with_snapshot {
+        let (account, genesis, minter, slot) = decode_bridge_account_proof_with_snapshot(objects.account_proof)
+            .map_err(|_| malformed(DestinationObjectKind::BridgeAccountProof))?;
+        (account, genesis, Some((minter, slot)))
+    } else {
+        let (account, genesis) = decode_bridge_account_proof(objects.account_proof)
+            .map_err(|_| malformed(DestinationObjectKind::BridgeAccountProof))?;
+        (account, genesis, None)
+    };
     Ok(DecodedBaseObjects {
         finality,
         game,
         preimage,
         account_nodes,
         genesis_nodes,
+        snapshot,
     })
 }
 
