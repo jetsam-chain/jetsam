@@ -546,6 +546,12 @@ fn n1_the_public_networks_second_bridge_is_the_fork_v174_record() {
     assert_eq!(address, second.bridge.address.to_vec(), "the nodes' pinned address");
     assert_eq!(bytes(&b["codeHash"]), second.bridge.code_hash.to_vec(), "the nodes' pinned code hash");
     assert_eq!((second.bridge.withdrawals_slot, second.bridge.genesis_id_slot), (9, 13));
+    // E1 (16/12): initGenesis on the fork of Base at L = 68 900, genesisId() read back (slot 13 too)
+    assert_eq!(
+        hex(&second.bridge.genesis_id),
+        "3937a5fe46fa032da601b3b80f96981678829bb0b7bf4a20fe4624593e01b536",
+        "E1's genesisId() is the nodes' pinned genesis id"
+    );
     // Config: 16 static words at the end of the init code (constructor(Config)).
     let config = &init[init.len() - 16 * 32..];
     assert_eq!(as_u64(word(config, 2)), RELEASE_FEE_MICRO);
