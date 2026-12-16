@@ -250,6 +250,10 @@ fn bridge2_the_second_test_bridges_vector_is_its_profiles() {
 fn bridge2_the_second_test_bridge_deployed_is_the_one_the_nodes_pin() {
     use jetsam_chain::consensus::destination::state::BASE_RETURN_BRIDGE_ROTATIONS;
     use jetsam_chain::consensus::params::V1_7_BRIDGE2_HEIGHT;
+    if this_profile().name == "mainnet" {
+        eprintln!("SKIPPED: the public network's second bridge is v1.7.4's (n1_the_public_networks_second_bridge_is_the_fork_v174_record)");
+        return;
+    }
     let Some(second) = BASE_RETURN_BRIDGE_ROTATIONS.first() else {
         assert_eq!(V1_7_BRIDGE2_HEIGHT, None);
         eprintln!("SKIPPED: this build has no second bridge");
@@ -507,6 +511,61 @@ fn mainnet_the_bridge_is_its_keys() {
         assert_eq!(pinned.address.to_vec(), address, "the build's bridge");
         assert_eq!(pinned.code_hash.to_vec(), bytes(&b["codeHash"]), "the build's code hash");
         assert_eq!((pinned.withdrawals_slot, pinned.genesis_id_slot), (9, 13));
-        assert_eq!(pinned.genesis_id, [0u8; 32], "no genesis id before initGenesis");
+        // initGenesis came at v1.7.1: genesisId() read on Base (16/12/2026).
+        assert_eq!(
+            hex(&pinned.genesis_id),
+            "3cf95eed28d843f93392ce39b105ed351d7e351e8908d9897a6aa461fbfaa34c",
+            "the genesis id initGenesis installed"
+        );
     }
+}
+
+/// v1.7.4 (N1): until G0, the public build's second bridge is the REHEARSAL's (`BASE_RETURN_V174_IS_REHEARSAL`):
+/// the deployment record `bridge_deployment_fork_v174.json` (contracts 79111a5, profile `fork-v174`, what E1
+/// deploys on a local fork of Base). Its address is the CREATE2 of its init code, the nodes pin that address and
+/// code hash from R on, its Config is R's (deposits from R, first burn the table's, the public network's genesis,
+/// the first bridge and its wJTM as the bridge it replaces), and the snapshot minter the nodes read is the bridge's
+/// second CREATE. When G0 replaces the values, this test fails until the public record replaces this one.
+#[cfg(not(feature = "testnet"))]
+#[test]
+fn n1_the_public_networks_second_bridge_is_the_fork_v174_record() {
+    use jetsam_chain::consensus::destination::state::{
+        BASE_RETURN_BRIDGE, BASE_RETURN_BRIDGE_ROTATIONS, BASE_RETURN_V174_IS_REHEARSAL,
+        BASE_RETURN_V174_SNAPSHOT_MINTER,
+    };
+    use jetsam_chain::consensus::params::V1_7_BRIDGE2_HEIGHT;
+    assert_eq!(this_profile().name, "mainnet");
+    assert!(BASE_RETURN_V174_IS_REHEARSAL, "G0's values need G0's record here, not the rehearsal's");
+    let v: Value = serde_json::from_str(include_str!("fixtures/bridge_deployment_fork_v174.json")).unwrap();
+    assert_eq!(v["profile"].as_str(), Some("fork-v174"));
+    let [second] = BASE_RETURN_BRIDGE_ROTATIONS else { panic!("the public network has exactly one rotation") };
+    let b = &v["bridge"];
+    let init = bytes(&b["initCode"]);
+    let address = create2(&bytes(&Value::String(FACTORY.into())),&keccak256(b"jetsam-bridge/v3"), &init);
+    assert_eq!(address, bytes(&b["address"]), "the bridge is the CREATE2 of its init code");
+    assert_eq!(address, second.bridge.address.to_vec(), "the nodes' pinned address");
+    assert_eq!(bytes(&b["codeHash"]), second.bridge.code_hash.to_vec(), "the nodes' pinned code hash");
+    assert_eq!((second.bridge.withdrawals_slot, second.bridge.genesis_id_slot), (9, 13));
+    // Config: 16 static words at the end of the init code (constructor(Config)).
+    let config = &init[init.len() - 16 * 32..];
+    assert_eq!(as_u64(word(config, 2)), RELEASE_FEE_MICRO);
+    assert_eq!(as_u64(word(config, 3)), 68_160, "fork-v174's genesis window opens above the day's tip");
+    assert_eq!(Some(as_u64(word(config, 4))), V1_7_BRIDGE2_HEIGHT, "deposits from R");
+    assert_eq!(Some(second.height), V1_7_BRIDGE2_HEIGHT);
+    assert_eq!(word(config, 5), &network_id()[..], "the public network's genesis");
+    assert_eq!(as_u64(word(config, 8)), second.first_burn, "the table's first burn index");
+    let old = BASE_RETURN_BRIDGE.expect("the public network's first bridge");
+    assert_eq!(as_address(word(config, 15)), old.address.to_vec(), "it replaces the first bridge");
+    let first: Value = serde_json::from_str(include_str!("fixtures/bridge_deployment_mainnet.json")).unwrap();
+    assert_eq!(as_address(word(config, 14)), bytes(&first["bridge"]["token"]), "and reads the first wJTM");
+    assert_eq!(second.outstanding_ceil, None);
+    assert!(!code_has_selector(&init, "OUTSTANDING_CEIL()"));
+    // the snapshot minter: the bridge's second CREATE (its wJTM the first), rlp([address, 2])
+    let mut rlp = vec![0xd6, 0x94];
+    rlp.extend_from_slice(&address);
+    rlp.push(0x02);
+    let minter = keccak256(&rlp)[12..].to_vec();
+    assert_eq!(minter, bytes(&b["snapshotter"]));
+    assert_eq!(second.snapshot_minter.map(|m| m.to_vec()), Some(minter), "the nodes' snapshot minter");
+    assert_eq!(BASE_RETURN_V174_SNAPSHOT_MINTER.to_vec(), bytes(&b["snapshotter"]));
 }

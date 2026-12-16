@@ -6590,14 +6590,14 @@ async fn handle_network_command(
             // Peers admitted while this node was below J - 1 are dropped the
             // moment it knows the network crossed it (dormant without J).
             observed_peer_versions.note_network_height(height);
-            let v1_7_2 = jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT;
-            for peer in observed_peer_versions.outdated_connected_with(v1_7_2, 0) {
+            let gates = crate::peer_versions::release_gates();
+            for peer in observed_peer_versions.outdated_connected_with(&gates, 0) {
                 let _ = swarm.disconnect_peer_id(peer);
                 swarm.behaviour_mut().kad.remove_peer(&peer);
                 tracing::warn!(
                     peer = %peer,
                     height,
-                    "closing peer announcing a release older than 1.7.2: the network reached the v1.7.2 height"
+                    "closing peer announcing a release older than the network's height requires (1.7.2, 1.7.4 from R)"
                 );
             }
         }
@@ -7447,7 +7447,7 @@ async fn handle_swarm_event(
                     peer = %peer_id,
                     agent = %crate::peer_versions::sanitize_agent_version(&info.agent_version),
                     known_height,
-                    "closing peer announcing a release older than 1.7.2: an outdated node version"
+                    "closing peer announcing a release older than the network's height requires (1.7.2, 1.7.4 from R): an outdated node version"
                 );
                 return;
             }
@@ -8396,7 +8396,7 @@ async fn handle_swarm_event(
             }
             // v1.7.2: no header an outdated peer serves past J - 1 is taken.
             let outdated = observed_peer_versions.refuses_data_from_with(
-                jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT,
+                &crate::peer_versions::release_gates(),
                 &peer,
                 records.last().map_or(0, |record| record.header.height),
             );
@@ -9059,7 +9059,7 @@ async fn handle_swarm_event(
             }
             // v1.7.2: no manifest an outdated peer serves past J - 1 is taken.
             let outdated = observed_peer_versions.refuses_data_from_with(
-                jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT,
+                &crate::peer_versions::release_gates(),
                 &peer,
                 response.tip_height.max(response.bridge_tip_height),
             );

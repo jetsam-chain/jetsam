@@ -513,10 +513,50 @@ pub const BASE_RETURN_BRIDGE3: L1BridgeParams = L1BridgeParams {
     genesis_id: [0x43, 0x68, 0x8e, 0x07, 0x1d, 0xf1, 0xfd, 0x20, 0x83, 0x85, 0x55, 0x7a, 0xc6, 0x6f, 0x83, 0x66, 0x40, 0x8a, 0xa3, 0xe8, 0x7c, 0x07, 0x57, 0x03, 0x39, 0xbb, 0x13, 0x51, 0x5e, 0x1b, 0x4c, 0xd0],
 };
 
+/// v1.7.4 (N1): whether [`BASE_RETURN_BRIDGE_V174`] and [`BASE_RETURN_V174_SNAPSHOT_MINTER`] are still the
+/// REHEARSAL's (E1, contracts profile `fork-v174`, TEST signers, record `bridge_deployment_fork_v174.json` of
+/// contracts 79111a5) and not the public network's own deployment (G0, profile `mainnet-v174`). A release refuses
+/// to be cut unless this line reads exactly `= false;` (`scripts/build_release.sh`, checked before any build):
+/// replace the three values after G0, set it to false, then rebuild.
+pub const BASE_RETURN_V174_IS_REHEARSAL: bool = true;
+
+/// v1.7.4 (N1): the public network's second bridge, read from R = [`V1_7_BRIDGE2_HEIGHT`] on: its CREATE2 address
+/// and runtime code hash with its immutables, `withdrawals` at slot 9 and `genesisId` at slot 13 (layout unchanged,
+/// contracts 35ccefa), `genesis_id` its `genesisId()` after `initGenesis` (G0). REHEARSAL values while
+/// [`BASE_RETURN_V174_IS_REHEARSAL`]: the fork-v174 deployment's address and code hash; its genesis id is filled
+/// from E1's `initGenesis`.
+#[cfg(not(feature = "testnet"))]
+pub const BASE_RETURN_BRIDGE_V174: L1BridgeParams = L1BridgeParams {
+    address: [0xeb, 0x59, 0x83, 0x19, 0x13, 0x44, 0x44, 0xf0, 0x70, 0x0e, 0xdf, 0x33, 0x14, 0xdb, 0x10, 0xd0, 0x68, 0x13, 0xd8, 0xd8],
+    code_hash: [0xba, 0x12, 0x53, 0x4e, 0x09, 0x22, 0x70, 0xf2, 0x4c, 0x85, 0x0b, 0x0c, 0x9b, 0xd6, 0x4b, 0x03, 0x0f, 0x6c, 0xd5, 0x80, 0x86, 0x6c, 0x9d, 0x4d, 0x30, 0x59, 0xd9, 0x92, 0x5d, 0xcd, 0xb7, 0xb1],
+    withdrawals_slot: 9,
+    genesis_id_slot: 13,
+    genesis_id: [0x00; 32],
+};
+
+/// v1.7.4 (N1): the `SnapshotMinter` of [`BASE_RETURN_BRIDGE_V174`] (created by its constructor, its
+/// `snapshotter()`): N_G is read there ([`SNAPSHOT_BURN_INDEX_SLOT`]).
+#[cfg(not(feature = "testnet"))]
+pub const BASE_RETURN_V174_SNAPSHOT_MINTER: [u8; 20] = [0x89, 0x7b, 0x03, 0x4b, 0xfd, 0xf0, 0x70, 0xd8, 0x45, 0xbd, 0xdf, 0x10, 0x87, 0xc3, 0x0b, 0xff, 0x92, 0xc8, 0xc8, 0x32];
+
 /// The bridges the return over Base reads after its first, each from its
-/// height on (BRIDGE2): empty on the public network and the private
-/// rehearsal.
-#[cfg(not(all(feature = "testnet", not(feature = "rehearsal-v1-7"))))]
+/// height on (BRIDGE2). The public network: its second bridge from R on
+/// (v1.7.4), which keeps the first one's fast lane below N_G.
+#[cfg(not(feature = "testnet"))]
+pub const BASE_RETURN_BRIDGE_ROTATIONS: &[BridgeRotation] = &[BridgeRotation {
+    height: match V1_7_BRIDGE2_HEIGHT {
+        Some(h) => h,
+        None => panic!("the public network arms V1_7_BRIDGE2_HEIGHT = R with its second bridge"),
+    },
+    bridge: BASE_RETURN_BRIDGE_V174,
+    // above every n of the first bridge (1, 2, … : nextBurnIndex 3 on 15/12)
+    first_burn: 1_000_000,
+    // FIXEXT-CAP: no C-6 on the public network
+    outstanding_ceil: None,
+    snapshot_minter: Some(BASE_RETURN_V174_SNAPSHOT_MINTER),
+}];
+/// The private rehearsal's: empty.
+#[cfg(feature = "rehearsal-v1-7")]
 pub const BASE_RETURN_BRIDGE_ROTATIONS: &[BridgeRotation] = &[];
 /// The test chain's: its second bridge from [`V1_7_BRIDGE2_HEIGHT`] on, its
 /// third (BRIDGE3, the contract without C-6: V8 lifted) from

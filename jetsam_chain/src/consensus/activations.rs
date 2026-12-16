@@ -596,7 +596,14 @@ mod tests {
         assert_eq!(a.vault_caps_height, Some(0));
         assert_eq!(a.return_fix_height, Some(62_880));
         assert_eq!(a.fixext_height, Some(62_880));
-        assert!(a.base_return_bridge_rotations.is_empty());
+        // v1.7.4 (N1): the second bridge at R, published with its pins
+        let r = crate::consensus::params::V1_7_4_ACTIVATION_HEIGHT.expect("armed");
+        assert_eq!(a.base_return_bridge_rotations.len(), 1);
+        let second = &a.base_return_bridge_rotations[0];
+        assert_eq!((second.height, second.first_burn, second.no_outstanding_ceil), (r, 1_000_000, true));
+        let b = crate::consensus::destination::state::BASE_RETURN_BRIDGE_V174;
+        assert_eq!(second.address, super::hex(&b.address));
+        assert_eq!(second.code_hash, super::hex(&b.code_hash));
     }
 
     /// On the wire: one JSON object of these named fields, heights as

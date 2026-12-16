@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use jetsam_chain::consensus::params::{
-    V1_6_ACTIVATION_HEIGHT, V1_7_2_ACTIVATION_HEIGHT, V1_7_ACTIVATION_HEIGHT,
+    V1_6_ACTIVATION_HEIGHT, V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT, V1_7_ACTIVATION_HEIGHT,
 };
 use libp2p::PeerId;
 
@@ -79,7 +79,33 @@ pub fn sanitize_agent_version(raw: &str) -> String {
 /// The oldest release a peer may announce once v1.7.2 is in force: an older
 /// node builds blocks without the v1.7.2 coinbase tag, which this node
 /// refuses.
-pub const MIN_RELEASE_FROM_V1_7_2: (u64, u64, u64) = (1, 7, 2);
+pub const MIN_RELEASE_FROM_V1_7_2: Release = (1, 7, 2);
+
+/// The oldest release a peer may announce once v1.7.4 is in force (R): an
+/// older node builds blocks without the v1.7.4 coinbase tag and reads the
+/// abandoned bridge.
+pub const MIN_RELEASE_FROM_V1_7_4: Release = (1, 7, 4);
+
+/// A release `major.minor.patch`.
+pub type Release = (u64, u64, u64);
+
+/// The release gates of this binary: `(from height, oldest release a peer may
+/// announce)`, each armed with its height.
+pub fn release_gates() -> Vec<(u64, Release)> {
+    release_gates_with(V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT)
+}
+
+/// [`release_gates`] for the given v1.7.2 and v1.7.4 heights.
+pub fn release_gates_with(v1_7_2: Option<u64>, v1_7_4: Option<u64>) -> Vec<(u64, Release)> {
+    let mut gates = Vec::new();
+    if let Some(j) = v1_7_2 {
+        gates.push((j, MIN_RELEASE_FROM_V1_7_2));
+    }
+    if let Some(r) = v1_7_4 {
+        gates.push((r, MIN_RELEASE_FROM_V1_7_4));
+    }
+    gates
+}
 
 /// The release `major.minor.patch` of a `jetsam/<release> …` announcement;
 /// `None` for anything else (libp2p's default of a release that predates the
@@ -99,20 +125,21 @@ pub fn announced_release(agent_version: &str) -> Option<(u64, u64, u64)> {
 /// Whether a peer announcing `agent_version` is refused by this binary while
 /// its tip is at `local_tip_height`.
 pub fn refuses_outdated_peer(agent_version: &str, local_tip_height: u64) -> bool {
-    refuses_outdated_peer_with(V1_7_2_ACTIVATION_HEIGHT, agent_version, local_tip_height)
+    refuses_outdated_peer_with(&release_gates(), agent_version, local_tip_height)
 }
 
-/// [`refuses_outdated_peer`] for the given v1.7.2 height.
+/// [`refuses_outdated_peer`] for the given gates: the newest gate whose
+/// height tip + 1 reached names the oldest release kept.
 pub fn refuses_outdated_peer_with(
-    v1_7_2: Option<u64>,
+    gates: &[(u64, Release)],
     agent_version: &str,
     local_tip_height: u64,
 ) -> bool {
-    let Some(j) = v1_7_2 else {
+    let next = local_tip_height.saturating_add(1);
+    let Some(min) = gates.iter().filter(|(from, _)| next >= *from).map(|(_, release)| *release).max() else {
         return false;
     };
-    local_tip_height.saturating_add(1) >= j
-        && announced_release(agent_version).is_none_or(|release| release < MIN_RELEASE_FROM_V1_7_2)
+    announced_release(agent_version).is_none_or(|release| release < min)
 }
 
 /// Wall-clock Unix seconds, for the sighting times kept below.
@@ -176,14 +203,14 @@ impl ObservedPeerVersions {
     /// gate height: the ones admitted while this node was still below J − 1.
     pub(crate) fn outdated_connected_with(
         &self,
-        v1_7_2: Option<u64>,
+        gates: &[(u64, Release)],
         local_tip: u64,
     ) -> Vec<PeerId> {
         let height = self.gate_height(local_tip);
         self.entries
             .iter()
             .filter(|(_, entry)| {
-                entry.connected && refuses_outdated_peer_with(v1_7_2, &entry.agent_version, height)
+                entry.connected && refuses_outdated_peer_with(gates, &entry.agent_version, height)
             })
             .map(|(peer, _)| *peer)
             .collect()
@@ -195,7 +222,7 @@ impl ObservedPeerVersions {
     /// network is known past J − 1.
     pub(crate) fn refuses_data_from_with(
         &self,
-        v1_7_2: Option<u64>,
+        gates: &[(u64, Release)],
         peer: &PeerId,
         claimed_height: u64,
     ) -> bool {
@@ -203,7 +230,7 @@ impl ObservedPeerVersions {
             .entries
             .get(peer)
             .map_or(UNKNOWN_AGENT_VERSION, |entry| entry.agent_version.as_str());
-        refuses_outdated_peer_with(v1_7_2, agent, self.gate_height(claimed_height))
+        refuses_outdated_peer_with(gates, agent, self.gate_height(claimed_height))
     }
 
     /// Record `peer`'s announcement, received at `now_unix` on a live
@@ -344,8 +371,8 @@ mod tests {
         assert_eq!(announced_release("jetsam/1.7"), None);
 
         for agent in ["jetsam/1.7.1 (v1.6=5760)", "jetsam/1.7.2", "rust-libp2p/0.46.0"] {
-            assert!(!refuses_outdated_peer_with(None, agent, u64::MAX), "{agent}");
-            assert!(!refuses_outdated_peer_with(Some(J), agent, J - 2), "{agent}");
+            assert!(!refuses_outdated_peer_with(&[], agent, u64::MAX), "{agent}");
+            assert!(!refuses_outdated_peer_with(&g172(J), agent, J - 2), "{agent}");
         }
         for tip in [J - 1, J, J + 50] {
             for refused in [
@@ -355,10 +382,10 @@ mod tests {
                 UNKNOWN_AGENT_VERSION,
                 "jetsam/x.y.z",
             ] {
-                assert!(refuses_outdated_peer_with(Some(J), refused, tip), "{refused}");
+                assert!(refuses_outdated_peer_with(&g172(J), refused, tip), "{refused}");
             }
             for kept in ["jetsam/1.7.2 (v1.6=5760, v1.7=69120)", "jetsam/1.8.0", "jetsam/2.0.0"] {
-                assert!(!refuses_outdated_peer_with(Some(J), kept, tip), "{kept}");
+                assert!(!refuses_outdated_peer_with(&g172(J), kept, tip), "{kept}");
             }
         }
         assert_eq!(
@@ -389,27 +416,27 @@ mod tests {
 
         for known in [0, J - 2] {
             table.note_network_height(known);
-            assert!(!refuses_outdated_peer_with(Some(J), OUTDATED, table.gate_height(0)));
-            assert!(table.outdated_connected_with(Some(J), 0).is_empty(), "{known}");
-            assert!(!table.refuses_data_from_with(Some(J), &outdated, J - 2));
+            assert!(!refuses_outdated_peer_with(&g172(J), OUTDATED, table.gate_height(0)));
+            assert!(table.outdated_connected_with(&g172(J), 0).is_empty(), "{known}");
+            assert!(!table.refuses_data_from_with(&g172(J), &outdated, J - 2));
         }
         // An outdated peer's own answer at J − 1 or above is not taken.
-        assert!(table.refuses_data_from_with(Some(J), &outdated, J - 1));
-        assert!(!table.refuses_data_from_with(Some(J), &current, J + 50));
+        assert!(table.refuses_data_from_with(&g172(J), &outdated, J - 1));
+        assert!(!table.refuses_data_from_with(&g172(J), &current, J + 50));
 
         table.note_network_height(J - 1);
         table.note_network_height(3); // never lowered
         assert_eq!(table.gate_height(0), J - 1);
-        assert!(refuses_outdated_peer_with(Some(J), OUTDATED, table.gate_height(0)));
-        assert!(!refuses_outdated_peer_with(Some(J), CURRENT, table.gate_height(0)));
-        assert_eq!(table.outdated_connected_with(Some(J), 0), vec![outdated]);
-        assert!(table.refuses_data_from_with(Some(J), &outdated, 0));
-        assert!(table.refuses_data_from_with(Some(J), &PeerId::random(), 0));
-        assert!(!table.refuses_data_from_with(Some(J), &current, 0));
+        assert!(refuses_outdated_peer_with(&g172(J), OUTDATED, table.gate_height(0)));
+        assert!(!refuses_outdated_peer_with(&g172(J), CURRENT, table.gate_height(0)));
+        assert_eq!(table.outdated_connected_with(&g172(J), 0), vec![outdated]);
+        assert!(table.refuses_data_from_with(&g172(J), &outdated, 0));
+        assert!(table.refuses_data_from_with(&g172(J), &PeerId::random(), 0));
+        assert!(!table.refuses_data_from_with(&g172(J), &current, 0));
 
         table.note_network_height(u64::MAX);
-        assert!(table.outdated_connected_with(None, u64::MAX).is_empty());
-        assert!(!table.refuses_data_from_with(None, &outdated, u64::MAX));
+        assert!(table.outdated_connected_with(&[], u64::MAX).is_empty());
+        assert!(!table.refuses_data_from_with(&[], &outdated, u64::MAX));
     }
 
     #[test]
@@ -506,7 +533,7 @@ mod tests {
                     || line.starts_with("observed_peer_versions.snapshot(")
                     || line == "let known_height = observed_peer_versions.gate_height(local_tip);"
                     || line == "observed_peer_versions.note_network_height(height);"
-                    || line == "for peer in observed_peer_versions.outdated_connected_with(v1_7_2, 0) {"
+                    || line == "for peer in observed_peer_versions.outdated_connected_with(&gates, 0) {"
                     || line.starts_with("let outdated = observed_peer_versions.refuses_data_from_with("),
                 "unexpected use of the version table: {line}"
             );
@@ -515,7 +542,7 @@ mod tests {
         for wired in [
             "let known_height = observed_peer_versions.gate_height(local_tip);",
             "observed_peer_versions.note_network_height(height);",
-            "for peer in observed_peer_versions.outdated_connected_with(v1_7_2, 0) {",
+            "for peer in observed_peer_versions.outdated_connected_with(&gates, 0) {",
         ] {
             assert!(reactor.contains(wired), "{wired}");
         }
@@ -526,5 +553,49 @@ mod tests {
             2,
             "the header and the manifest answers are gated"
         );
+        // v1.7.4: the reported height and both answers read this binary's
+        // gates (1.7.2 from J, 1.7.4 from R), never a hand-picked set.
+        assert_eq!(reactor.matches("crate::peer_versions::release_gates()").count(), 3);
+        assert!(!reactor.contains("release_gates_with("));
+    }
+
+    fn g172(j: u64) -> Vec<(u64, Release)> {
+        vec![(j, MIN_RELEASE_FROM_V1_7_2)]
+    }
+
+    /// v1.7.4 (the operator's permanent rule: a hardfork blocks the nodes not up to date): from tip + 1 ≥ R, a peer
+    /// below 1.7.4 is refused, 1.7.2 and 1.7.3 too; below R the 1.7.2 gate alone holds; each gate dormant without
+    /// its height.
+    #[test]
+    fn from_r_a_peer_below_1_7_4_is_refused() {
+        const J: u64 = 1_000;
+        const R: u64 = 5_000;
+        let gates = release_gates_with(Some(J), Some(R));
+        assert_eq!(gates, vec![(J, (1, 7, 2)), (R, (1, 7, 4))]);
+        for (tip, agent, refused) in [
+            (R - 2, "jetsam/1.7.3 (v1.6=5760, v1.7=61440)", false),
+            (R - 2, "jetsam/1.7.1 (v1.6=5760, v1.7=61440)", true),
+            (R - 1, "jetsam/1.7.3 (v1.6=5760, v1.7=61440)", true),
+            (R - 1, "jetsam/1.7.2", true),
+            (R, "jetsam/1.7.4 (v1.6=5760, v1.7=61440)", false),
+            (R + 9, "jetsam/1.7.5", false),
+            (R + 9, "jetsam/1.8.0", false),
+            (R + 9, "rust-libp2p/0.46.0", true),
+        ] {
+            assert_eq!(refuses_outdated_peer_with(&gates, agent, tip), refused, "{tip} {agent}");
+        }
+        assert_eq!(release_gates_with(None, Some(R)), vec![(R, (1, 7, 4))]);
+        assert!(release_gates_with(None, None).is_empty());
+        assert!(!refuses_outdated_peer_with(&release_gates_with(Some(J), None), "jetsam/1.7.3", u64::MAX - 1));
+        // this binary's own gates never refuse its own announcement
+        assert!(!refuses_outdated_peer(&local_agent_version(), u64::MAX - 1));
+        let mut table = ObservedPeerVersions::default();
+        let old = PeerId::random();
+        table.observe(old, "jetsam/1.7.3", 1);
+        table.note_network_height(R - 2);
+        assert!(table.outdated_connected_with(&gates, 0).is_empty());
+        table.note_network_height(R - 1);
+        assert_eq!(table.outdated_connected_with(&gates, 0), vec![old]);
+        assert!(table.refuses_data_from_with(&gates, &old, 0));
     }
 }

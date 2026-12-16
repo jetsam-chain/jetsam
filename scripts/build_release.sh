@@ -160,6 +160,14 @@ else
   ARCHIVE_NAME="jetsam-core-v$RELEASE_VERSION-$PLATFORM.tar.gz"
 fi
 
+# v1.7.4: the second bridge's address, code hash and genesis id are the
+# rehearsal's (fork-v174) until G0 deploys the public one. A public node built
+# with them would read a bridge that does not exist on Base from R on. Fail
+# closed: only an explicit `false` lets a release through.
+V174_REHEARSAL_SOURCE="$RELEASE_ROOT_DIR/jetsam_chain/src/consensus/destination/state.rs"
+grep -qxF 'pub const BASE_RETURN_V174_IS_REHEARSAL: bool = false;' "$V174_REHEARSAL_SOURCE" || \
+  release_die "BASE_RETURN_V174_IS_REHEARSAL is not false in $V174_REHEARSAL_SOURCE: the v1.7.4 bridge values are still the rehearsal's (fill them from G0 first)"
+
 RELEASE_PARENT=$(dirname -- "$RELEASE_DIR")
 mkdir -p -- "$RELEASE_PARENT"
 [[ ! -e $RELEASE_DIR && ! -L $RELEASE_DIR ]] || \

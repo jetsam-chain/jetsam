@@ -215,13 +215,19 @@ mod tests {
     /// takes over from its own height (version expiry by height).
     #[test]
     fn coinbase_version_tags_are_dormant_and_expire_by_height() {
-        use crate::consensus::params::{COINBASE_VERSION_TAGS, V1_7_2_ACTIVATION_HEIGHT};
-        match V1_7_2_ACTIVATION_HEIGHT {
-            None => {
+        use crate::consensus::params::{COINBASE_VERSION_TAGS, V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT};
+        match (V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT) {
+            (None, _) => {
                 assert!(COINBASE_VERSION_TAGS.is_empty());
                 assert_eq!(coinbase_version_tag_at(u64::MAX), None);
             }
-            Some(j) => assert_eq!(COINBASE_VERSION_TAGS, &[(j, 172)]),
+            (Some(j), None) => assert_eq!(COINBASE_VERSION_TAGS, &[(j, 172)]),
+            // v1.7.4: its tag takes over from R, 172 still in force below it
+            (Some(j), Some(r)) => {
+                assert_eq!(COINBASE_VERSION_TAGS, &[(j, 172), (r, 174)]);
+                assert_eq!(coinbase_version_tag_at(r - 1), Some(172));
+                assert_eq!(coinbase_version_tag_at(r), Some(174));
+            }
         }
         let table = [(100, 172), (200, 180)];
         assert_eq!(coinbase_version_tag_in(&table, 99), None);

@@ -2585,10 +2585,26 @@ fn bridge2_the_profiles_bridge_table() {
         assert_eq!(second.outstanding_ceil, Some(VAULT_OUTSTANDING_CEIL_MICRO));
         assert_eq!(BASE_RETURN_BRIDGE_OUTSTANDING_CEIL, Some(VAULT_OUTSTANDING_CEIL_MICRO));
     }
-    #[cfg(not(all(feature = "testnet", not(feature = "rehearsal-v1-7"))))]
+    #[cfg(feature = "rehearsal-v1-7")]
     {
         assert!(BASE_RETURN_BRIDGE_ROTATIONS.is_empty());
         assert_eq!(crate::consensus::params::V1_7_BRIDGE2_HEIGHT, None);
+    }
+    // v1.7.4 (N1): the public network's second bridge at R, the old one's fast lane kept below N_G
+    #[cfg(not(feature = "testnet"))]
+    {
+        let r = crate::consensus::params::V1_7_4_ACTIVATION_HEIGHT.expect("v1.7.4 is armed on the public network");
+        assert_eq!(crate::consensus::params::V1_7_BRIDGE2_HEIGHT, Some(r));
+        assert_eq!(BASE_RETURN_BRIDGE_ROTATIONS.len(), 1);
+        let second = &BASE_RETURN_BRIDGE_ROTATIONS[0];
+        assert_eq!(second.height, r);
+        assert_eq!(second.bridge, BASE_RETURN_BRIDGE_V174);
+        assert_ne!(second.bridge.address, BASE_RETURN_BRIDGE.expect("the first bridge").address);
+        assert_eq!((second.bridge.withdrawals_slot, second.bridge.genesis_id_slot), (9, 13));
+        // the first bridge gave n = 1, 2 (nextBurnIndex 3 on 15/12)
+        assert_eq!(second.first_burn, 1_000_000);
+        assert_eq!(second.outstanding_ceil, None);
+        assert_eq!(second.snapshot_minter, Some(BASE_RETURN_V174_SNAPSHOT_MINTER));
     }
 }
 
@@ -2647,7 +2663,8 @@ fn bridge3_the_profiles_bridge_table() {
     }
     #[cfg(not(all(feature = "testnet", not(feature = "rehearsal-v1-7"))))]
     {
-        assert!(consensus.base_return.bridge_rotations.is_empty());
+        // no third bridge; the public network has its second only (v1.7.4)
+        assert!(consensus.base_return.bridge_rotations.len() <= 1);
         assert_eq!(crate::consensus::params::V1_7_BRIDGE3_HEIGHT, None);
     }
 }

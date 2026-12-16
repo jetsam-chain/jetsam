@@ -698,14 +698,47 @@ const V1_7_2_COINBASE_TAG_ENTRY: [(u64, u64); 1] = [(
     V1_7_2_COINBASE_TAG_MICRO,
 )];
 
+/// v1.7.4 (the bridge that depends only on us, N1): from this height R on, the
+/// return over Base reads the public network's second bridge (the first entry
+/// of `destination::state::BASE_RETURN_BRIDGE_ROTATIONS`, at
+/// [`V1_7_BRIDGE2_HEIGHT`] = R), every coinbase carries the tag
+/// [`V1_7_4_COINBASE_TAG_MICRO`], and a peer below 1.7.4 is refused (the
+/// operator's permanent rule, 14/12: a hardfork blocks the nodes not up to
+/// date). **73 920 is a WORKING value**: the date is decided after full green
+/// (operator, 15/12), announced well before.
+#[cfg(not(feature = "testnet"))]
+pub const V1_7_4_ACTIVATION_HEIGHT: Option<u64> = Some(73_920);
+/// The test chain's and the private rehearsal's: dormant.
+#[cfg(feature = "testnet")]
+pub const V1_7_4_ACTIVATION_HEIGHT: Option<u64> = None;
+
+/// v1.7.4's coinbase tag (as [`V1_7_2_COINBASE_TAG_MICRO`]): from
+/// [`V1_7_4_ACTIVATION_HEIGHT`] on, the miner output claims its ceiling minus
+/// this many μJTM; a 1.7.3 or older node's blocks are refused there.
+pub const V1_7_4_COINBASE_TAG_MICRO: u64 = 174;
+
+const V1_7_2_AND_V1_7_4_COINBASE_TAG_ENTRIES: [(u64, u64); 2] = [
+    V1_7_2_COINBASE_TAG_ENTRY[0],
+    (
+        match V1_7_4_ACTIVATION_HEIGHT {
+            Some(height) => height,
+            None => u64::MAX,
+        },
+        V1_7_4_COINBASE_TAG_MICRO,
+    ),
+];
+
 /// The coinbase version tags of this binary, `(from height, tag μJTM)`, in
 /// strictly increasing height. The last entry at or below a block's height
 /// is in force ([`crate::consensus::emission::coinbase_version_tag_at`]); a
 /// later release appends its own tag at its own height, which retires the
-/// older binaries from that height on. Empty while v1.7.2 is dormant.
-pub const COINBASE_VERSION_TAGS: &[(u64, u64)] = match V1_7_2_ACTIVATION_HEIGHT {
-    Some(_) => &V1_7_2_COINBASE_TAG_ENTRY,
-    None => &[],
+/// older binaries from that height on. Empty while v1.7.2 is dormant; v1.7.4
+/// is armed only above an armed v1.7.2.
+pub const COINBASE_VERSION_TAGS: &[(u64, u64)] = match (V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT) {
+    (Some(_), Some(_)) => &V1_7_2_AND_V1_7_4_COINBASE_TAG_ENTRIES,
+    (Some(_), None) => &V1_7_2_COINBASE_TAG_ENTRY,
+    (None, None) => &[],
+    (None, Some(_)) => panic!("V1_7_4_ACTIVATION_HEIGHT is armed only above an armed V1_7_2_ACTIVATION_HEIGHT"),
 };
 
 const _: () = {
@@ -851,8 +884,9 @@ const _: () = assert!(
 /// judged under the abandoned bridge, and a fast release that bridge paid is
 /// never contradicted under the new one (its record expires at its horizon).
 ///
-/// **`None` on the public network and the private rehearsal** (their first
-/// bridge is still to deploy). On the test chain: a height the operator
+/// **The public network: R = [`V1_7_4_ACTIVATION_HEIGHT`]** (v1.7.4: its
+/// second bridge, which snapshots the first). **`None` on the private
+/// rehearsal.** On the test chain: a height the operator
 /// chooses, every node and every robot redeployed before it (first proposed
 /// 12 480, passed on 18/11 without a switch; now 13 440 = 14 × 960: tip
 /// 12 623 on 18/11 ≈ 10:20 UTC, ≈ 3 min a block, ≈ 20/11 03:30 UTC).
@@ -860,7 +894,7 @@ const _: () = assert!(
 /// genesis window ends at it: `depositsFromHeight` of its deployment, a
 /// constructor argument, hence its address).
 #[cfg(not(feature = "testnet"))]
-pub const V1_7_BRIDGE2_HEIGHT: Option<u64> = None;
+pub const V1_7_BRIDGE2_HEIGHT: Option<u64> = V1_7_4_ACTIVATION_HEIGHT;
 /// The test chain's (proposed; the operator fixes it at deployment).
 #[cfg(all(feature = "testnet", not(feature = "rehearsal-v1-7")))]
 pub const V1_7_BRIDGE2_HEIGHT: Option<u64> = Some(13_440);
@@ -1768,7 +1802,9 @@ pub(crate) mod hard_checkpoint_tests {
     #[test]
     fn v1_7_2_the_public_network_pins_its_crossing_exactly_as_declared() {
         let j = V1_7_2_ACTIVATION_HEIGHT.expect("v1.7.2 is armed on the public network");
-        assert_eq!(COINBASE_VERSION_TAGS, &[(j, V1_7_2_COINBASE_TAG_MICRO)]);
+        // (v1.7.4 appends its own tag at R, above J)
+        assert_eq!(COINBASE_VERSION_TAGS[0], (j, V1_7_2_COINBASE_TAG_MICRO));
+        assert!(COINBASE_VERSION_TAGS[1..].iter().all(|(h, _)| *h > j));
         match (V1_7_2_CROSSING_PINS, V1_7_2_CROSSING_SEED_HEADERS) {
             (None, None) => {
                 assert_eq!(HARD_CHECKPOINTS, &PINS_THROUGH_V1_7[..], "nothing pinned beyond v1.7");

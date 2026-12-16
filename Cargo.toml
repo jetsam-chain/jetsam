@@ -77,7 +77,12 @@ resolver = "2"
 # seed headers they were read from: a node installed or re-synced from now
 # on can only follow the real chain, and a snapshot boundary at or above
 # 67680 installs again.
-version = "1.7.3"
+# 1.7.4 is a hard fork at R (V1_7_4_ACTIVATION_HEIGHT) on the public
+# network: from R the return over Base reads the second bridge (QUORUM
+# co-signatures of our five signers, the old wJTM snapshotted), every
+# coinbase carries the 1.7.4 tag (ceiling - 174 uJTM), and a peer below
+# 1.7.4 is refused.
+version = "1.7.4"
 edition = "2021"
 license = "Apache-2.0"
 
