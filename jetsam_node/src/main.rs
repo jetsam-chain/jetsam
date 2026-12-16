@@ -20881,7 +20881,7 @@ fn judge_snapshot_manifest(
         pins,
     ) {
         return ManifestCandidacy::Refuse(
-            "its boundary is past a v1.7.2 version crossing this release does not pin",
+            "its boundary is past a version crossing (v1.7.2 at J, v1.7.4 at R) this release does not pin",
         );
     }
     if !jetsam_chain::work_gt(&manifest.cumulative_chainwork, local_work) {

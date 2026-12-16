@@ -12,7 +12,8 @@
 //! or the higher height the node knows the network reached), one gate reads
 //! it: a peer announcing a release older than 1.7.2 is disconnected
 //! ([`refuses_outdated_peer`]) and its headers and manifests from J − 1 on
-//! are not taken. That gate is a courtesy, not a
+//! are not taken; from the v1.7.4 height R on, the same for a release older
+//! than 1.7.4 ([`release_gates`]). That gate is a courtesy, not a
 //! defence — a peer can lie — the defence is the consensus coinbase tag. It
 //! is bounded when it arrives (length and characters), and the table that
 //! keeps it is bounded in peers.

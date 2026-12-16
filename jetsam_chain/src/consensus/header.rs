@@ -858,6 +858,40 @@ mod tests {
         }
     }
 
+    /// v1.7.4: a pin at R refuses ONLY the branch that is not pinned. The real headers of the private
+    /// rehearsal V174HF (16/12/2026, J2 = 124, R = 128): the 1.7.3 and 1.7.4 branches share 127 and each mined its
+    /// own 128 on it. With R − 1 and R of the 1.7.4 branch pinned, the 1.7.4 blocks 127 and 128 pass, the 1.7.3
+    /// block 128 is refused by `CheckpointMismatch` (the pin step, which runs before parent, target and work), and the
+    /// blocks at 129 of both branches, at no pinned height, are left to the other rules.
+    #[test]
+    fn v1_7_4_a_pin_at_r_refuses_only_the_branch_that_is_not_pinned() {
+        const H127: &str = "cb30da5212e50ae4c6b3e21893c2883e3f4fe7c94d3d2fe4921b400964a64e62b21a633abb2607963991d2a9e44d95a9162a40b60abfb0351570c00d9b89642d273c5f39d719272b1fb08aeb587a9b5135d611e8e33eca219763b3b50c3bde76f661226b000000007f00000000000000d5ad17c86107d86b47c33faca2592b18ec3bb3140b3e8c54c31fa708dd5c64ee6dbbc1140663857d0000000000000000000000000000000000000000000000000000000000000000000000801d3d0000180000007f000000000000007f00000000000000";
+        const H128_V174: &str = "0fc15328b62719454fb4887ba9db78ce8307415a3250472651e97c13d5a9a63d4ad3d28e64c28bc1504cd93115e964b03ac34b98abccf00015b6fa588a9d363c3d3f7a6e534a00b4c85ef3c455708df833073a1f79f58e12179b689d8be905c03d62226b0000000080000000000000009941d4e9c34b364beaaed64c7bbffcbf2e60ce84628fae5eeb0346e3a58d3cc6149292bebfdcbc1b0000000000000000000000000000000000000000000000000000000000000000000000e0393a00001800000080000000000000008000000000000000";
+        const H129_V174: &str = "6e10e4f162bc288277eebde8fde55d311f28710362cb55290e487c93a5f411ddaca29c1dd73075fb2e4da4c616c4fc3b149e1753a3d6d18f2d003d5b14b5b43c711f557ce7421828055b9d2c977fb90ac74f2b78c1358b4b73b6d5dc543729c80c63226b0000000081000000000000009941d4e9c34b364beaaed64c7bbffcbf2e60ce84628fae5eeb0346e3a58d3cc6caa4cc3f7956f4b9000000000000000000000000000000000000000000000000000000000000000000000060393800001800000081000000000000008100000000000000";
+        const H128_V173: &str = "0fc15328b62719454fb4887ba9db78ce8307415a3250472651e97c13d5a9a63d090efd9678f331ef4f42cb091bcf0565a09e3bfce65c2783b9516d24e3ee79f26db846358338c287a87d8a5e67b9f4e127712457c902f6b875e0948b45f1d55e3962226b000000008000000000000000d5ad17c86107d86b47c33faca2592b18ec3bb3140b3e8c54c31fa708dd5c64eecfff788bbfdcbc1b0000000000000000000000000000000000000000000000000000000000000000000000e0393a00001800000080000000000000008000000000000000";
+        const H129_V173: &str = "e62e51a1b6dbbe0c32124b134156a9059dfe52291bf02d5e6be270e12aa66bb078cc4b7ded884793c765d3bb6a6b2e18c318b7838bf93c0a97a2ae3403ebb6af6b5eedb2887a53355f53c1933835b156241a604d4d4cd83f31817559b329d1599f62226b000000008100000000000000d5ad17c86107d86b47c33faca2592b18ec3bb3140b3e8c54c31fa708dd5c64ee90ba8e1d7956f4b90000000000000000000000000000000000000000000000000000000000000000000000e0263800001800000081000000000000008100000000000000";
+        fn header(hex: &str) -> BlockHeader {
+            let bytes = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+                .collect::<Vec<_>>();
+            BlockHeader::from_bytes(&bytes).unwrap()
+        }
+        let (h127, a128, a129, b128, b129) =
+            (header(H127), header(H128_V174), header(H129_V174), header(H128_V173), header(H129_V173));
+        assert_eq!((h127.height, a128.height, b128.height, a129.height, b129.height), (127, 128, 128, 129, 129));
+        assert_eq!(a128.prev_block_hash, block_id(&h127), "one parent");
+        assert_eq!(b128.prev_block_hash, block_id(&h127), "the same parent: a fork at R");
+        assert_ne!(block_id(&a128), block_id(&b128));
+        assert_eq!((a129.prev_block_hash, b129.prev_block_hash), (block_id(&a128), block_id(&b128)));
+        let pins = [(127, block_id(&h127)), (128, block_id(&a128))];
+        for kept in [h127, a128, a129, b129] {
+            assert_eq!(check_hard_checkpoint(&kept, &pins), Ok(()), "height {}", kept.height);
+        }
+        assert_eq!(check_hard_checkpoint(&b128, &pins), Err(ConsensusError::CheckpointMismatch));
+        // Without the R pin the 1.7.3 block is not refused by a pin (its refusal is then the coinbase tag's).
+        assert_eq!(check_hard_checkpoint(&b128, &pins[..1]), Ok(()));
+    }
+
     /// The same through the public network's v1.6 crossing (block 46 080,
     /// 2026-10-29): a node left on v1.5.1 goes on mining its own 46 080' on the
     /// real 46 079. A header at 46 079 or 46 080 that is not the pinned block is

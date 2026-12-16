@@ -8406,7 +8406,7 @@ async fn handle_swarm_event(
             let shape = validate_header_batch_shape(&records);
             if let Err(error) = shape.and_then(|()| {
                 if outdated {
-                    Err("headers from a release older than 1.7.2 past the v1.7.2 height")
+                    Err("headers from a release older than the height requires (1.7.2 from J, 1.7.4 from R)")
                 } else {
                     Ok(())
                 }
@@ -9065,7 +9065,7 @@ async fn handle_swarm_event(
             );
             if outdated {
                 let _ = swarm.disconnect_peer_id(peer);
-                tracing::warn!(peer = %peer, "manifest from a release older than 1.7.2 past the v1.7.2 height — dropped");
+                tracing::warn!(peer = %peer, "manifest from a release older than the height requires (1.7.2 from J, 1.7.4 from R) — dropped");
                 let _ = required_event_tx
                     .send(NetworkEvent::StateManifestRequestFailed {
                         generation: pending.generation,
