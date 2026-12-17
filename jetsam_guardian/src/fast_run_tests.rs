@@ -1899,21 +1899,33 @@ mod previous_bridge {
         assert!(previous_run_of(&build(None)).is_err());
     }
 
-    /// Test (iii): at or above N_G a burn is never presented, and said; N_G = 0 (no snapshot) bounds nothing.
+    /// Test (iii): at or above N_G a burn is never presented, and said; N_G = 0 (no snapshot) presents nothing
+    /// (security review F1: consensus refuses them until the snapshot).
     #[test]
     fn the_previous_run_presents_only_the_burns_below_n_g_and_says_the_others() {
         let r = run();
         let all = vec![burn(1), burn(2), burn(3), burn(4)];
         let (kept, lines) = previous_payable(all.clone(), &r, 0);
-        assert_eq!((kept, lines.len()), (all.clone(), 0));
+        assert_eq!((kept, lines.len()), (vec![], 4));
+        assert!(lines[0].starts_with("ALERT FAST SNAPSHOT burn 1 ") && lines[0].contains("N_G = 0"), "{}", lines[0]);
         let (kept, lines) = previous_payable(all.clone(), &r, 3);
         assert_eq!(kept, vec![burn(1), burn(2)]);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("ALERT FAST SNAPSHOT burn 3 ") && lines[0].contains("N_G 3"), "{}", lines[0]);
         assert!(lines[1].starts_with("ALERT FAST SNAPSHOT burn 4 "));
-        let (kept, lines) = previous_payable(vec![burn(FIRST - 1), burn(FIRST)], &r, 0);
+        let (kept, lines) = previous_payable(vec![burn(FIRST - 1), burn(FIRST)], &r, FIRST);
         assert_eq!(kept, vec![burn(FIRST - 1)]);
         assert!(lines[0].starts_with(&format!("ALERT FAST PREVIOUS burn {FIRST}: ")));
+    }
+
+    /// Security review F1 (c): R + SNAPSHOT_OVERDUE_BLOCKS passed and N_G still 0: said (the old pause ends by itself).
+    #[test]
+    fn a_snapshot_still_missing_well_after_r_is_said() {
+        let r = run();
+        assert_eq!(snapshot_overdue(R + SNAPSHOT_OVERDUE_BLOCKS - 1, &r, 0), None);
+        let line = snapshot_overdue(R + SNAPSHOT_OVERDUE_BLOCKS, &r, 0).expect("overdue");
+        assert!(line.starts_with("ALERT FAST SNAPSHOT_MISSING") && line.contains(&format!("{R}")), "{line}");
+        assert_eq!(snapshot_overdue(R + 10 * SNAPSHOT_OVERDUE_BLOCKS, &r, 3), None, "taken");
     }
 
     #[test]

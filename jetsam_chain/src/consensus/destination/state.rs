@@ -373,11 +373,10 @@ pub struct BridgeRotation {
     /// [`SNAPSHOT_BURN_INDEX_SLOT`], read under the fast release's Base state root: written once by its
     /// `snapshot()`, never changed after.
     ///
-    /// N_G = 0 (no snapshot yet) bounds nothing. That is sound ONLY because the bridge before is frozen from
-    /// G0 (this bridge's genesis) on — its mint paths paused, `snapshot()` refusing while it is not — so no
-    /// old wJTM without its deposit exists to burn: every old burn then is an honest one, and the snapshot
-    /// counts the old wJTM still held, not those burnt. `None`: the bridge before is abandoned at this
-    /// height, its fast lane too (BRIDGE2).
+    /// N_G = 0 (no snapshot yet) pays nothing (security review F1, 17/12): the bridge before is frozen from G0
+    /// only by a pause that ends by itself (96 h at most), after which an old wJTM without its own deposit can
+    /// exist; an honest old burn waits for the snapshot (its `n` is below N_G then). `None`: the bridge before
+    /// is abandoned at this height, its fast lane too (BRIDGE2).
     pub snapshot_minter: Option<[u8; 20]>,
 }
 
@@ -2391,6 +2390,9 @@ impl DestinationBlockError {
     pub fn condemns_block(&self) -> bool {
         match self {
             Self::Vault(error) => error.condemns_block(),
+    /// v1.7.4 (security review F1, 17/12): a fast release under the bridge before the one in force while N_G is
+    /// still 0 (no snapshot taken): refused until the snapshot, whatever the old bridge's pause (it ends by itself).
+    BeforeTheSnapshot { n: u64 },
             // The advances read the committed transactions and the branch.
             Self::Advance(error) => error.condemns_block(),
             _ => false,
@@ -3175,9 +3177,9 @@ fn verify_fast_releases_on_base(
 
 /// v1.7.4: the releases of a fast block under the bridge before the one in force (`previous`): each `n`
 /// below the first burn of the one in force, and below N_G — `snapshotBurnIndex` of the snapshot minter,
-/// read under the Base state root `base` — once the snapshot is taken (N_G ≠ 0). N_G = 0 bounds nothing:
-/// sound only because the bridge before is frozen from G0 on ([`BridgeRotation::snapshot_minter`]). The
-/// minter writes N_G once (its `snapshot()` refuses a second time), so the value read is fixed.
+/// read under the Base state root `base`: none while N_G = 0 (no snapshot yet; security review F1), only those
+/// below N_G once it is taken. The minter writes N_G once (its `snapshot()` refuses a second time), so the
+/// value read is fixed.
 fn check_previous_bridge_indices(
     base: &BaseState,
     previous: &PreviousFastLane,
@@ -3195,9 +3197,11 @@ fn check_previous_bridge_indices(
     let word = read_storage_word(minter.storage_root, &genesis_slot(SNAPSHOT_BURN_INDEX_SLOT), slot_nodes)
         .map_err(DestinationBlockError::SnapshotMinter)?;
     let snapshot = u64::from_be_bytes(word[24..32].try_into().expect("8 bytes"));
-    if snapshot != 0 {
-        if let Some(release) = releases.iter().find(|r| r.n >= snapshot) {
-            return Err(DestinationBlockError::AtOrAboveTheSnapshot { n: release.n, snapshot });
+    // F1 (security review, 17/12): N_G = 0 pays nothing — the old bridge's pause ends by itself, and an old wJTM
+    // minted after it (a deposit the new bridge mints too) would be paid twice; an honest burn waits for the snapshot
+    if snapshot == 0 {
+        if let Some(release) = releases.first() {
+            return Err(DestinationBlockError::BeforeTheSnapshot { n: release.n });
         }
     }
     Ok(())
@@ -3230,6 +3234,9 @@ fn check_contradictions(
         .map_err(DestinationBlockError::BridgeAccount)?;
     let mut entries: Vec<ContradictionEntry> = Vec::with_capacity(contradictions.len());
     for (contradiction, marker) in contradictions.iter().zip(markers) {
+    if let Some(release) = releases.iter().find(|r| r.n >= snapshot) {
+        return Err(DestinationBlockError::AtOrAboveTheSnapshot { n: release.n, snapshot });
+    }
         let n = contradiction.n;
         let record = lane
             .records

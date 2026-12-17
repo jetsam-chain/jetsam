@@ -525,9 +525,24 @@ pub fn snapshot_of(minter: &Capture) -> anyhow::Result<u64> {
     Ok(u64::from_be_bytes(slot.value[24..32].try_into().expect("8 bytes")))
 }
 
-/// The burns a previous run may present under N_G `snapshot`: below the new bridge's first burn and, the snapshot
-/// taken, below N_G; each other one said (consensus refuses it: at or above N_G its holder holds the new wJTM — the
-/// snapshot minted it — and its JTM would be paid twice).
+/// Security review F1 (c): blocks after R past which a snapshot still not taken (N_G = 0) is said (≈ 6 h of 180 s).
+pub const SNAPSHOT_OVERDUE_BLOCKS: u64 = 120;
+
+/// The alert of a snapshot still missing `SNAPSHOT_OVERDUE_BLOCKS` after R (`tip`: the node's), else `None`.
+pub fn snapshot_overdue(tip: u64, run: &PreviousRun, snapshot: u64) -> Option<String> {
+    (snapshot == 0 && tip >= run.height.saturating_add(SNAPSHOT_OVERDUE_BLOCKS)).then(|| {
+        format!(
+            "ALERT FAST SNAPSHOT_MISSING: R = {} passed {SNAPSHOT_OVERDUE_BLOCKS}+ blocks ago and N_G is still 0: the old bridge's \
+             burns wait (consensus pays none before the snapshot); take the snapshot before the old pause ends (G0 + 95 h 50), \
+             else stop fast-run --previous-bridge (runbook)",
+            run.height
+        )
+    })
+}
+
+/// The burns a previous run may present under N_G `snapshot`: below the new bridge's first burn and below N_G, none
+/// while N_G = 0 (security review F1: consensus pays none before the snapshot); each other one said (at or above N_G
+/// its holder holds the new wJTM — the snapshot minted it — and its JTM would be paid twice).
 pub fn previous_payable(burns: Vec<Burn>, run: &PreviousRun, snapshot: u64) -> (Vec<Burn>, Vec<String>) {
     let mut lines = Vec::new();
     let kept = burns
@@ -536,7 +551,15 @@ pub fn previous_payable(burns: Vec<Burn>, run: &PreviousRun, snapshot: u64) -> (
             if b.n >= run.lane.first_burn {
                 lines.push(format!("ALERT FAST PREVIOUS burn {}: not the previous bridge's index (its last is {}): not presented", b.n, run.lane.first_burn - 1));
                 false
-            } else if snapshot != 0 && b.n >= snapshot {
+            } else if snapshot == 0 {
+                lines.push(format!(
+                    "ALERT FAST SNAPSHOT burn {} of {} µJTM to 0x{}: N_G = 0 (no snapshot yet): not presented, paid once the snapshot is taken",
+                    b.n,
+                    b.amount,
+                    hex::encode(b.owner.0)
+                ));
+                false
+            } else if b.n >= snapshot {
                 lines.push(format!(
                     "ALERT FAST SNAPSHOT burn {} of {} µJTM to 0x{}: at or above N_G {snapshot}, burnt after the snapshot: its holder holds the new wJTM; not presented (a person reads it: runbook)",
                     b.n,
@@ -1955,7 +1978,13 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                                     Vec::new()
                                 }
                                 Some(m) => {
-                                    let (kept, lines) = previous_payable(burns, run, snapshot_of(&m)?);
+                                    let snapshot = snapshot_of(&m)?;
+                                    if let Some(line) = snapshot_overdue(tip, run, snapshot) {
+                                        if alerted.insert(line.clone()) {
+                                            say(&line);
+                                        }
+                                    }
+                                    let (kept, lines) = previous_payable(burns, run, snapshot);
                                     for line in lines {
                                         if alerted.insert(line.clone()) {
                                             say(&line);

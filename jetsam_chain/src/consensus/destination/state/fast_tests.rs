@@ -2899,18 +2899,22 @@ mod two_bridges {
 
     // ----- the fast lane, the old bridge, after R
 
-    /// Lead's precision 1: after R, before the snapshot (N_G = 0), an honest old burn is paid by the fast lane —
-    /// sound only because the old bridge is frozen from G0 (no old wJTM without its deposit).
+    /// Security review F1 (17/12, replaces the lead's precision 1): after R, before the snapshot (N_G = 0), no old
+    /// burn is paid by the fast lane — the old bridge's pause ends by itself (96 h at most), and a counterfeit old
+    /// wJTM minted after it would be paid twice. An honest burn waits for the snapshot (n < N_G then): latency only.
     #[test]
-    fn after_r_before_the_snapshot_an_old_burn_is_paid_by_the_fast_lane() {
+    fn after_r_before_the_snapshot_no_old_burn_is_paid_by_the_fast_lane() {
         let l = lane();
         let rules = rules(&l, true);
         let parent = state_at(R - 1, known(&l.c0));
-        let effect = check(&rules, &l, &old_fast(&l, R, 3, None), &parent).expect("N_G = 0: paid");
-        assert_eq!(effect.vault.releases, vec![(3, ALICE, 5 * JTM)]);
-        assert_eq!(effect.fast.created[0].0, 3);
-        let effect = check(&rules, &l, &old_fast(&l, R + 50, 3, Some(0)), &state_at(R + 49, known(&l.c0))).expect("a zero word: no snapshot");
-        assert_eq!(effect.vault.releases.len(), 1);
+        assert_eq!(check(&rules, &l, &old_fast(&l, R, 3, None), &parent), Err(DestinationBlockError::BeforeTheSnapshot { n: 3 }), "no minter word");
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R + 50, 3, Some(0)), &state_at(R + 49, known(&l.c0))),
+            Err(DestinationBlockError::BeforeTheSnapshot { n: 3 }),
+            "a zero word: no snapshot"
+        );
+        // once taken, the same burn (below N_G) is paid
+        assert!(check(&rules, &l, &old_fast(&l, R + 50, 3, Some(4)), &state_at(R + 49, known(&l.c0))).is_ok());
     }
 
     #[test]
@@ -3064,7 +3068,7 @@ mod two_bridges {
         );
         // fast after R, then again
         let parent = state_at(R - 1, known(&l.c0));
-        let after = applied(&parent, &check(&rules, &l, &old_fast(&l, R, 3, None), &parent).expect("fast after R"));
+        let after = applied(&parent, &check(&rules, &l, &old_fast(&l, R, 3, Some(9)), &parent).expect("fast after R"));
         assert_eq!(
             check(&rules, &l, &old_fast(&l, R + 1, 3, Some(9)), &after),
             Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 3 }))
@@ -3088,7 +3092,7 @@ mod two_bridges {
         let l = lane();
         let rules = rules(&l, true);
         let parent = state_at(R - 1, known(&l.c0));
-        let effect = check(&rules, &l, &old_fast(&l, R, 3, None), &parent).expect("fast after R");
+        let effect = check(&rules, &l, &old_fast(&l, R, 3, Some(9)), &parent).expect("fast after R");
         let record = effect.fast.created[0].1;
         let after = applied(&parent, &effect);
         let effect = check(&rules, &l, &contradiction(&l, R + 1, &old_truth(), &record, &[]), &after)
