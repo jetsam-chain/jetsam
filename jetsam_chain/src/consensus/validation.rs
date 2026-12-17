@@ -531,6 +531,30 @@ pub(crate) fn validate_coinbase_ceiling(
     Ok(())
 }
 
+/// v1.7.4 (I1, 17/12): whether `block`'s coinbase carries the node-version tag in force at its height
+/// ([`coinbase_version_tag_at`]: its miner output exactly the subsidy plus the claimable fees minus the tag), its
+/// fees read against `parent` as [`validate_coinbase_ceiling`] reads them; `None` below the first tag. A bridge
+/// co-signer reads it to sign only its 1.7.4 branch past R (the frozen proof program knows no tag). No rule
+/// changes: the node's own check stays [`validate_coinbase_ceiling`].
+pub fn coinbase_version_tag_carried(block: &Block, parent: &BlockHeader) -> Result<Option<bool>, ConsensusError> {
+    let Some(tag) = coinbase_version_tag_at(block.header.height) else { return Ok(None) };
+    let cb = block
+        .transactions
+        .first()
+        .filter(|t| t.body.is_coinbase)
+        .ok_or_else(|| ConsensusError::ShapeMismatch("no coinbase".into()))?;
+    let value = cb
+        .body
+        .live_outputs()
+        .next()
+        .ok_or_else(|| ConsensusError::ShapeMismatch("a coinbase without its output zero".into()))?
+        .1
+        .amount;
+    let claimable_fee_sum = validate_fee_policy_and_claimable_fee_sum(block, parent)?;
+    let ceiling = max_coinbase_value_from_claimable_fee_sum(block.header.height, claimable_fee_sum);
+    Ok(Some(u128::from(value) == ceiling.saturating_sub(u128::from(tag))))
+}
+
 /// Validate through the sequential interpreter and apply it to `state`.
 ///
 /// This is not the live full-node production path. It is used by the in-memory
@@ -1088,6 +1112,43 @@ mod tests {
         );
         block.transactions[0].body.outputs[0].amount = ceiling;
         assert_eq!(validate_coinbase_ceiling(&block, 5, 0), Ok(()));
+    }
+
+    /// v1.7.4 (I1): the tag a co-signer reads: carried with exactly the ceiling minus the tag in force, not with
+    /// the previous release's tag (a 1.7.3 node's block past R), the full ceiling or one μJTM off; none below J.
+    #[test]
+    fn a_coinbase_carries_the_tag_in_force_or_not() {
+        use crate::consensus::emission::test_tags;
+        use crate::consensus::params::{V1_7_2_COINBASE_TAG_MICRO as OLD, V1_7_4_COINBASE_TAG_MICRO as TAG};
+        const J: u64 = 10;
+        static TABLE: [(u64, u64); 2] = [(4, OLD), (J, TAG)];
+        let _armed = test_tags::install(&TABLE);
+        let at = |height: u64, amount: u64| {
+            let parent = header(height - 1);
+            let mut block = Block {
+                header: header(height),
+                transactions: vec![coinbase(&parent)],
+                client_objects: Vec::new(),
+                destination: None,
+            };
+            block.transactions[0].body.outputs[0].amount = amount;
+            (block, parent)
+        };
+        for height in [J, J + 1, 1_000] {
+            let ceiling = max_coinbase_value_from_claimable_fee_sum(height, 0) as u64;
+            let (b, p) = at(height, ceiling - TAG);
+            assert_eq!(coinbase_version_tag_carried(&b, &p), Ok(Some(true)), "1.7.4 at {height}");
+            for wrong in [ceiling - OLD, ceiling, ceiling - TAG + 1, ceiling - TAG - 1, 0] {
+                let (b, p) = at(height, wrong);
+                assert_eq!(coinbase_version_tag_carried(&b, &p), Ok(Some(false)), "{wrong} at {height}");
+            }
+        }
+        let below = max_coinbase_value_from_claimable_fee_sum(3, 0) as u64;
+        let (b, p) = at(3, below);
+        assert_eq!(coinbase_version_tag_carried(&b, &p), Ok(None), "no tag below the first");
+        let (mut b, p) = at(J, 0);
+        b.transactions.clear();
+        assert!(coinbase_version_tag_carried(&b, &p).is_err(), "no coinbase: no answer");
     }
 
     /// v1.7.2 anti-fork marker: below J the plain ceiling, byte for byte;

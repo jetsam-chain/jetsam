@@ -23,6 +23,10 @@ pub struct ChainInfo {
     /// nodes before this field, and when the figures cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageHealthInfo>,
+    /// v1.7.4 (I1): this node's software version (`1.7.4`); absent from the nodes before it. A bridge co-signer
+    /// signs a point past R only on a node that says 1.7.4 or above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_version: Option<String>,
 }
 
 /// `getChainInfo.storage`: the chain database file and its volume, in bytes.

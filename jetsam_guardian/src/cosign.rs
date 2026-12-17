@@ -164,6 +164,131 @@ pub fn verdict(chain: &Chain, index: &BTreeMap<u64, Body>, gl: u64, cp: &Checkpo
     Ok(())
 }
 
+// ---------------------------------------------------------------- I1 (17/12): past R, only this node's 1.7.4 branch
+
+/// The lowest node version a co-signer signs a point past R on.
+pub const MIN_NODE_VERSION_PAST_R: (u64, u64, u64) = (1, 7, 4);
+
+/// What a co-signer reads on its own node for a point whose tip is at or past R (the frozen proof program checks
+/// neither the 1.7.4 coinbase tag nor the R pins: the co-signer does, on its own node).
+pub trait OwnNode {
+    /// The version its node says (`getChainInfo.node_version`); `None`: a node before 1.7.4 says none.
+    fn version(&mut self) -> anyhow::Result<Option<String>>;
+    /// Whether block `height` (id `id` on this co-signer's chain) carries the coinbase tag in force at its height
+    /// (`jetsam_chain::consensus::validation::coinbase_version_tag_carried`; `None`: no tag in force there).
+    fn tag(&mut self, height: u64, id: &[u8; 32]) -> anyhow::Result<Option<bool>>;
+}
+
+/// R for the co-signer's bridge, and the id of the block at R it last found tagged (read once per id).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PastR {
+    pub r: Option<u64>,
+    /// The build's R crossing pins (R − 1, R) once declared (`params::V1_7_4_CROSSING_PINS`).
+    pub pins: Option<([u8; 32], [u8; 32])>,
+    pub r_tagged: Option<[u8; 32]>,
+}
+
+/// `a.b.c` (anything after a `-` or `+` ignored) at least `min`; false for what does not read as one.
+pub fn version_at_least(v: &str, min: (u64, u64, u64)) -> bool {
+    let core = v.trim().trim_start_matches('v').split(['-', '+']).next().unwrap_or("");
+    let n: Vec<Option<u64>> = core.split('.').map(|x| x.parse().ok()).collect();
+    match n.as_slice() {
+        [Some(a), Some(b), Some(c)] => (*a, *b, *c) >= min,
+        _ => false,
+    }
+}
+
+/// I1: a point whose tip is at or past R is signed only on this co-signer's own 1.7.4 branch: its node says 1.7.4 or
+/// above (else NOT_READY, the operator told to update it), the R crossing pins once declared, and the blocks at R and
+/// at the tip carry the 1.7.4 coinbase tag (a 1.7.3 node's branch does not: MISMATCH; a body not read: NOT_READY).
+pub fn check_past_r(chain: &Chain, cp: &Checkpoint, past: &mut PastR, node: &mut dyn OwnNode) -> Result<(), Refusal> {
+    let Some(r) = past.r else { return Ok(()) };
+    if cp.height < r {
+        return Ok(());
+    }
+    match node.version() {
+        Err(e) => return Err(Refusal::NotReady(format!("this co-signer's node did not say its version: {e:#}"))),
+        Ok(v) if !v.as_deref().is_some_and(|v| version_at_least(v, MIN_NODE_VERSION_PAST_R)) => {
+            return Err(Refusal::NotReady(format!(
+                "this co-signer's node says version {}: a point past R (height {r}) is signed only on a 1.7.4 node or above: update it to 1.7.4",
+                v.as_deref().unwrap_or("(none, before 1.7.4)")
+            )))
+        }
+        Ok(_) => {}
+    }
+    if let Some((before, at)) = past.pins {
+        if chain.id_at(r - 1) != Some(before) || chain.id_at(r) != Some(at) {
+            return Err(Refusal::Mismatch("the R crossing pins"));
+        }
+    }
+    let r_id = chain.id_at(r).ok_or_else(|| Refusal::NotReady(format!("block {r} (R) not in this node's chain")))?;
+    if past.r_tagged != Some(r_id) {
+        tagged(node, r, &r_id, "the block at R does not carry the 1.7.4 coinbase tag")?;
+        past.r_tagged = Some(r_id);
+    }
+    tagged(node, cp.height, &cp.tip_block_id, "the tip block does not carry the 1.7.4 coinbase tag")
+}
+
+/// Whether `raw`, the bytes a node serves at `height`, are the block `id` and carry the coinbase tag in force,
+/// read against its parent's header bytes `parent_raw` (this co-signer's own chain).
+pub fn block_tag_from_bytes(raw: &[u8], id: &[u8; 32], parent_raw: &[u8]) -> anyhow::Result<Option<bool>> {
+    let block = jetsam_chain::block::Block::from_bytes(raw).map_err(|e| anyhow::anyhow!("block bytes: {e:?}"))?;
+    anyhow::ensure!(jetsam_chain::block_header::block_id(&block.header) == *id, "the bytes served are not the block 0x{}", hex::encode(id));
+    let root = jetsam_chain::block::try_compute_tx_root(&block.transactions).map_err(|e| anyhow::anyhow!("block body: {e:?}"))?;
+    anyhow::ensure!(root == block.header.tx_root, "the body served does not match block 0x{}'s tx_root", hex::encode(id));
+    let parent = jetsam_chain::block_header::BlockHeader::decode(&mut &parent_raw[..]).map_err(|e| anyhow::anyhow!("parent header: {e:?}"))?;
+    jetsam_chain::consensus::validation::coinbase_version_tag_carried(&block, &parent).map_err(|e| anyhow::anyhow!("block {}: {e:?}", block.header.height))
+}
+
+/// [`OwnNode`] over this co-signer's configured nodes and its chain: the LOWEST version any of them says (each must
+/// be 1.7.4 or above), and the block from the first node that serves its bytes.
+pub struct Nodes<'a> {
+    pub nodes: &'a [crate::rpc::NodeClient],
+    pub chain: &'a Chain,
+}
+
+impl OwnNode for Nodes<'_> {
+    fn version(&mut self) -> anyhow::Result<Option<String>> {
+        anyhow::ensure!(!self.nodes.is_empty(), "no node configured");
+        let mut lowest: Option<Option<String>> = None;
+        for n in self.nodes {
+            let v = n.call("getChainInfo", serde_json::json!([]))?["node_version"].as_str().map(str::to_string);
+            let below = !v.as_deref().is_some_and(|v| version_at_least(v, MIN_NODE_VERSION_PAST_R));
+            if below || lowest.is_none() {
+                lowest = Some(v);
+                if below {
+                    break;
+                }
+            }
+        }
+        Ok(lowest.flatten())
+    }
+
+    fn tag(&mut self, height: u64, id: &[u8; 32]) -> anyhow::Result<Option<bool>> {
+        let parent = self.chain.header_at(height.saturating_sub(1)).ok_or_else(|| anyhow::anyhow!("no header {} in this chain", height.saturating_sub(1)))?;
+        let mut last = anyhow::anyhow!("no node serves block {height}");
+        for n in self.nodes {
+            match n.raw_block(height) {
+                Ok(Some(raw)) => match block_tag_from_bytes(&raw, id, &parent.raw) {
+                    Ok(t) => return Ok(t),
+                    Err(e) => last = e,
+                },
+                Ok(None) => {}
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+fn tagged(node: &mut dyn OwnNode, height: u64, id: &[u8; 32], mismatch: &'static str) -> Result<(), Refusal> {
+    match node.tag(height, id) {
+        Ok(Some(true)) => Ok(()),
+        Ok(_) => Err(Refusal::Mismatch(mismatch)),
+        Err(e) => Err(Refusal::NotReady(format!("body of block {height} not read for its coinbase tag: {e:#}"))),
+    }
+}
+
 // ---------------------------------------------------------------- the co-signer's service (jg-relay cosign_only)
 
 /// What a collector asks (`POST /cosign`, JSON): the bridge and chain it collects for (checked against the
@@ -210,6 +335,8 @@ pub fn answer(
     gl: Option<u64>,
     caught_up: bool,
     req: &Request,
+    past: &mut PastR,
+    node: &mut dyn OwnNode,
 ) -> Response {
     let asked = crate::fill::parse20(&req.bridge).ok();
     if asked != Some(*bridge) || req.chain_id != chain_id {
@@ -219,7 +346,7 @@ pub fn answer(
     if !caught_up {
         return Response::refused(Refusal::NotReady("this node's chain is still being read".into()).code());
     }
-    match verdict(chain, index, gl, &req.checkpoint, &req.omitted) {
+    match verdict(chain, index, gl, &req.checkpoint, &req.omitted).and_then(|()| check_past_r(chain, &req.checkpoint, past, node)) {
         Ok(()) => match key.sign_digest(&digest(chain_id, bridge, &req.parent, &req.checkpoint)) {
             Ok(sig) => Response {
                 signer: Some(format!("0x{}", hex::encode(key.address()))),
@@ -525,11 +652,12 @@ pub fn answer_manual(
     r: Option<u64>,
     req: &ManualRequest,
     base: &Result<SnapshotView, String>,
+    node: &mut dyn OwnNode,
     confirm: &mut dyn FnMut(&str) -> bool,
 ) -> Response {
     let c = Confirmed { key, summary: summary_fr(req), confirm: std::cell::RefCell::new(confirm) };
     match req {
-        ManualRequest::Checkpoint(q) => answer(&c, chain_id, bridge, chain, index, gl, caught_up, q),
+        ManualRequest::Checkpoint(q) => answer(&c, chain_id, bridge, chain, index, gl, caught_up, q, &mut PastR { r, pins: jetsam_chain::consensus::params::V1_7_4_CROSSING_PINS, r_tagged: None }, node),
         ManualRequest::Snapshot(s) => answer_snapshot(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s, base),
     }
 }

@@ -2190,6 +2190,7 @@ impl JetsamApiServer for RpcHandler {
                 .database_health_cached(STORAGE_HEALTH_MAX_AGE)
                 .ok()
                 .map(|health| StorageHealthInfo::from(&health)),
+            node_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         })
     }
 

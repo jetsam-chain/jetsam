@@ -230,6 +230,8 @@ struct CosignService {
     scan: Option<cosign::HolderScan>,
     scan_complete: bool,
     view: Option<(u64, cosign::SnapshotView)>,
+    /// I1 (17/12): R, its crossing pins once declared, and the block at R last found tagged.
+    past_r: cosign::PastR,
     chain_id: u64,
     bridge: [u8; 20],
     /// The bridge genesis's locked height (`anchorBase() − 1`), None before the genesis.
@@ -1340,7 +1342,7 @@ impl Relay {
             }
             let (status, body) = match raw.and_then(|b| serde_json::from_slice::<cosign::Request>(&b).map_err(anyhow::Error::from)) {
                 Ok(req) => {
-                    let r = cosign::answer(&c.key, c.chain_id, &c.bridge, &self.chain, &self.archive.index, c.gl, self.caught_up, &req);
+                    let r = cosign::answer(&c.key, c.chain_id, &c.bridge, &self.chain, &self.archive.index, c.gl, self.caught_up, &req, &mut c.past_r, &mut cosign::Nodes { nodes: &self.nodes, chain: &self.chain });
                     log(&format!(
                         "cosign: checkpoint {} (T {}, L {}): {}",
                         hex::encode(req.checkpoint.id()),
@@ -1793,7 +1795,11 @@ fn run() -> anyhow::Result<()> {
                 ));
                 Some(listener)
             };
-            Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, old: None, scan: None, scan_complete: false, view: None, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
+            Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, old: None, scan: None, scan_complete: false, view: None, past_r: cosign::PastR {
+                r: cosign::switch_height(jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations, &jetsam_guardian::fill::parse20(&cfg.l1_bridge)?),
+                pins: jetsam_chain::consensus::params::V1_7_4_CROSSING_PINS,
+                r_tagged: None,
+            }, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
         }
     };
     let mut r = Relay {
@@ -1906,7 +1912,7 @@ fn manual_sign(r: &mut Relay, request: &std::path::Path, signature: &std::path::
         (_, None) => Err("Base not read".into()),
         (_, Some((_, v))) => Ok(v.clone()),
     };
-    let a = cosign::answer_manual(&c.key, c.chain_id, &c.bridge, &r.chain, &r.archive.index, c.gl, r.caught_up, switch, &req, &base, &mut |summary| {
+    let a = cosign::answer_manual(&c.key, c.chain_id, &c.bridge, &r.chain, &r.archive.index, c.gl, r.caught_up, switch, &req, &base, &mut cosign::Nodes { nodes: &r.nodes, chain: &r.chain }, &mut |summary| {
         eprintln!("\n{summary}\n\nTape OUI (en majuscules) puis Entrée pour signer ; n'importe quoi d'autre refuse :");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "OUI"
@@ -1971,3 +1977,4 @@ mod exit_word_tests {
         assert_eq!(exit_word(&args(&["jg-relay", "cosign", "--config", "c.toml"])), "fatal");
     }
 }
+

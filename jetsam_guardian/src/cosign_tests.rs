@@ -237,7 +237,7 @@ fn the_service_signs_its_chains_checkpoint_with_its_own_bridge_and_chain_id() {
     let (c, index) = setup();
     let key = HotKey::from_bytes(&rep(0x42)).unwrap();
     let cp = honest_at(&c, &index, 60);
-    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp));
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut PastR::default(), &mut FakeNode::v174());
     assert_eq!(r.refusal, None);
     assert_eq!(r.signer, Some(format!("0x{}", hex::encode(key.address()))));
     let sig: [u8; 65] = hex::decode(r.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
@@ -251,17 +251,17 @@ fn the_service_refuses_another_bridge_another_chain_no_genesis_or_a_chain_still_
     let cp = honest_at(&c, &index, 60);
     let mut other = request(cp);
     other.bridge = format!("0x{}", hex::encode([0x78u8; 20]));
-    assert!(answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &other).refusal.unwrap().starts_with("MISMATCH"));
+    assert!(answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &other, &mut PastR::default(), &mut FakeNode::v174()).refusal.unwrap().starts_with("MISMATCH"));
     let mut chain = request(cp);
     chain.chain_id = 84532;
-    assert!(answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &chain).refusal.unwrap().starts_with("MISMATCH"));
-    let r = answer(&key, 8453, &BRIDGE, &c, &index, None, true, &request(cp));
+    assert!(answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &chain, &mut PastR::default(), &mut FakeNode::v174()).refusal.unwrap().starts_with("MISMATCH"));
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, None, true, &request(cp), &mut PastR::default(), &mut FakeNode::v174());
     assert!(r.refusal.unwrap().starts_with("NOT_READY") && r.signature.is_none());
-    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, &request(cp));
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, &request(cp), &mut PastR::default(), &mut FakeNode::v174());
     assert!(r.refusal.unwrap().starts_with("NOT_READY") && r.signature.is_none());
     let mut bad = cp;
     bad.deposit_root = [9; 32];
-    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(bad));
+    let r = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(bad), &mut PastR::default(), &mut FakeNode::v174());
     assert_eq!(r.refusal.as_deref(), Some("MISMATCH depositRoot"));
     assert!(r.signature.is_none());
 }
@@ -532,22 +532,22 @@ fn the_cold_key_signs_by_hand_only_its_chains_point_and_only_when_confirmed() {
     let cp = honest_at(&c, &index, 60);
     let req = ManualRequest::Checkpoint(request(cp));
     let shown = RefCell::new(Vec::<String>::new());
-    let no = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &Err(String::new()), &mut |s| { shown.borrow_mut().push(s.to_string()); false });
+    let no = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &Err(String::new()), &mut FakeNode::v174(), &mut |s| { shown.borrow_mut().push(s.to_string()); false });
     assert!(no.signature.is_none() && no.refusal.as_deref().unwrap().contains("did not confirm"), "{no:?}");
     assert_eq!(shown.borrow().len(), 1);
     let s = &shown.borrow()[0];
     assert!(s.contains("Point de contrôle") && s.contains(&format!("hauteur {}", cp.height)) && s.contains(&format!("hauteur verrouillée {}", cp.locked_height)), "{s}");
     assert!(s.contains(&hex::encode(manual_digest(&req).unwrap())), "the digest shown: {s}");
-    let yes = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &Err(String::new()), &mut |_| true);
+    let yes = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &Err(String::new()), &mut FakeNode::v174(), &mut |_| true);
     let sig: [u8; 65] = hex::decode(yes.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
     assert_eq!(signer_of(&manual_digest(&req).unwrap(), &sig).unwrap(), key.address());
     let mut bad = cp;
     bad.deposit_root = [9; 32];
     let asked = std::cell::Cell::new(false);
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &ManualRequest::Checkpoint(request(bad)), &Err(String::new()), &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &ManualRequest::Checkpoint(request(bad)), &Err(String::new()), &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert_eq!(r.refusal.as_deref(), Some("MISMATCH depositRoot"));
     assert!(!asked.get(), "never shown to the operator");
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, None, &req, &Err(String::new()), &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, None, &req, &Err(String::new()), &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(r.refusal.unwrap().starts_with("NOT_READY") && !asked.get(), "its chain still read");
 }
 
@@ -562,14 +562,14 @@ fn the_cold_key_signs_the_snapshot_by_hand_from_r_on() {
     let req = ManualRequest::Snapshot(sr);
     let base = Ok(honest_view());
     let asked = std::cell::Cell::new(false);
-    let early = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip + 1), &req, &base, &mut |_| { asked.set(true); true });
+    let early = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip + 1), &req, &base, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(early.refusal.unwrap().contains("before R") && !asked.get());
     let mut short = honest_view();
     short.old_paused = false;
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &Ok(short), &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &Ok(short), &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(r.refusal.unwrap().contains("not paused") && !asked.get(), "Base's checks come before the operator");
     let shown = RefCell::new(String::new());
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &base, &mut |s| { *shown.borrow_mut() = s.to_string(); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &base, &mut FakeNode::v174(), &mut |s| { *shown.borrow_mut() = s.to_string(); true });
     assert!(r.signature.is_some(), "{r:?}");
     let s = shown.borrow();
     assert!(s.contains("Photo") && s.contains("3 détenteurs") && s.contains(&format!("total listé {SUPPLY}")) && s.contains(&format!("{}", T + 3_600)), "{s}");
@@ -619,4 +619,158 @@ fn the_manual_signature_is_written_once_and_a_refusal_writes_nothing() {
     std::fs::write(&out, "kept").unwrap();
     assert!(finish_manual(&good, &d, &key.address(), &out).is_err(), "never over a file");
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "kept");
+}
+
+// ---------------------------------------------------------------- I1 (17/12): past R, only this node's 1.7.4 branch
+
+/// A co-signer's own node as its RPC answers: the version it says, and per block id whether the block carries the
+/// tag in force (an error: a body not read). It counts what it is asked.
+struct FakeNode {
+    version: Option<String>,
+    tags: BTreeMap<[u8; 32], Result<Option<bool>, String>>,
+    asked: Vec<u64>,
+}
+
+impl FakeNode {
+    /// A 1.7.4 node whose every block carries the tag.
+    fn v174() -> Self {
+        FakeNode { version: Some("1.7.4".into()), tags: BTreeMap::new(), asked: Vec::new() }
+    }
+    fn says(mut self, version: Option<&str>) -> Self {
+        self.version = version.map(str::to_string);
+        self
+    }
+    fn tag_of(mut self, id: [u8; 32], t: Result<Option<bool>, String>) -> Self {
+        self.tags.insert(id, t);
+        self
+    }
+}
+
+impl OwnNode for FakeNode {
+    fn version(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(self.version.clone())
+    }
+    fn tag(&mut self, height: u64, id: &[u8; 32]) -> anyhow::Result<Option<bool>> {
+        self.asked.push(height);
+        self.tags.get(id).cloned().unwrap_or(Ok(Some(true))).map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+const R: u64 = 40;
+
+fn past(r: Option<u64>) -> PastR {
+    PastR { r, pins: None, r_tagged: None }
+}
+
+fn signed(r: &Response) -> bool {
+    r.signature.is_some() && r.refusal.is_none()
+}
+
+/// The defect of 17/12: a co-signer whose node serves a 1.7.3 branch past R (no 1.7.4 tag) signed its point.
+#[test]
+fn i1_a_1_7_3_branch_past_r_is_not_signed() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    let mut n = FakeNode::v174();
+    assert!(signed(&answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(R)), &mut n)), "the 1.7.4 branch");
+    assert_eq!(n.asked, vec![R, 60], "the blocks at R and at the tip read");
+    let mut n = FakeNode::v174().tag_of(c.id_at(R).unwrap(), Ok(Some(false))).tag_of(c.id_at(60).unwrap(), Ok(Some(false)));
+    let a = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(R)), &mut n);
+    assert!(!signed(&a));
+    assert_eq!(a.refusal.as_deref(), Some("MISMATCH the block at R does not carry the 1.7.4 coinbase tag"));
+}
+
+/// The tip too: a branch tagged at R and not at its tip (no honest node builds it) is not signed.
+#[test]
+fn i1_the_tip_is_checked_as_well_as_r() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    let mut n = FakeNode::v174().tag_of(c.id_at(60).unwrap(), Ok(Some(false)));
+    let a = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(R)), &mut n);
+    assert_eq!(a.refusal.as_deref(), Some("MISMATCH the tip block does not carry the 1.7.4 coinbase tag"));
+}
+
+/// A body not read is no tag: NOT_READY, never signed; no tag in force at R (a build without R): refused.
+#[test]
+fn i1_an_unread_body_or_no_tag_in_force_is_not_signed() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    for id in [c.id_at(R).unwrap(), c.id_at(60).unwrap()] {
+        let mut n = FakeNode::v174().tag_of(id, Err("getBlock: pruned".into()));
+        let a = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(R)), &mut n);
+        assert!(!signed(&a) && a.refusal.as_deref().unwrap().starts_with("NOT_READY"), "{:?}", a.refusal);
+        let mut n = FakeNode::v174().tag_of(id, Ok(None));
+        let a = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(R)), &mut n);
+        assert!(!signed(&a) && a.refusal.as_deref().unwrap().starts_with("MISMATCH"), "{:?}", a.refusal);
+    }
+}
+
+/// The node's version: below 1.7.4, or none said (a 1.7.3 node), NOT_READY with the operator told; nothing is read.
+#[test]
+fn i1_a_node_below_1_7_4_is_not_signed_on() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    for v in [None, Some("1.7.3"), Some("1.6.9"), Some("garbage")] {
+        let mut n = FakeNode::v174().says(v);
+        let a = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(R)), &mut n);
+        let why = a.refusal.unwrap_or_default();
+        assert!(why.starts_with("NOT_READY") && why.contains("update it to 1.7.4"), "{v:?}: {why}");
+        assert!(n.asked.is_empty());
+    }
+    for v in ["1.7.4", "1.7.5", "1.8.0", "1.10.0", "2.0.0", "1.7.4-rc1"] {
+        let mut n = FakeNode::v174().says(Some(v));
+        assert!(signed(&answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(R)), &mut n)), "{v}");
+    }
+    assert!(version_at_least("1.7.4", MIN_NODE_VERSION_PAST_R) && !version_at_least("1.7.3", MIN_NODE_VERSION_PAST_R));
+    assert!(version_at_least("1.8.0", MIN_NODE_VERSION_PAST_R) && !version_at_least("1.6.10", MIN_NODE_VERSION_PAST_R));
+}
+
+/// Below R nothing is asked of the node (any version signs); R is read once per id: another block at R is read again.
+#[test]
+fn i1_below_r_nothing_is_asked_and_r_is_read_once_per_id() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    let mut n = FakeNode::v174().says(Some("1.7.3"));
+    assert!(signed(&answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(Some(61)), &mut n)), "tip below R");
+    assert!(signed(&answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut past(None), &mut n)), "no R");
+    assert!(n.asked.is_empty());
+
+    let mut p = past(Some(R));
+    let mut n = FakeNode::v174();
+    assert!(signed(&answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut p, &mut n)));
+    assert!(signed(&answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut p, &mut n)));
+    assert_eq!(n.asked, vec![R, 60, 60], "R read once for its id");
+    // the co-signer's chain now holds another block at R (a 1.7.3 branch, its tip tagged): R is read again, refused
+    let mut fork = c.clone();
+    fork.truncate_above(R - 1);
+    testkit::extend(&mut fork, 21, 9, 19);
+    let mut findex = index.clone();
+    for h in R..=60 {
+        findex.insert(h, Body::Read { block_id: fork.id_at(h).unwrap(), deposits: vec![] });
+    }
+    let theirs = honest_at(&fork, &findex, 60);
+    let mut n = FakeNode::v174().tag_of(fork.id_at(R).unwrap(), Ok(Some(false)));
+    let a = answer(&key, 8453, &BRIDGE, &fork, &findex, Some(GL), true, &request(theirs), &mut p, &mut n);
+    assert_eq!(a.refusal.as_deref(), Some("MISMATCH the block at R does not carry the 1.7.4 coinbase tag"));
+}
+
+/// The R crossing pins once declared: the co-signer's blocks at R − 1 and R must be them.
+#[test]
+fn i1_the_r_crossing_pins_once_declared() {
+    let (c, index) = setup();
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let cp = honest_at(&c, &index, 60);
+    let ours = (c.id_at(R - 1).unwrap(), c.id_at(R).unwrap());
+    let mut p = PastR { r: Some(R), pins: Some(ours), r_tagged: None };
+    assert!(signed(&answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut p, &mut FakeNode::v174())));
+    for pins in [([9; 32], ours.1), (ours.0, [9; 32])] {
+        let mut p = PastR { r: Some(R), pins: Some(pins), r_tagged: None };
+        let a = answer(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, &request(cp), &mut p, &mut FakeNode::v174());
+        assert_eq!(a.refusal.as_deref(), Some("MISMATCH the R crossing pins"));
+    }
 }
