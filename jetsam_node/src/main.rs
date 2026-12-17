@@ -8757,6 +8757,23 @@ mod withheld_and_outdated_body_tests {
         let garbage = Branch::serving(outdated.headers.clone(), other.served.clone());
         let every = Duration::from_secs(100);
         let relay = Relay::new(&garbage, Duration::ZERO, Withholding::Trickle(every));
+
+        // On arrival: the verdict, and the plan goes with the bytes.
+        let mut node = Node::new();
+        node.announce(relay.peer, &garbage);
+        let request = requests_for(&mut node, 0)
+            .into_iter()
+            .find(|request| carries_body_at(request, r()))
+            .expect("the body of R is requested");
+        assert_eq!(
+            node.receive(&request, garbage.answer_all(&request), Instant::now()),
+            ReceivedSuffixBodies::Unusable(outdated.headers[0].point(), relay.peer)
+        );
+        assert!(node.active.is_none(), "no plan keeps bytes that are no block of it");
+        assert!(node.rejected.contains(&relay.peer));
+        assert!(node.dag.is_withheld(&outdated.headers[0].hash));
+
+        // Over an hour, one response every 100 s.
         let mut node = Node::new();
         let run = run(&mut node, std::slice::from_ref(&relay), Duration::from_secs(3_600));
         eprintln!(

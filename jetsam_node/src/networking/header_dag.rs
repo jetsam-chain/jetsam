@@ -1092,6 +1092,14 @@ mod tests {
         assert!(dag.get(&held_4.hash).is_none());
         assert_eq!(dag.insert(held_4), Ok(HeaderDagUpdate::Withheld));
         assert_eq!(dag.best_tip(), honest_1.point());
+        // Evicted from its root, whose parent is not withheld, and relayed
+        // again: the branch comes back withheld all the same.
+        dag.forget(&held_2.hash);
+        assert!(dag.get(&held_2.hash).is_none() && dag.get(&held_4.hash).is_none());
+        for header in [held_2, held_3, held_4] {
+            assert_eq!(dag.insert(header), Ok(HeaderDagUpdate::Withheld));
+        }
+        assert_eq!(dag.best_tip(), honest_1.point());
 
         // The honest chain goes on under the heavier withheld branch.
         let honest_2 = child(honest_1.header, honest_1.cumulative_work, 5);
