@@ -521,7 +521,7 @@ fn mainnet_the_bridge_is_its_keys() {
 }
 
 /// v1.7.4 (N1): until G0, the public build's second bridge is the REHEARSAL's (`BASE_RETURN_V174_IS_REHEARSAL`):
-/// the deployment record `bridge_deployment_fork_v174.json` (contracts 79111a5, profile `fork-v174`, what E1
+/// the deployment record `bridge_deployment_fork_v174.json` (contracts d0e60cc, profile `fork-v174`, what E1
 /// deploys on a local fork of Base). Its address is the CREATE2 of its init code, the nodes pin that address and
 /// code hash from R on, its Config is R's (deposits from R, first burn the table's, the public network's genesis,
 /// the first bridge and its wJTM as the bridge it replaces), and the snapshot minter the nodes read is the bridge's
