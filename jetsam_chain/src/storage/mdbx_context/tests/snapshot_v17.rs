@@ -955,6 +955,63 @@ fn v1_7_2_a_snapshot_at_or_above_the_tag_needs_its_crossing_pinned() {
     }
 }
 
+/// v1.7.4 (fresh node past R; private rehearsal V174HF, measure 2): a node
+/// with no chain bootstraps by snapshot. With the v1.7.2 crossing pinned and
+/// not the v1.7.4 one (the public network between R and the release that
+/// pins R − 1 and R) a boundary at or above R is refused with nothing
+/// written, one below R installs; with R − 1 and R alone nothing at or above
+/// J installs; with both crossings pinned a boundary at R and one past it
+/// install, on the pinned branch. The pins are test-only ids, the producer's
+/// own blocks: the public `V1_7_4_CROSSING_PINS` stay `None` until R is mined.
+#[test]
+fn v1_7_4_a_fresh_node_installs_a_snapshot_past_r_once_both_crossings_are_pinned() {
+    use crate::consensus::emission::test_tags;
+    use crate::consensus::params::{test_pins, V1_7_2_COINBASE_TAG_MICRO, V1_7_4_COINBASE_TAG_MICRO};
+    // J = 2 (v1.7.2) and R = 4 (v1.7.4) on the test producer.
+    static TAGS: [(u64, u64); 2] = [(2, V1_7_2_COINBASE_TAG_MICRO), (4, V1_7_4_COINBASE_TAG_MICRO)];
+    let producer_dir = tempfile::tempdir().unwrap();
+    let (producer, bundles) = producer_to(producer_dir.path(), 5);
+    let id = |height: u64| block_id(&producer.get_header_from_store(height).unwrap().unwrap());
+    let j_crossing = [(1, id(1)), (2, id(2))];
+    let r_crossing = [(3, id(3)), (4, id(4))];
+    let both: &'static [(u64, [u8; 32])] = Vec::leak([j_crossing, r_crossing].concat());
+    let _tags = test_tags::install(&TAGS);
+    for (pins, installed) in [
+        (Vec::leak(j_crossing.to_vec()) as &'static [_], &[2, 3][..]),
+        (Vec::leak(r_crossing.to_vec()) as &'static [_], &[][..]),
+        (both, &[2, 3, 4, 5][..]),
+    ] {
+        let _pins = test_pins::install(pins);
+        for target in [2, 3, 4, 5] {
+            let exports = tempfile::tempdir().unwrap();
+            let generation = crate::storage::export_snapshot_boundary_generation(
+                &producer.store,
+                exports.path(),
+                target,
+                None,
+            )
+            .unwrap();
+            let (result, consumer, _directory) =
+                install(&producer, &bundles, &generation, target, &SnapshotAnnexes::none());
+            if installed.contains(&target) {
+                assert!(result.is_ok(), "pins {pins:?}, boundary {target}: {result:?}");
+                assert_eq!((consumer.tip_height(), consumer.tip_hash()), (target, id(target)));
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(MdbxContextError::Consensus(ConsensusError::UnpinnedVersionCrossing {
+                            height
+                        })) if height == target
+                    ),
+                    "pins {pins:?}, boundary {target}: {result:?}"
+                );
+                assert_untouched(&consumer);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The durable journal
 // ---------------------------------------------------------------------------
