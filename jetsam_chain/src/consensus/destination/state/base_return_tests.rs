@@ -2861,3 +2861,17 @@ fn fixextcap_each_profiles_ceilings() {
     assert!(BASE_RETURN_BRIDGE_ROTATIONS.is_empty());
     assert!(outstanding_ceils_are_valid(BASE_RETURN_BRIDGE_OUTSTANDING_CEIL, BASE_RETURN_BRIDGE_ROTATIONS));
 }
+
+/// v1.7.4 (security review F2, 17/12): a public build refuses the fork-v174 rehearsal's second bridge — the flag, its
+/// address, its genesis id or its minter, each one alone — and an unfilled genesis id; it takes other values.
+#[test]
+fn v174_public_values_refuse_every_trace_of_the_fork_rehearsal() {
+    let public = L1BridgeParams { address: [0x11; 20], code_hash: [0x22; 32], withdrawals_slot: 9, genesis_id_slot: 13, genesis_id: [0x33; 32] };
+    let minter = [0x44; 20];
+    assert!(v174_values_are_public(false, &public, &minter), "G0's values (here made up, none of the fork's)");
+    assert!(!v174_values_are_public(true, &public, &minter), "the flag still true");
+    assert!(!v174_values_are_public(false, &L1BridgeParams { address: FORK_V174_BRIDGE_ADDRESS, ..public }, &minter), "fork address");
+    assert!(!v174_values_are_public(false, &L1BridgeParams { genesis_id: FORK_V174_GENESIS_ID, ..public }, &minter), "fork genesis id");
+    assert!(!v174_values_are_public(false, &public, &FORK_V174_SNAPSHOT_MINTER), "fork minter");
+    assert!(!v174_values_are_public(false, &L1BridgeParams { genesis_id: [0; 32], ..public }, &minter), "genesis id not filled");
+}

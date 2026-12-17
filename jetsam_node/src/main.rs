@@ -3162,6 +3162,45 @@ fn run_bench(seconds: u64, cpu_threads: Option<usize>) {
         "{}",
         v1_7_4_arming_line(jetsam_chain::consensus::params::V1_7_4_ACTIVATION_HEIGHT)
     );
+    #[cfg(not(feature = "testnet"))]
+    {
+        use jetsam_chain::consensus::destination::state as st;
+        println!(
+            "{}",
+            v1_7_4_bridge_line(&st::BASE_RETURN_BRIDGE_V174, &st::BASE_RETURN_V174_SNAPSHOT_MINTER)
+        );
+    }
+}
+
+// v1.7.4 (security review F2, 17/12): the public node binary does not compile with the second bridge's values still
+// the fork-v174 rehearsal's (the flag, its address, genesis id or minter). Development and rehearsal builds: the
+// feature `v174-fork-values`. (Here and not in jetsam_chain: that crate is also built for the host as a build
+// dependency, without the node's features.)
+#[cfg(not(any(feature = "testnet", feature = "v174-fork-values")))]
+const _: () = {
+    use jetsam_chain::consensus::destination::state as st;
+    assert!(
+        st::v174_values_are_public(st::BASE_RETURN_V174_IS_REHEARSAL, &st::BASE_RETURN_BRIDGE_V174, &st::BASE_RETURN_V174_SNAPSHOT_MINTER),
+        "v1.7.4 (F2): the second bridge's values are still the fork-v174 rehearsal's: a public node refuses them (fill G0's \
+         address, code hash, genesis id and minter, set BASE_RETURN_V174_IS_REHEARSAL = false; a development or rehearsal \
+         build passes --features v174-fork-values)"
+    );
+};
+
+/// v1.7.4 (security review F2): the second bridge the binary reads from R on, as `--bench` reports it; the
+/// release's `gate_v174_bridge` refuses the fork-v174 rehearsal's values and compares the rest with G0's record.
+#[cfg_attr(feature = "testnet", allow(dead_code))]
+fn v1_7_4_bridge_line(
+    bridge: &jetsam_chain::consensus::destination::l1_read::L1BridgeParams,
+    minter: &[u8; 20],
+) -> String {
+    format!(
+        "The v1.7.4 bridge: 0x{} code 0x{} genesis 0x{} minter 0x{}",
+        hex::encode(bridge.address),
+        hex::encode(bridge.code_hash),
+        hex::encode(bridge.genesis_id),
+        hex::encode(minter)
+    )
 }
 
 /// What `--bench` says of the walked figure. Release checks read its first
@@ -3296,7 +3335,23 @@ mod bench_v1_7_2_line_tests {
 
 #[cfg(test)]
 mod bench_v1_7_4_line_tests {
-    use super::v1_7_4_arming_line;
+    use super::{v1_7_4_arming_line, v1_7_4_bridge_line};
+
+    /// F2: the second bridge as the release gate reads it back, every value in full hex.
+    #[test]
+    fn the_bench_names_the_v1_7_4_bridge_in_full() {
+        let b = jetsam_chain::consensus::destination::l1_read::L1BridgeParams {
+            address: [0x11; 20],
+            code_hash: [0x22; 32],
+            withdrawals_slot: 9,
+            genesis_id_slot: 13,
+            genesis_id: [0x33; 32],
+        };
+        assert_eq!(
+            v1_7_4_bridge_line(&b, &[0x44; 20]),
+            format!("The v1.7.4 bridge: 0x{} code 0x{} genesis 0x{} minter 0x{}", "11".repeat(20), "22".repeat(32), "33".repeat(32), "44".repeat(20))
+        );
+    }
 
     /// The same read-back for the v1.7.4 clock (R): the release checks the
     /// height the binary reports (`gate_arming_v174`), not the tree it is

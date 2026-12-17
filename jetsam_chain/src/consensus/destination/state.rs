@@ -515,7 +515,10 @@ pub const BASE_RETURN_BRIDGE3: L1BridgeParams = L1BridgeParams {
 /// v1.7.4 (N1): whether [`BASE_RETURN_BRIDGE_V174`] and [`BASE_RETURN_V174_SNAPSHOT_MINTER`] are still the
 /// REHEARSAL's (E1, contracts profile `fork-v174`, TEST signers, record `bridge_deployment_fork_v174.json` of
 /// contracts 79111a5) and not the public network's own deployment (G0, profile `mainnet-v174`). A release refuses
-/// to be cut unless this line reads exactly `= false;` (`scripts/build_release.sh`, checked before any build):
+/// to be cut unless this line reads exactly `= false;` (`scripts/build_release.sh`, checked before any build) and,
+/// since the security review's F2 (17/12), the public node binary does not even compile with it true or with any
+/// fork-v174 value ([`v174_values_are_public`], asserted in `jetsam_node`; development and rehearsal builds of the node:
+/// `--features v174-fork-values`):
 /// replace the three values after G0, set it to false, then rebuild.
 pub const BASE_RETURN_V174_IS_REHEARSAL: bool = true;
 
@@ -538,6 +541,33 @@ pub const BASE_RETURN_BRIDGE_V174: L1BridgeParams = L1BridgeParams {
 /// `snapshotter()`): N_G is read there ([`SNAPSHOT_BURN_INDEX_SLOT`]).
 #[cfg(not(feature = "testnet"))]
 pub const BASE_RETURN_V174_SNAPSHOT_MINTER: [u8; 20] = [0x89, 0x7b, 0x03, 0x4b, 0xfd, 0xf0, 0x70, 0xd8, 0x45, 0xbd, 0xdf, 0x10, 0x87, 0xc3, 0x0b, 0xff, 0x92, 0xc8, 0xc8, 0x32];
+
+/// v1.7.4 (security review F2, 17/12): the fork-v174 rehearsal's second bridge (E1, local EVM only): its address,
+/// genesis id and snapshot minter. A public build never carries any of them ([`v174_values_are_public`]).
+pub const FORK_V174_BRIDGE_ADDRESS: [u8; 20] = [0xeb, 0x59, 0x83, 0x19, 0x13, 0x44, 0x44, 0xf0, 0x70, 0x0e, 0xdf, 0x33, 0x14, 0xdb, 0x10, 0xd0, 0x68, 0x13, 0xd8, 0xd8];
+pub const FORK_V174_GENESIS_ID: [u8; 32] = [0x39, 0x37, 0xa5, 0xfe, 0x46, 0xfa, 0x03, 0x2d, 0xa6, 0x01, 0xb3, 0xb8, 0x0f, 0x96, 0x98, 0x16, 0x78, 0x82, 0x9b, 0xb0, 0xb7, 0xbf, 0x4a, 0x20, 0xfe, 0x46, 0x24, 0x59, 0x3e, 0x01, 0xb5, 0x36];
+pub const FORK_V174_SNAPSHOT_MINTER: [u8; 20] = [0x89, 0x7b, 0x03, 0x4b, 0xfd, 0xf0, 0x70, 0xd8, 0x45, 0xbd, 0xdf, 0x10, 0x87, 0xc3, 0x0b, 0xff, 0x92, 0xc8, 0xc8, 0x32];
+
+/// v1.7.4 (F2): whether the second bridge's values may ship in a public build: the rehearsal flag false and none of
+/// the fork-v174 address, genesis id or minter (a zero genesis id neither: G0's is filled in).
+pub const fn v174_values_are_public(is_rehearsal: bool, bridge: &L1BridgeParams, minter: &[u8; 20]) -> bool {
+    const fn same<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+        let mut i = 0;
+        while i < N {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    !is_rehearsal
+        && !same(&bridge.address, &FORK_V174_BRIDGE_ADDRESS)
+        && !same(&bridge.genesis_id, &FORK_V174_GENESIS_ID)
+        && !same(&bridge.genesis_id, &[0u8; 32])
+        && !same(minter, &FORK_V174_SNAPSHOT_MINTER)
+}
+
 
 /// The bridges the return over Base reads after its first, each from its
 /// height on (BRIDGE2). The public network: its second bridge from R on
@@ -2360,6 +2390,9 @@ pub enum DestinationBlockError {
     /// v1.7.4: a fast release under the bridge before the one in force of an `n` at or above N_G, the
     /// snapshot's `snapshotBurnIndex`: its burner holds the new wJTM of the snapshot already.
     AtOrAboveTheSnapshot { n: u64, snapshot: u64 },
+    /// v1.7.4 (security review F1, 17/12): a fast release under the bridge before the one in force while N_G is
+    /// still 0 (no snapshot taken): refused until the snapshot, whatever the old bridge's pause (it ends by itself).
+    BeforeTheSnapshot { n: u64 },
     /// v1.7.4: the snapshot minter's account or slot is not proven under the Base state root.
     SnapshotMinter(L1ReadError),
     /// v1.7.2 R: a `BaseGameCode` object below v1.7.2's height.
@@ -2390,9 +2423,6 @@ impl DestinationBlockError {
     pub fn condemns_block(&self) -> bool {
         match self {
             Self::Vault(error) => error.condemns_block(),
-    /// v1.7.4 (security review F1, 17/12): a fast release under the bridge before the one in force while N_G is
-    /// still 0 (no snapshot taken): refused until the snapshot, whatever the old bridge's pause (it ends by itself).
-    BeforeTheSnapshot { n: u64 },
             // The advances read the committed transactions and the branch.
             Self::Advance(error) => error.condemns_block(),
             _ => false,
@@ -3204,6 +3234,9 @@ fn check_previous_bridge_indices(
             return Err(DestinationBlockError::BeforeTheSnapshot { n: release.n });
         }
     }
+    if let Some(release) = releases.iter().find(|r| r.n >= snapshot) {
+        return Err(DestinationBlockError::AtOrAboveTheSnapshot { n: release.n, snapshot });
+    }
     Ok(())
 }
 
@@ -3234,9 +3267,6 @@ fn check_contradictions(
         .map_err(DestinationBlockError::BridgeAccount)?;
     let mut entries: Vec<ContradictionEntry> = Vec::with_capacity(contradictions.len());
     for (contradiction, marker) in contradictions.iter().zip(markers) {
-    if let Some(release) = releases.iter().find(|r| r.n >= snapshot) {
-        return Err(DestinationBlockError::AtOrAboveTheSnapshot { n: release.n, snapshot });
-    }
         let n = contradiction.n;
         let record = lane
             .records

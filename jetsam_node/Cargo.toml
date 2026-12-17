@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# v1.7.4 DEVELOPMENT AND REHEARSAL BUILDS ONLY (security review F2, 17/12): let the node compile while the second
+# bridge's values are still the fork-v174 rehearsal's (E1). Without it the node binary refuses them at compile time.
+# Never in a release build.
+v174-fork-values = []
 # Test-chain identity (JTMT, tj1… addresses, its own genesis, ports and data
 # directory). Orthogonal to the fork: a testnet build can carry the v1.2 fork
 # dormant or armed, exactly like a mainnet build.
