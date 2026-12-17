@@ -302,18 +302,38 @@ fn gate_r_slows_the_measured_pace_by_30_percent() {
     // R 1 000 blocks ahead: 180 000 s at 180 s, 257 142 s at 30 % slower
     let r = tip + 1_000;
     let slowed = now + 1_000 * 180 * 10 / 7;
-    let g0_ok = slowed - SNAPSHOT_DEADLINE_SECS + 1; // limit = G0 + 95 h 50 just above the slowed ETA
+    let g0_ok = slowed - R_DEADLINE_SECS + 1; // limit = G0 + 90 h just above the slowed ETA
     assert!(gate_r(&recent, r, g0_ok).green(), "{}", gate_r(&recent, r, g0_ok).report());
-    let g0_red = slowed - SNAPSHOT_DEADLINE_SECS;
+    let g0_red = slowed - R_DEADLINE_SECS;
     let red = gate_r(&recent, r, g0_red);
     assert!(!red.green(), "the ETA at the limit is RED");
-    assert!(red.red[0].contains("G0 + 95 h 50"), "{}", red.red[0]);
+    assert!(red.red[0].contains("G0 + 90 h"), "{}", red.red[0]);
     // at the measured pace (not slowed) this G0 would pass: the 30 % matters
-    assert!(now + 1_000 * 180 < g0_red + SNAPSHOT_DEADLINE_SECS);
+    assert!(now + 1_000 * 180 < g0_red + R_DEADLINE_SECS);
     // the old limit (G0 + 120 h) would have passed it: the deadline is the pause's
     assert!(slowed < g0_red + 120 * 3600);
     assert!(!gate_r(&recent, tip, g0_ok).green(), "R passed: G0 must come before R");
     assert!(!gate_r(&[], r, g0_ok).green());
+}
+
+/// F1 (security review, 17/12): R by G0 + 90 h (the lead's margin, V174_PLAN Q8.5 (e)): the snapshot after R needs
+/// the co-signers (from R on) and the old bridge still paused (G0 + 96 h at most): 6 h left for G. An R expected one
+/// block past G0 + 90 h is RED even though G0 + 95 h 50 would take it; just below is green.
+#[test]
+fn gate_r_wants_r_by_g0_plus_90_hours() {
+    assert_eq!(R_DEADLINE_SECS, 90 * 3600);
+    let recent: Vec<(u64, u64)> = (0..=480).map(|i| (70_000 + i, 1_000_000 + 180 * i)).collect();
+    let (tip, now) = (70_480, 1_086_400);
+    let r = tip + 1_000;
+    let slowed = now + 1_000 * 180 * 10 / 7;
+    let block = 180 * 10 / 7;
+    let g0_red = slowed - block - R_DEADLINE_SECS; // R expected one (slowed) block past G0 + 90 h
+    let red = gate_r(&recent, r, g0_red);
+    assert!(!red.green(), "{}", red.report());
+    assert!(red.red[0].contains("G0 + 90 h"), "{}", red.red[0]);
+    assert!(slowed < g0_red + SNAPSHOT_DEADLINE_SECS, "the old limit (G0 + 95 h 50) would have taken it");
+    let g0_ok = slowed - R_DEADLINE_SECS + 1; // just below G0 + 90 h
+    assert!(gate_r(&recent, r, g0_ok).green(), "{}", gate_r(&recent, r, g0_ok).report());
 }
 
 /// The lead's rule (15/12): the old wJTM's supply is exactly the real deposits minted less the burns; one wJTM more

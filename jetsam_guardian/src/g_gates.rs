@@ -14,7 +14,8 @@
 //! * B: no deposit in ]L_old ; H(G0 − 24 h)], read on at least two nodes (`getDepositBlock`) and in the archive; a
 //!   node's "no deposit" is believed only if it served every deposit block of the archive it should still hold.
 //! * R: the switch height R, at the chain's measured pace slowed by 30 %, comes after G0 (not reached yet) and before
-//!   G0 + 95 h 50 ([`SNAPSHOT_DEADLINE_SECS`]): the snapshot needs the old bridge paused, 2 x 48 h from G0 at most.
+//!   G0 + 90 h ([`R_DEADLINE_SECS`], security review F1): the snapshot (after R) needs the old bridge paused, 2 x 48 h
+//!   from G0 at most ([`SNAPSHOT_DEADLINE_SECS`] = G0 + 95 h 50), so R leaves it 6 h.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -383,10 +384,14 @@ pub fn height_at_time(headers: &[(u64, u64)], t: u64) -> Option<u64> {
 /// The snapshot's deadline after G0: the old bridge's two pauses of 48 h (its budget), less 10 minutes.
 pub const SNAPSHOT_DEADLINE_SECS: u64 = 95 * 3600 + 50 * 60;
 
+/// R's deadline after G0 (security review F1, the lead's decision 17/12): G0 + 90 h, so that the snapshot G (after
+/// R: the co-signers sign it from R on) has 6 h before the old bridge's pause is over (G0 + 96 h at most).
+pub const R_DEADLINE_SECS: u64 = 90 * 3600;
+
 /// Gate R (see the module): `recent` = (height, timestamp) of the chain's last blocks (480 or so, increasing), `g0`
 /// the planned G0 (unix seconds).
 pub fn gate_r(recent: &[(u64, u64)], r: u64, g0: u64) -> Gate {
-    let mut gate = Gate::named("R (the switch height comes after G0 and before G0 + 95 h 50 at a pace 30 % slower)");
+    let mut gate = Gate::named("R (the switch height comes after G0 and before G0 + 90 h at a pace 30 % slower)");
     let (Some(first), Some(last)) = (recent.first(), recent.last()) else {
         gate.red.push("no header read".into());
         return gate;
@@ -403,9 +408,9 @@ pub fn gate_r(recent: &[(u64, u64)], r: u64, g0: u64) -> Gate {
     let blocks = (last.0 - first.0) as u128;
     // (R − tip) blocks at the measured block time divided by 0.7 (a pace 30 % slower): × 10 / 7
     let eta = last.1 as u128 + (r - last.0) as u128 * span * 10 / (blocks * 7);
-    let limit = g0 as u128 + SNAPSHOT_DEADLINE_SECS as u128;
+    let limit = g0 as u128 + R_DEADLINE_SECS as u128;
     gate.notes.push(format!(
-        "measured {:.1} s a block over {} blocks; R = {r} expected at {} at that pace slowed by 30 %, limit G0 + 95 h 50 = {}",
+        "measured {:.1} s a block over {} blocks; R = {r} expected at {} at that pace slowed by 30 %, limit G0 + 90 h = {}",
         span as f64 / blocks as f64,
         blocks,
         eta,
@@ -413,7 +418,7 @@ pub fn gate_r(recent: &[(u64, u64)], r: u64, g0: u64) -> Gate {
     ));
     if eta >= limit {
         gate.red.push(format!(
-            "R is expected at {eta}, not before G0 + 95 h 50 = {limit}: the snapshot (after R) would come when the old bridge's pause is over"
+            "R is expected at {eta}, not before G0 + 90 h = {limit}: the snapshot (after R) would not have its 6 h before the old bridge's pause is over (G0 + 96 h)"
         ));
     }
     gate
