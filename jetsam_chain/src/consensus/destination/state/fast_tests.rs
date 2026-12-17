@@ -3149,6 +3149,180 @@ mod two_bridges {
     fn rules_without(l: &Lane) -> DestinationRules {
         rules(l, false)
     }
+
+    // ----- the first rotation in production: a chain of blocks across R, a reorg through R, a restart
+    // (lead's B1 reduced (a), 17/12)
+
+    /// The bridge a block at `h` reads (in force) and the one its fast lane may still read (the previous), as
+    /// addresses: the trace of the rotation.
+    fn chosen(rules: &DestinationRules, h: u64) -> ([u8; 20], Option<[u8; 20]>) {
+        let at = rules.effective_at(h);
+        (at.bridge.expect("a bridge").address, at.previous_fast_lane().map(|p| p.bridge.address))
+    }
+
+    fn plain(h: u64) -> Block {
+        block_at(h, Vec::new(), &[])
+    }
+
+    fn new_fast(l: &Lane, h: u64, n: u64) -> Block {
+        let r = release(n, ALICE, 5 * JTM);
+        let world = base_world_on(&second_bridge(), &r, PROPOSED, PROPOSED_TIMES);
+        fast_block(h, &r, ALICE, &l.c0, &world, &att(l, &world, &second_bridge()))
+    }
+
+    fn new_slow(l: &Lane, h: u64, n: u64) -> Block {
+        let r = release(n, ALICE, 5 * JTM);
+        base_release_block(h, &r, ALICE, &l.c0, &base_world_on(&second_bridge(), &r, VALID, TIMES))
+    }
+
+    fn old_slow(l: &Lane, h: u64, n: u64) -> Block {
+        let r = release(n, ALICE, 5 * JTM);
+        base_release_block(h, &r, ALICE, &l.c0, &base_world(&r, VALID, TIMES))
+    }
+
+    fn old_fast_before_r(l: &Lane, h: u64, n: u64) -> Block {
+        let r = release(n, ALICE, 5 * JTM);
+        let world = base_world(&r, PROPOSED, PROPOSED_TIMES);
+        fast_block(h, &r, ALICE, &l.c0, &world, &att(l, &world, &prototype_bridge()))
+    }
+
+    /// Apply `blocks` in order from `from` (each must be valid), with the trace of each block's bridges.
+    fn run(rules: &DestinationRules, l: &Lane, from: &DestinationState, blocks: &[Block]) -> (Vec<DestinationState>, Vec<DestinationEffect>) {
+        let (mut states, mut effects) = (vec![from.clone()], Vec::new());
+        for b in blocks {
+            let h = b.header.height;
+            let parent = states.last().expect("a parent");
+            let effect = check(rules, l, b, parent).unwrap_or_else(|e| panic!("block {h}: {e:?}"));
+            let (in_force, previous) = chosen(rules, h);
+            eprintln!(
+                "rotation trace: block {h} (R {R}) bridge in force {:02x}{:02x}.. previous fast lane {:?} releases {:?}",
+                in_force[0], in_force[1], previous.map(|p| format!("{:02x}{:02x}..", p[0], p[1])),
+                effect.vault.releases.iter().map(|(n, _, _)| *n).collect::<Vec<_>>()
+            );
+            states.push(applied(parent, &effect));
+            effects.push(effect);
+        }
+        (states, effects)
+    }
+
+    /// A chain of blocks from R − 3 to R + 3: the old bridge below R (slow and fast), at R its fast lane refused
+    /// while N_G = 0 (F1), then paid below N_G and refused at it, the new bridge's slow and fast lanes, the old
+    /// bridge's slow lane refused; each block's bridges traced.
+    #[test]
+    fn across_r_each_block_reads_the_bridge_of_its_height() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let (old, new) = (prototype_bridge().address, second_bridge().address);
+        assert_ne!(old, new);
+        for (h, want) in [(R - 3, (old, None)), (R - 1, (old, None)), (R, (new, Some(old))), (R + 3, (new, Some(old)))] {
+            assert_eq!(chosen(&rules, h), want, "block {h}");
+        }
+        let s0 = state_at(R - 3, known(&l.c0));
+        let (states, _) = run(&rules, &l, &s0, &[old_slow(&l, R - 2, 1), old_fast_before_r(&l, R - 1, 2)]);
+        let at_r_1 = states.last().unwrap().clone();
+        // at R: the old fast lane before the snapshot pays nothing (N_G = 0), at or above N_G nothing either
+        assert_eq!(check(&rules, &l, &old_fast(&l, R, 3, Some(0)), &at_r_1), Err(DestinationBlockError::BeforeTheSnapshot { n: 3 }));
+        assert_eq!(check(&rules, &l, &old_fast(&l, R, 9, Some(9)), &at_r_1), Err(DestinationBlockError::AtOrAboveTheSnapshot { n: 9, snapshot: 9 }));
+        // the old bridge's slow lane, and an n already paid, refused after R
+        assert_eq!(check(&rules, &l, &old_slow(&l, R, 4), &at_r_1), Err(DestinationBlockError::BelowTheBridgesFirstBurn { n: 4 }));
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R, 2, Some(9)), &at_r_1),
+            Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 2 }))
+        );
+        let (states, effects) = run(
+            &rules,
+            &l,
+            &at_r_1,
+            &[plain(R), old_fast(&l, R + 1, 3, Some(9)), new_slow(&l, R + 2, SECOND_FIRST_BURN), new_fast(&l, R + 3, SECOND_FIRST_BURN + 1)],
+        );
+        let tip = states.last().unwrap();
+        for n in [1, 2, 3, SECOND_FIRST_BURN, SECOND_FIRST_BURN + 1] {
+            assert!(tip.released.contains(n), "{n} paid");
+        }
+        assert!(!tip.released.contains(4) && !tip.released.contains(9));
+        assert_eq!(effects[1].vault.releases.iter().map(|r| r.0).collect::<Vec<_>>(), vec![3], "the old bridge's fast lane after R");
+    }
+
+    /// AJOUT 1: a chain through R, a reorg back to R − 2, the other branch replayed: the state and the bridges
+    /// are those of the other branch applied directly — nothing paid twice, no index lost.
+    #[test]
+    fn a_reorg_through_r_gives_the_state_of_the_other_branch_applied_directly() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let s0 = state_at(R - 3, known(&l.c0));
+        let below = [old_slow(&l, R - 2, 1)];
+        let branch_a = [old_fast_before_r(&l, R - 1, 2), plain(R), old_fast(&l, R + 1, 3, Some(9)), new_slow(&l, R + 2, SECOND_FIRST_BURN)];
+        // branch B: 2 is paid after R (under the snapshot), 3 never; the new bridge's fast lane
+        let branch_b = [plain(R - 1), old_fast(&l, R, 2, Some(5)), new_fast(&l, R + 1, SECOND_FIRST_BURN + 7), plain(R + 2), old_fast(&l, R + 3, 4, Some(5))];
+        let (base, _) = run(&rules, &l, &s0, &below);
+        let at_r_2 = base.last().unwrap().clone();
+        let (a, _) = run(&rules, &l, &at_r_2, &branch_a);
+        let back = a.last().unwrap().clone().truncate_above(R - 2).expect("undo deep enough").expect("above J");
+        assert_eq!(back, at_r_2, "back at R − 2: the state of R − 2");
+        let (replayed, effects_replayed) = run(&rules, &l, &back, &branch_b);
+        let (direct, effects_direct) = run(&rules, &l, &at_r_2, &branch_b);
+        assert_eq!(replayed.last(), direct.last(), "the reorged state is the direct one");
+        assert_eq!(effects_replayed, effects_direct);
+        let tip = replayed.last().unwrap();
+        for n in [1, 2, 4, SECOND_FIRST_BURN + 7] {
+            assert!(tip.released.contains(n), "{n} paid");
+        }
+        for n in [3, SECOND_FIRST_BURN] {
+            assert!(!tip.released.contains(n), "{n} of the abandoned branch unpaid");
+        }
+        // nothing twice: 1 (below the fork) and 2 (paid again on this branch) refused once more
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R + 4, 1, Some(5)), tip),
+            Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 1 }))
+        );
+        assert_eq!(
+            check(&rules, &l, &old_fast(&l, R + 4, 2, Some(5)), tip),
+            Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 2 }))
+        );
+        // 3 of the abandoned branch stays payable (below N_G = 5 on this branch): no index lost
+        assert!(check(&rules, &l, &old_fast(&l, R + 4, 3, Some(5)), tip).is_ok());
+        // and back again to the branch A: its state, exactly
+        let again = tip.clone().truncate_above(R - 2).unwrap().unwrap();
+        let (a_again, _) = run(&rules, &l, &again, &branch_a);
+        assert_eq!(a_again.last(), a.last());
+    }
+
+    /// AJOUT 2: the state persisted at R − 1 and at R + 1 (its canonical bytes), reloaded, gives the same verdicts
+    /// and the same state as without the restart.
+    #[test]
+    fn a_restart_at_r_minus_1_or_r_plus_1_changes_nothing() {
+        let l = lane();
+        let rules = rules(&l, true);
+        let s0 = state_at(R - 3, known(&l.c0));
+        let blocks = [
+            old_slow(&l, R - 2, 1),
+            old_fast_before_r(&l, R - 1, 2),
+            plain(R),
+            old_fast(&l, R + 1, 3, Some(9)),
+            new_slow(&l, R + 2, SECOND_FIRST_BURN),
+            new_fast(&l, R + 3, SECOND_FIRST_BURN + 1),
+        ];
+        let (continuous, effects) = run(&rules, &l, &s0, &blocks);
+        for stop in [R - 1, R + 1] {
+            let i = (stop - (R - 3)) as usize;
+            let bytes = continuous[i].encode();
+            let reloaded = DestinationState::decode(&bytes).expect("its own bytes");
+            assert_eq!(reloaded, continuous[i], "reloaded at {stop}");
+            let (after, effects_after) = run(&rules, &l, &reloaded, &blocks[i..]);
+            assert_eq!(effects_after, effects[i..], "the same verdicts after a restart at {stop}");
+            assert_eq!(after.last(), continuous.last(), "the same state after a restart at {stop}");
+            // the refusals too
+            let tip = after.last().unwrap();
+            assert_eq!(
+                check(&rules, &l, &old_fast(&l, R + 4, 3, Some(9)), tip),
+                Err(DestinationBlockError::Vault(VaultError::ReleaseAlreadyPaid { n: 3 }))
+            );
+            assert_eq!(
+                check(&rules, &l, &old_fast(&l, R + 4, 9, Some(9)), tip),
+                Err(DestinationBlockError::AtOrAboveTheSnapshot { n: 9, snapshot: 9 })
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
