@@ -1795,11 +1795,19 @@ fn run() -> anyhow::Result<()> {
                 ));
                 Some(listener)
             };
-            Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, old: None, scan: None, scan_complete: false, view: None, past_r: cosign::PastR {
+            let past_r = cosign::PastR {
                 r: cosign::switch_height(jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations, &jetsam_guardian::fill::parse20(&cfg.l1_bridge)?),
                 pins: jetsam_chain::consensus::params::V1_7_4_CROSSING_PINS,
                 r_tagged: None,
-            }, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
+            };
+            // I1: whether this co-signer checks its own node past R (its bridge is a rotation's with a snapshot minter)
+            log(&format!(
+                "COSIGN past R: switch_height {:?} for the bridge {}, R crossing pins {}",
+                past_r.r,
+                cfg.l1_bridge,
+                if past_r.pins.is_some() { "declared" } else { "not declared" }
+            ));
+            Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, old: None, scan: None, scan_complete: false, view: None, past_r, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
         }
     };
     let mut r = Relay {
