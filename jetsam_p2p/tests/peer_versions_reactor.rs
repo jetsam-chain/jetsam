@@ -211,7 +211,10 @@ async fn a_known_network_height_drops_no_peer_while_v1_7_2_is_dormant() {
     verified_entry(&node, outdated_peer).await;
 
     node.cmd_tx
-        .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height: u64::MAX })
+        .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown {
+            height: u64::MAX,
+            local_tip: u64::MAX,
+        })
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -219,16 +222,12 @@ async fn a_known_network_height_drops_no_peer_while_v1_7_2_is_dormant() {
     assert_eq!(P2PNetwork::peer_count_via(&node.cmd_tx).await, Some(1));
 }
 
-/// v1.7.2 armed (the public network's): an outdated peer a fresh node
-/// admitted is kept while the network is known below J − 1, and dropped the
-/// moment the reactor learns the network reached J − 1 (dormant: the test
-/// above).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_known_network_height_of_j_minus_one_drops_an_outdated_peer_once_v1_7_2_is_armed() {
-    let Some(j) = jetsam_chain::consensus::params::V1_7_2_ACTIVATION_HEIGHT else {
-        return;
-    };
-    let (outdated_peer, port) = spawn_hostile_peer("jetsam/1.7.1 (v1.6=5760)".into()).await;
+/// A fresh node admitted a peer announcing `agent`; `reports` (the network
+/// height and this node's tip, as the node sends them) are then handed to its
+/// reactor one after the other. Whether the peer is still connected after the
+/// last.
+async fn kept_after(agent: &str, reports: &[(u64, u64)]) -> bool {
+    let (outdated_peer, port) = spawn_hostile_peer(agent.into()).await;
     let node_dir = tempfile::tempdir().unwrap();
     let node = start(node_dir.path(), free_port()).await;
     let mut events = node.subscribe();
@@ -237,18 +236,13 @@ async fn a_known_network_height_of_j_minus_one_drops_an_outdated_peer_once_v1_7_
     connected_peer(&mut events, Some(outdated_peer)).await;
     verified_entry(&node, outdated_peer).await;
 
-    node.cmd_tx
-        .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height: j - 2 })
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(verified_entry(&node, outdated_peer).await.connected);
-
-    node.cmd_tx
-        .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height: j - 1 })
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(60), async {
+    for &(height, local_tip) in reports {
+        node.cmd_tx
+            .send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height, local_tip })
+            .await
+            .unwrap();
+    }
+    let dropped = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let observed = P2PNetwork::peer_versions_via(&node.cmd_tx)
                 .await
@@ -263,7 +257,38 @@ async fn a_known_network_height_of_j_minus_one_drops_an_outdated_peer_once_v1_7_
         }
     })
     .await
-    .expect("the outdated peer is dropped once the network reached J - 1");
+    .is_ok();
+    !dropped
+}
+
+/// v1.7.2 and v1.7.4 armed (the public network's): an outdated peer a fresh
+/// node admitted is kept while the network is known at the gate − 1 — a
+/// block valid under both rules, which that very peer may be the only one
+/// holding (rehearsal 17/12: the 1.7.3 miner that alone mined R − 1, closed
+/// at "known_height=127", R = 128) — and dropped the moment this node's own
+/// tip reaches the gate − 1 (its next block is the gate's), or the network is
+/// known to hold the gate height (dormant: the test above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outdated_peer_is_dropped_once_the_local_tip_reaches_the_gate_not_when_the_network_shows_its_last_block(
+) {
+    use jetsam_chain::consensus::params::{V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT};
+    let (Some(j), Some(r)) = (V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT) else {
+        return;
+    };
+    for (gate, agent) in [
+        (j, "jetsam/1.7.1 (v1.6=5760)"),
+        (r, "jetsam/1.7.3 (v1.6=5760, v1.7=61440)"),
+    ] {
+        assert!(
+            kept_after(agent, &[(gate - 2, gate - 2), (gate - 1, gate - 2)]).await,
+            "{gate}"
+        );
+        assert!(
+            !kept_after(agent, &[(gate - 1, gate - 2), (gate - 1, gate - 1)]).await,
+            "{gate}"
+        );
+        assert!(!kept_after(agent, &[(gate, 0)]).await, "{gate}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

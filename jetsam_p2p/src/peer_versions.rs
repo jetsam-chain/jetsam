@@ -8,15 +8,18 @@
 //! profile: announcing it changes neither the wire version nor any protocol.
 //! It is whatever the remote chooses to send. Below the v1.7.2 height it is
 //! informative only: nothing in admission, synchronization, peer selection or
-//! consensus reads it. From the v1.7.2 height on (h + 1 ≥ J, h the local tip
-//! or the higher height the node knows the network reached), one gate reads
-//! it: a peer announcing a release older than 1.7.2 is disconnected
-//! ([`refuses_outdated_peer`]) and its headers and manifests from J − 1 on
-//! are not taken; from the v1.7.4 height R on, the same for a release older
-//! than 1.7.4 ([`release_gates`]). That gate is a courtesy, not a
-//! defence — a peer can lie — the defence is the consensus coinbase tag. It
-//! is bounded when it arrives (length and characters), and the table that
-//! keeps it is bounded in peers.
+//! consensus reads it. From the v1.7.2 height J on, one gate reads it, on two
+//! sides. The data: no header, announcement or manifest of a block at J or
+//! above is taken from a peer announcing a release older than 1.7.2
+//! ([`refuses_block_from_with`]); a block below J is valid under both rules
+//! and is taken from any peer, whatever the heights known. The connection:
+//! such a peer is disconnected once this node's tip h reaches J − 1 (h + 1 ≥
+//! J), or once the network is known to hold J ([`refuses_outdated_peer`],
+//! `ObservedPeerVersions::gate_height`). From the v1.7.4 height R on, the same
+//! for a release older than 1.7.4 ([`release_gates`]). That gate is a
+//! courtesy, not a defence — a peer can lie — the defence is the consensus
+//! coinbase tag. It is bounded when it arrives (length and characters), and
+//! the table that keeps it is bounded in peers.
 
 use std::collections::HashMap;
 
@@ -136,8 +139,17 @@ pub fn refuses_outdated_peer_with(
     agent_version: &str,
     local_tip_height: u64,
 ) -> bool {
-    let next = local_tip_height.saturating_add(1);
-    let Some(min) = gates.iter().filter(|(from, _)| next >= *from).map(|(_, release)| *release).max() else {
+    refuses_block_from_with(gates, agent_version, local_tip_height.saturating_add(1))
+}
+
+/// Whether a block at `height` (its header, an announcement of it, a
+/// manifest it ends) is refused from a peer announcing `agent_version` under
+/// the given gates: the newest gate `height` reached names the oldest release
+/// whose blocks are taken there. A block below every gate (up to J − 1 and
+/// R − 1) is valid under both rules and is taken from any peer: an outdated
+/// miner may be the only one holding it.
+pub fn refuses_block_from_with(gates: &[(u64, Release)], agent_version: &str, height: u64) -> bool {
+    let Some(min) = gates.iter().filter(|(from, _)| height >= *from).map(|(_, release)| *release).max() else {
         return false;
     };
     announced_release(agent_version).is_none_or(|release| release < min)
@@ -194,10 +206,17 @@ impl ObservedPeerVersions {
         self.network_height = self.network_height.max(height);
     }
 
-    /// The height the v1.7.2 gate reads: the local tip, or the height the
-    /// network is known to have reached when higher (a fresh node is at 0).
+    /// The tip the connection gate reads: the local tip, or the parent of the
+    /// highest block the network is known to hold when higher (a fresh node
+    /// is at 0). A block known at J − 1 (R − 1) is not enough: valid under
+    /// both rules, it may be held by an outdated peer alone, which this node
+    /// keeps until its own tip reaches it (private rehearsal 17/12: closed at
+    /// "known_height=127", R = 128, the node stalled at 126 for good). A
+    /// block known at J (R) or past it is: only a peer this gate keeps can
+    /// show it, what an outdated one serves there being refused
+    /// ([`Self::refuses_data_from_with`]).
     pub(crate) fn gate_height(&self, local_tip: u64) -> u64 {
-        local_tip.max(self.network_height)
+        local_tip.max(self.network_height.saturating_sub(1))
     }
 
     /// The connected peers [`refuses_outdated_peer_with`] refuses at the
@@ -217,21 +236,25 @@ impl ObservedPeerVersions {
             .collect()
     }
 
-    /// Whether a header or manifest answer from `peer` reaching
-    /// `claimed_height` is refused: an outdated peer's chain past J − 1 is
-    /// not one this node can follow, nor is anything it serves once the
-    /// network is known past J − 1.
+    /// Whether a header, an announcement or a manifest from `peer` of a block
+    /// at `height` is refused: an outdated peer's chain from J (R) on is not
+    /// one this node can follow ([`refuses_block_from_with`]). Below that, a
+    /// block is valid under both rules and is taken from it whatever this
+    /// node's tip or the height the network reached: it may be the only
+    /// source of J − 1 (R − 1), and its data past it never reaches the node,
+    /// so it can neither select a tip there nor raise the network height
+    /// this gate reads.
     pub(crate) fn refuses_data_from_with(
         &self,
         gates: &[(u64, Release)],
         peer: &PeerId,
-        claimed_height: u64,
+        height: u64,
     ) -> bool {
         let agent = self
             .entries
             .get(peer)
             .map_or(UNKNOWN_AGENT_VERSION, |entry| entry.agent_version.as_str());
-        refuses_outdated_peer_with(gates, agent, self.gate_height(claimed_height))
+        refuses_block_from_with(gates, agent, height)
     }
 
     /// Record `peer`'s announcement, received at `now_unix` on a live
@@ -400,9 +423,11 @@ mod tests {
         }
     }
 
-    /// A fresh node (tip 0) that knows the network reached J − 1 refuses an
-    /// outdated peer at Identify, drops the one it kept while it was low and
-    /// takes no data from it; nothing changes below J − 1; dormant without J.
+    /// A fresh node (tip 0) that knows the network holds J refuses an
+    /// outdated peer at Identify and drops the one it kept while it was low;
+    /// a network known only at J − 1 changes nothing (that block is valid
+    /// under both rules, and the outdated peer may be the one holding it);
+    /// below J its data is taken, from J on none; dormant without J.
     #[test]
     fn the_gate_reads_the_height_the_network_reached_not_only_the_local_tip() {
         const J: u64 = 1_000;
@@ -415,29 +440,112 @@ mod tests {
         table.observe(gone, OUTDATED, 1);
         table.disconnected(gone, 2, true);
 
-        for known in [0, J - 2] {
+        for known in [0, J - 2, J - 1] {
             table.note_network_height(known);
             assert!(!refuses_outdated_peer_with(&g172(J), OUTDATED, table.gate_height(0)));
             assert!(table.outdated_connected_with(&g172(J), 0).is_empty(), "{known}");
-            assert!(!table.refuses_data_from_with(&g172(J), &outdated, J - 2));
+            assert!(!table.refuses_data_from_with(&g172(J), &outdated, J - 1));
         }
-        // An outdated peer's own answer at J − 1 or above is not taken.
-        assert!(table.refuses_data_from_with(&g172(J), &outdated, J - 1));
+        // An outdated peer's own answer at J or above is not taken.
+        assert!(table.refuses_data_from_with(&g172(J), &outdated, J));
         assert!(!table.refuses_data_from_with(&g172(J), &current, J + 50));
 
-        table.note_network_height(J - 1);
+        table.note_network_height(J);
         table.note_network_height(3); // never lowered
         assert_eq!(table.gate_height(0), J - 1);
         assert!(refuses_outdated_peer_with(&g172(J), OUTDATED, table.gate_height(0)));
         assert!(!refuses_outdated_peer_with(&g172(J), CURRENT, table.gate_height(0)));
         assert_eq!(table.outdated_connected_with(&g172(J), 0), vec![outdated]);
-        assert!(table.refuses_data_from_with(&g172(J), &outdated, 0));
-        assert!(table.refuses_data_from_with(&g172(J), &PeerId::random(), 0));
+        // Below J its data is still taken, whatever the network reached.
+        assert!(!table.refuses_data_from_with(&g172(J), &outdated, 0));
+        assert!(!table.refuses_data_from_with(&g172(J), &PeerId::random(), J - 1));
+        assert!(table.refuses_data_from_with(&g172(J), &PeerId::random(), J));
         assert!(!table.refuses_data_from_with(&g172(J), &current, 0));
 
         table.note_network_height(u64::MAX);
         assert!(table.outdated_connected_with(&[], u64::MAX).is_empty());
         assert!(!table.refuses_data_from_with(&[], &outdated, u64::MAX));
+    }
+
+    /// v1.7.4 liveness (private rehearsal 17/12, R = 128): a 1.7.3 miner
+    /// alone mined R − 1. The 1.7.4 nodes, still at R − 2, learned its header
+    /// and closed it at once ("known_height=127"): nobody left served that
+    /// body, and they stalled at 126 while the 1.7.3 branch went on.
+    ///
+    /// A block up to J − 1 (R − 1) is valid under both rules: it is taken from
+    /// any peer, an outdated one included, whatever the local tip or the height
+    /// the network is known to have reached. From J (R) on, nothing an outdated
+    /// peer serves is taken.
+    #[test]
+    fn a_block_below_the_gate_is_taken_from_any_peer_and_none_past_it_from_an_outdated_one() {
+        const J: u64 = 1_000;
+        const R: u64 = 5_000;
+        let gates = release_gates_with(Some(J), Some(R));
+        let mut table = ObservedPeerVersions::default();
+        let (v1_7_3, v1_7_1, v1_7_4, unknown) =
+            (PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
+        table.observe(v1_7_3, OUTDATED_1_7_3, 1);
+        table.observe(v1_7_1, OUTDATED_1_7_1, 1);
+        table.observe(v1_7_4, CURRENT_1_7_4, 1);
+        for known in [0, J - 1, J, R - 2, R - 1, R, R + 50, u64::MAX] {
+            table.note_network_height(known);
+            // The last block each one's release builds under the newest rule.
+            for (peer, last) in [(v1_7_3, R - 1), (v1_7_1, J - 1), (unknown, J - 1)] {
+                assert!(!table.refuses_data_from_with(&gates, &peer, 0), "{known}");
+                assert!(!table.refuses_data_from_with(&gates, &peer, last), "{known}");
+                assert!(table.refuses_data_from_with(&gates, &peer, last + 1), "{known}");
+                assert!(table.refuses_data_from_with(&gates, &peer, u64::MAX), "{known}");
+            }
+            assert!(!table.refuses_data_from_with(&gates, &v1_7_3, J), "{known}");
+            assert!(!table.refuses_data_from_with(&gates, &v1_7_4, u64::MAX), "{known}");
+        }
+    }
+
+    /// The connection gate (Identify, and each height the node reports): an
+    /// outdated peer is dropped once this node's own tip reaches J − 1
+    /// (R − 1), its next block being J (R), or once the network is known to
+    /// hold J (R) — a height only a peer the gate keeps can show, the data an
+    /// outdated one serves past the gate being refused. A network known only
+    /// at the gate − 1 keeps it: the rehearsal's (a) and (b), an outdated
+    /// miner holding R − 1 (and racing past it) before this node does; (c), a
+    /// fresh node syncing below it.
+    #[test]
+    fn an_outdated_peer_is_dropped_when_the_local_tip_reaches_the_gate_not_when_the_network_shows_its_last_block() {
+        const J: u64 = 1_000;
+        const R: u64 = 5_000;
+        let gates = release_gates_with(Some(J), Some(R));
+        for (gate, outdated_agent) in [(J, OUTDATED_1_7_1), (R, OUTDATED_1_7_3)] {
+            let mut table = ObservedPeerVersions::default();
+            let (outdated, current) = (PeerId::random(), PeerId::random());
+            table.observe(outdated, outdated_agent, 1);
+            table.observe(current, CURRENT_1_7_4, 1);
+
+            // What it races past the gate is not taken, so the network height
+            // the node reports through it stops at the gate − 1.
+            assert!(table.refuses_data_from_with(&gates, &outdated, gate));
+            assert!(table.refuses_data_from_with(&gates, &outdated, gate + 1));
+            table.note_network_height(gate - 1);
+            for local_tip in [0, gate - 2] {
+                assert_eq!(table.gate_height(local_tip), gate - 2, "{gate}");
+                assert!(table.outdated_connected_with(&gates, local_tip).is_empty(), "{gate}");
+                // Identify admits it again, and its last block is taken.
+                assert!(!refuses_outdated_peer_with(&gates, outdated_agent, table.gate_height(local_tip)));
+                assert!(!table.refuses_data_from_with(&gates, &outdated, gate - 1));
+            }
+            // This node's own tip at the gate − 1: dropped, at Identify too,
+            // with the unchanged reason.
+            assert_eq!(table.outdated_connected_with(&gates, gate - 1), vec![outdated], "{gate}");
+            assert!(refuses_outdated_peer_with(&gates, outdated_agent, table.gate_height(gate - 1)));
+            assert!(!refuses_outdated_peer_with(&gates, CURRENT_1_7_4, table.gate_height(gate - 1)));
+
+            // A lagging node: the network known to hold the gate height (from
+            // a peer this gate keeps) drops it at any local tip.
+            table.note_network_height(gate);
+            assert_eq!(table.gate_height(0), gate - 1);
+            assert_eq!(table.outdated_connected_with(&gates, 0), vec![outdated], "{gate}");
+            assert!(refuses_outdated_peer_with(&gates, outdated_agent, table.gate_height(0)));
+            assert!(!table.refuses_data_from_with(&gates, &outdated, gate - 1));
+        }
     }
 
     #[test]
@@ -504,8 +612,9 @@ mod tests {
 
     /// The reactor writes a peer's announcement into the two stores and reads
     /// it only through the v1.7.2 gate (at Identify, when the node reports a
-    /// network height, on a header or manifest answer): no dial or ranking
-    /// path can depend on it.
+    /// network height, on every way a header reaches the node: a header or
+    /// manifest answer, a gossiped or a directly pushed announcement): no dial
+    /// or ranking path can depend on it.
     #[test]
     fn the_reactor_only_records_announced_versions() {
         let reactor = include_str!("network.rs");
@@ -523,6 +632,12 @@ mod tests {
                 "successful_peer_cache.note_agent_version(peer_id, &info.agent_version);",
             ]
         );
+        const GOSSIP: &str = "observed_peer_versions.refuses_data_from_with(&gates, peer, height)";
+        const RECORDS: &str =
+            "!observed_peer_versions.refuses_data_from_with(&gates, &peer, record.header.height)";
+        const BOUNDARY: &str =
+            "!observed_peer_versions.refuses_data_from_with(&gates, &peer, boundary.height)";
+        const ANSWER: &str = "let outdated = observed_peer_versions.refuses_data_from_with(";
         for line in reactor
             .lines()
             .filter(|line| line.contains("observed_peer_versions."))
@@ -534,35 +649,46 @@ mod tests {
                     || line.starts_with("observed_peer_versions.snapshot(")
                     || line == "let known_height = observed_peer_versions.gate_height(local_tip);"
                     || line == "observed_peer_versions.note_network_height(height);"
-                    || line == "for peer in observed_peer_versions.outdated_connected_with(&gates, 0) {"
-                    || line.starts_with("let outdated = observed_peer_versions.refuses_data_from_with("),
+                    || line == "for peer in observed_peer_versions.outdated_connected_with(&gates, local_tip) {"
+                    || [GOSSIP, RECORDS, BOUNDARY].contains(&line)
+                    || line.starts_with(ANSWER),
                 "unexpected use of the version table: {line}"
             );
         }
-        // Every gate is wired: Identify, the reported height, both answers.
+        // Every gate is wired: Identify, the reported height and this node's
+        // own tip, the gossiped and the pushed announcements, both answers;
+        // a header answer is cut at the gate, not refused whole.
         for wired in [
             "let known_height = observed_peer_versions.gate_height(local_tip);",
             "observed_peer_versions.note_network_height(height);",
-            "for peer in observed_peer_versions.outdated_connected_with(&gates, 0) {",
+            "for peer in observed_peer_versions.outdated_connected_with(&gates, local_tip) {",
+            "NetworkCommand::NetworkHeightKnown { height, local_tip } => {",
+            GOSSIP,
+            RECORDS,
+            BOUNDARY,
+            "records.truncate(kept);",
         ] {
-            assert!(reactor.contains(wired), "{wired}");
+            assert_eq!(reactor.matches(wired).count(), 1, "{wired}");
         }
         assert_eq!(
-            reactor
-                .matches("let outdated = observed_peer_versions.refuses_data_from_with(")
-                .count(),
+            reactor.matches(ANSWER).count(),
             2,
-            "the header and the manifest answers are gated"
+            "the pushed announcement and the manifest answer are gated"
         );
-        // v1.7.4: the reported height and both answers read this binary's
-        // gates (1.7.2 from J, 1.7.4 from R), never a hand-picked set.
-        assert_eq!(reactor.matches("crate::peer_versions::release_gates()").count(), 3);
+        // v1.7.4: the reported height, both announcements and both answers
+        // read this binary's gates (1.7.2 from J, 1.7.4 from R), never a
+        // hand-picked set.
+        assert_eq!(reactor.matches("crate::peer_versions::release_gates()").count(), 5);
         assert!(!reactor.contains("release_gates_with("));
     }
 
     fn g172(j: u64) -> Vec<(u64, Release)> {
         vec![(j, MIN_RELEASE_FROM_V1_7_2)]
     }
+
+    const OUTDATED_1_7_1: &str = "jetsam/1.7.1 (v1.6=5760, v1.7=61440)";
+    const OUTDATED_1_7_3: &str = "jetsam/1.7.3 (v1.6=5760, v1.7=61440)";
+    const CURRENT_1_7_4: &str = "jetsam/1.7.4 (v1.6=5760, v1.7=61440)";
 
     /// v1.7.4 (the operator's permanent rule: a hardfork blocks the nodes not up to date): from tip + 1 ≥ R, a peer
     /// below 1.7.4 is refused, 1.7.2 and 1.7.3 too; below R the 1.7.2 gate alone holds; each gate dormant without
@@ -593,10 +719,11 @@ mod tests {
         let mut table = ObservedPeerVersions::default();
         let old = PeerId::random();
         table.observe(old, "jetsam/1.7.3", 1);
-        table.note_network_height(R - 2);
-        assert!(table.outdated_connected_with(&gates, 0).is_empty());
         table.note_network_height(R - 1);
+        assert!(table.outdated_connected_with(&gates, 0).is_empty());
+        table.note_network_height(R);
         assert_eq!(table.outdated_connected_with(&gates, 0), vec![old]);
-        assert!(table.refuses_data_from_with(&gates, &old, 0));
+        assert!(!table.refuses_data_from_with(&gates, &old, 0));
+        assert!(table.refuses_data_from_with(&gates, &old, R));
     }
 }

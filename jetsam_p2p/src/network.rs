@@ -3343,10 +3343,11 @@ pub enum NetworkCommand {
     /// 10 minutes per verdict; none of them holds a neighbour slot.
     ProbingPeers { peers: Vec<PeerId> },
     /// v1.7.2: the highest height this node knows the network has reached
-    /// (its committed tip or best natively validated header). Read by the
-    /// outdated-peer gate in place of the bare local tip, so a fresh node
-    /// applies it too; connected peers it now refuses are dropped.
-    NetworkHeightKnown { height: u64 },
+    /// (its committed tip or best natively validated header) and its own
+    /// committed tip, sent again whenever either moves. Read by the
+    /// outdated-peer gate beside the bare local tip, so a fresh node applies
+    /// it too; connected peers it now refuses are dropped.
+    NetworkHeightKnown { height: u64, local_tip: u64 },
     /// Get current peer count.
     PeerCount {
         reply: tokio::sync::oneshot::Sender<usize>,
@@ -6586,12 +6587,14 @@ async fn handle_network_command(
         NetworkCommand::ProbingPeers { peers } => {
             automatic_peers.set_probing_peers(peers, Instant::now());
         }
-        NetworkCommand::NetworkHeightKnown { height } => {
-            // Peers admitted while this node was below J - 1 are dropped the
-            // moment it knows the network crossed it (dormant without J).
+        NetworkCommand::NetworkHeightKnown { height, local_tip } => {
+            // Peers admitted while this node was below J - 1 (R - 1) are
+            // dropped the moment its own tip reaches it, or it knows the
+            // network holds J (R) (dormant without J). A network known at
+            // J - 1 alone keeps them: that block may be theirs only.
             observed_peer_versions.note_network_height(height);
             let gates = crate::peer_versions::release_gates();
-            for peer in observed_peer_versions.outdated_connected_with(&gates, 0) {
+            for peer in observed_peer_versions.outdated_connected_with(&gates, local_tip) {
                 let _ = swarm.disconnect_peer_id(peer);
                 swarm.behaviour_mut().kad.remove_peer(&peer);
                 tracing::warn!(
@@ -7263,6 +7266,31 @@ async fn handle_swarm_event(
                                     "authored a header announcement without valid proof of work",
                                 );
                             }
+                            return;
+                        }
+                        // v1.7.2 / v1.7.4: a header an outdated release hands
+                        // over past J - 1 (R - 1) is neither taken nor
+                        // relayed. Its headers carry nothing that shows the
+                        // rules (the tag is in the coinbase): taken, its
+                        // heavier branch would become the selected tip and
+                        // pause mining on bodies nobody up to date serves.
+                        let gates = crate::peer_versions::release_gates();
+                        let height = announcement.header.height;
+                        let outdated = [propagation_source, origin].iter().any(|peer| {
+                            observed_peer_versions.refuses_data_from_with(&gates, peer, height)
+                        });
+                        if outdated {
+                            report_gossip_validation(
+                                swarm,
+                                &message_id,
+                                &propagation_source,
+                                gossipsub::MessageAcceptance::Ignore,
+                            );
+                            tracing::debug!(
+                                peer = %propagation_source,
+                                height,
+                                "header announcement past the gate from an outdated release — not taken, not relayed"
+                            );
                             return;
                         }
                         let source_has_objects = direct_origin.is_some()
@@ -8245,7 +8273,15 @@ async fn handle_swarm_event(
             const AVAILABILITY_RATE_WINDOW: Duration = Duration::from_secs(10);
             const AVAILABILITY_RATE_MAX: u32 = 20;
             let announcement = request.announcement;
-            let admissible = sync_paths.is_dispatchable(peer)
+            // v1.7.2 / v1.7.4: nor one an outdated release pushes directly
+            // (answered busy, as any announcement not taken).
+            let outdated = observed_peer_versions.refuses_data_from_with(
+                &crate::peer_versions::release_gates(),
+                &peer,
+                announcement.header.height,
+            );
+            let admissible = !outdated
+                && sync_paths.is_dispatchable(peer)
                 && announcement.providers.serves_body()
                 && announcement.providers.serves_terminal()
                 && allow_peer_rate(
@@ -8359,7 +8395,7 @@ async fn handle_swarm_event(
             }
             let GetHeadersResponse {
                 status,
-                records,
+                mut records,
                 snapshot_boundary,
             } = response;
             if let DataResponseStatus::Busy { retry_after_ms } = status {
@@ -8394,18 +8430,28 @@ async fn handle_swarm_event(
                 }
                 return;
             }
-            // v1.7.2: no header an outdated peer serves past J - 1 is taken.
-            let outdated = observed_peer_versions.refuses_data_from_with(
-                &crate::peer_versions::release_gates(),
-                &peer,
-                records.last().map_or(0, |record| record.header.height),
-            );
-            if outdated {
-                let _ = swarm.disconnect_peer_id(peer);
-            }
+            // v1.7.2 / v1.7.4: an outdated peer's headers are taken up to
+            // J - 1 (R - 1), valid under both rules, and none past it. The
+            // answer is cut there rather than refused whole: a fresh or
+            // lagging node may need exactly that prefix from it (the
+            // rehearsal's 1.7.3 miner alone held R - 1), and what lies past
+            // it can neither select a tip nor raise the network height the
+            // gate reads. Its connection is the gate's business (Identify,
+            // `NetworkHeightKnown`), not this answer's: closing it here lost
+            // the only source of R - 1.
+            let gates = crate::peer_versions::release_gates();
+            let kept = records
+                .iter()
+                .take_while(|record| {
+                    !observed_peer_versions.refuses_data_from_with(&gates, &peer, record.header.height)
+                })
+                .count();
+            let snapshot_boundary = snapshot_boundary.filter(|boundary| {
+                !observed_peer_versions.refuses_data_from_with(&gates, &peer, boundary.height)
+            });
             let shape = validate_header_batch_shape(&records);
             if let Err(error) = shape.and_then(|()| {
-                if outdated {
+                if kept == 0 && !records.is_empty() {
                     Err("headers from a release older than the height requires (1.7.2 from J, 1.7.4 from R)")
                 } else {
                     Ok(())
@@ -8437,6 +8483,15 @@ async fn handle_swarm_event(
                     }
                 }
                 return;
+            }
+            if kept < records.len() {
+                tracing::debug!(
+                    from = %peer,
+                    kept,
+                    cut = records.len() - kept,
+                    "headers past the gate from an outdated release cut off"
+                );
+                records.truncate(kept);
             }
             match pending.kind {
                 HeaderRequestKind::General => {
@@ -9057,14 +9112,15 @@ async fn handle_swarm_event(
                     .await;
                 return;
             }
-            // v1.7.2: no manifest an outdated peer serves past J - 1 is taken.
+            // v1.7.2 / v1.7.4: no manifest an outdated peer serves past J - 1
+            // (R - 1) is taken. Its connection is the gate's business, as for
+            // a header answer: below J - 1 this node may still need its blocks.
             let outdated = observed_peer_versions.refuses_data_from_with(
                 &crate::peer_versions::release_gates(),
                 &peer,
                 response.tip_height.max(response.bridge_tip_height),
             );
             if outdated {
-                let _ = swarm.disconnect_peer_id(peer);
                 tracing::warn!(peer = %peer, "manifest from a release older than the height requires (1.7.2 from J, 1.7.4 from R) — dropped");
                 let _ = required_event_tx
                     .send(NetworkEvent::StateManifestRequestFailed {

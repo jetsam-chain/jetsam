@@ -7437,6 +7437,141 @@ fn header_dag_has_unresolved_better_tip(
         )
 }
 
+/// v1.7.2 / v1.7.4: what the P2P layer's outdated-peer gate is told, when it
+/// moved since `sent`: the height the network is known to have reached
+/// (validated headers, commits) and this node's own committed tip. The gate
+/// drops an outdated peer once this node's tip reaches J − 1 (R − 1), or the
+/// network is known to hold J (R); a header known at R − 1 alone does not
+/// (the outdated miner may be its only holder), so the tip's own move must
+/// reach the gate even when the network height does not.
+fn outdated_peer_gate_update(
+    highest_announced: u64,
+    local_tip: u64,
+    sent: (u64, u64),
+) -> Option<(u64, u64)> {
+    let heights = (highest_announced.max(local_tip), local_tip);
+    (heights != sent).then_some(heights)
+}
+
+#[cfg(test)]
+mod outdated_peer_gate_tests {
+    use super::*;
+    use jetsam_chain::block_header::block_id;
+    use jetsam_node::networking::{
+        header_dag::{HeaderDag, ValidatedHeader},
+        ChainPoint,
+    };
+
+    const J: u64 = 3;
+    const R: u64 = 6;
+    const OUTDATED: &str = "jetsam/1.7.3 (v1.6=5760, v1.7=61440)";
+
+    /// An outdated miner's chain from genesis to R + 10, each block adding
+    /// work: the branch it keeps mining, heavier than anything up to date.
+    fn outdated_branch() -> Vec<ValidatedHeader> {
+        let genesis = jetsam_chain::consensus::genesis_header();
+        let mut parent = genesis;
+        let mut work = [0u8; 32];
+        (1..=R + 10)
+            .map(|height| {
+                let mut header = parent;
+                header.height = height;
+                header.prev_block_hash = block_id(&parent);
+                header.timestamp += 1;
+                header.nonce = u128::from(height);
+                work = jetsam_chain::add_work(
+                    &work,
+                    &jetsam_chain::block_work(&header.difficulty_target),
+                );
+                parent = header;
+                ValidatedHeader::new_after_consensus_checks(header, work)
+            })
+            .collect()
+    }
+
+    fn dag_of(headers: impl IntoIterator<Item = ValidatedHeader>) -> HeaderDag {
+        let genesis = jetsam_chain::consensus::genesis_header();
+        let mut dag = HeaderDag::new(ChainPoint::new(0, block_id(&genesis)), [0u8; 32], 64);
+        for header in headers {
+            dag.insert(header).unwrap();
+        }
+        dag
+    }
+
+    /// v1.7.4 liveness (private rehearsal 17/12, R = 128): a 1.7.3 miner
+    /// alone mined R − 1, then kept mining its heavier branch. Its headers
+    /// carry nothing that shows the 1.7.4 rules (the tag is in the coinbase,
+    /// in the body), so they reach the HeaderDAG only through the P2P
+    /// reactor's gate, which judges the release of the peer that hands them
+    /// over (`ObservedPeerVersions::refuses_data_from_with`, the rule
+    /// `jetsam_p2p::peer_versions::refuses_block_from_with`): up to R − 1
+    /// taken, nothing past it. So the selected tip never leaves this node's
+    /// chain once it holds R − 1, nothing is unresolved, and mining readiness
+    /// keeps proving and searching nonces; without the gate (the control)
+    /// the very same headers hold the selection and pause mining for good —
+    /// nobody up to date serves their bodies.
+    #[test]
+    fn an_outdated_miners_heavier_branch_past_r_minus_one_never_pauses_mining() {
+        let gates = jetsam_p2p::peer_versions::release_gates_with(Some(J), Some(R));
+        let branch = outdated_branch();
+        let taken = branch.iter().copied().filter(|header| {
+            !jetsam_p2p::peer_versions::refuses_block_from_with(&gates, OUTDATED, header.header.height)
+        });
+        let gated = dag_of(taken);
+        let ungated = dag_of(branch.iter().copied());
+        let last = branch[(R - 2) as usize];
+        assert_eq!(last.header.height, R - 1);
+
+        // (a)/(b) R − 1, the outdated miner's, is importable: a node still at
+        // R − 3 selects it (and nothing past it) and catches up to it.
+        let lagging = branch[(R - 4) as usize];
+        assert_eq!(gated.best_tip(), last.point());
+        assert!(header_dag_has_unresolved_better_tip(&gated, lagging.point(), lagging.cumulative_work));
+
+        // Once it holds R − 1, nothing it saw from that miner outweighs it.
+        assert!(!header_dag_has_unresolved_better_tip(&gated, last.point(), last.cumulative_work));
+        // The control: the same headers, ungated, hold the selection past it.
+        assert!(ungated.best_tip().height > R - 1);
+        assert!(header_dag_has_unresolved_better_tip(&ungated, last.point(), last.cumulative_work));
+
+        // Mining readiness reads that verdict and nothing else of them.
+        for (unresolved, mines) in [
+            (header_dag_has_unresolved_better_tip(&gated, last.point(), last.cumulative_work), true),
+            (header_dag_has_unresolved_better_tip(&ungated, last.point(), last.cumulative_work), false),
+        ] {
+            let (proof_tx, proof_rx) = tokio::sync::watch::channel(false);
+            let (nonce_tx, nonce_rx) = tokio::sync::watch::channel(false);
+            let (count_tx, _) = tokio::sync::watch::channel(0usize);
+            let mut quorum = MiningPeerQuorum::new(false, proof_tx, nonce_tx, count_tx);
+            let up_to_date = libp2p::PeerId::random();
+            quorum.connect(up_to_date, jetsam_node::networking::FailureDomain(1));
+            quorum.set_canonical_tip(R - 1, last.hash, false);
+            quorum.set_sync_state(true, unresolved);
+            quorum.confirm_tip_at(up_to_date, R - 1, last.hash, Instant::now());
+            assert_eq!(*proof_rx.borrow(), mines, "proof building, unresolved={unresolved}");
+            assert_eq!(*nonce_rx.borrow(), mines, "nonce search, unresolved={unresolved}");
+        }
+    }
+
+    /// v1.7.2 / v1.7.4: the gate is told the network height and this node's
+    /// own tip whenever either moves. The rehearsal's order: the outdated
+    /// miner's R − 1 header first (network R − 1, tip R − 2: it is kept),
+    /// then this node commits R − 1 from it. The network height does not
+    /// move, the tip does, and that alone must reach the gate: its outdated
+    /// peers are dropped there.
+    #[test]
+    fn the_gate_hears_the_local_tip_move_even_when_the_network_height_does_not() {
+        const R: u64 = 128;
+        assert_eq!(outdated_peer_gate_update(0, 0, (0, 0)), None);
+        let sent = outdated_peer_gate_update(R - 1, R - 2, (0, 0)).expect("first report");
+        assert_eq!(sent, (R - 1, R - 2));
+        assert_eq!(outdated_peer_gate_update(R - 1, R - 2, sent), None);
+        assert_eq!(outdated_peer_gate_update(R - 1, R - 1, sent), Some((R - 1, R - 1)));
+        // A commit past every header seen raises both.
+        assert_eq!(outdated_peer_gate_update(R - 1, R, (R - 1, R - 1)), Some((R, R)));
+    }
+}
+
 /// Turn one bounded v3 inventory into a source-independent suffix plan. All
 /// native header checks and cumulative-work comparison happen before any body
 /// request is scheduled.
@@ -12540,8 +12675,9 @@ async fn handle_p2p_events(
     // The verdicts last handed to the P2P layer, which keeps
     // those peers out of its neighbour slots and seed replacement.
     let mut refused_branch_peers_sent = std::collections::HashSet::new();
-    // v1.7.2: the network height last handed to the P2P layer's gate.
-    let mut network_height_sent = 0u64;
+    // v1.7.2: the network height and the local tip last handed to the P2P
+    // layer's gate.
+    let mut network_height_sent = (0u64, 0u64);
     // T3.10b: the probes of the refused branches (`branch_observer_node`).
     let mut branch_probes = jetsam_node::branch_observer_node::BranchProbes::new(branch_observer);
     match peer_chain_evidence.load_verdicts(
@@ -19165,17 +19301,19 @@ async fn handle_p2p_events(
                 refused_branch_peers_sent = refused_branch_peers;
             }
             // v1.7.2: the outdated-peer gate reads the height the network is
-            // known to have reached (validated headers, commits), so a fresh
-            // node applies it too and drops the peers it kept while low.
-            let network_height = highest_announced.max(canonical_tip_changes.borrow().height);
-            if network_height != network_height_sent
-                && p2p_cmd
-                    .try_send(jetsam_p2p::NetworkCommand::NetworkHeightKnown {
-                        height: network_height,
-                    })
-                    .is_ok()
+            // known to have reached (validated headers, commits) and this
+            // node's own tip, so a fresh node applies it too and drops the
+            // peers it kept while low.
+            let committed_height = canonical_tip_changes.borrow().height;
+            if let Some((height, local_tip)) =
+                outdated_peer_gate_update(highest_announced, committed_height, network_height_sent)
             {
-                network_height_sent = network_height;
+                if p2p_cmd
+                    .try_send(jetsam_p2p::NetworkCommand::NetworkHeightKnown { height, local_tip })
+                    .is_ok()
+                {
+                    network_height_sent = (height, local_tip);
+                }
             }
             // T3.10b: the refused branches are probed and recorded; a probed
             // peer's connection is kept meanwhile (`ProbingPeers`).
