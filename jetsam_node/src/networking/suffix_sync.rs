@@ -4,7 +4,7 @@
 
 //! Source-independent exact-object runtime for one immutable live suffix.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -812,6 +812,36 @@ impl SuffixSync {
                 }
             }
         }
+    }
+
+    /// The authenticated bytes of `object` and the peer that served them,
+    /// once received (until [`Self::into_fetched`] consumes the plan).
+    pub fn received_bytes(&self, object: &ObjectId) -> Option<(&[u8], PeerId)> {
+        self.received
+            .get(&object.claim())
+            .filter(|received| received.object == *object)
+            .map(|received| (received.bytes.as_slice(), received.source))
+    }
+
+    /// How many of the plan's objects are received and authenticated.
+    pub fn received_count(&self) -> usize {
+        self.received.len()
+    }
+
+    /// Every peer that offered an object of this plan still missing
+    /// ([`ObjectFetcher::seen_sources`]), in a stable order.
+    pub fn missing_object_sources(&self) -> Vec<PeerId> {
+        let mut sources = self
+            .plan
+            .required_objects()
+            .iter()
+            .filter(|claim| !self.received.contains_key(claim))
+            .flat_map(|claim| self.fetcher.seen_sources(*claim))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        sources.sort_by_key(|peer| peer.to_bytes());
+        sources
     }
 
     pub fn is_complete(&self) -> bool {

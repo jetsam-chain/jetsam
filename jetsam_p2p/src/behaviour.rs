@@ -46,6 +46,10 @@ const GOSSIPSUB_MESSAGE_ID_DOMAIN: &[u8] = b"JETSAM_P2P_GOSSIPSUB_MESSAGE_ID";
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// An unanswered ping fails after this long.
 pub const PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one exact-object request may take before it fails. A coalesced
+/// body response is several MiB and must complete over an ordinary
+/// residential link; the node's exact-data plans count on this deadline.
+pub const OBJECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 use crate::availability_codec::AvailabilityCodec;
 use crate::client_object_codec::ClientObjectCodec;
@@ -409,7 +413,7 @@ impl NodeBehaviour {
                 ProtocolSupport::Full,
             )],
             request_response::Config::default()
-                .with_request_timeout(Duration::from_secs(60))
+                .with_request_timeout(OBJECT_REQUEST_TIMEOUT)
                 .with_max_concurrent_streams(8),
         );
 
