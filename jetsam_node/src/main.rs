@@ -485,8 +485,10 @@ const MINING_PAUSE_EXPLAIN_EVERY: std::time::Duration = std::time::Duration::fro
 /// exhausted and several fresh provider queries produced no progress.
 const EXACT_PLAN_NO_PROGRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 const EXACT_PLAN_DISCOVERY_ROUNDS: u8 = 6;
-/// v1.7.4: how long an exact data plan may go without receiving a single
-/// object before its sources are held to be withholding it. One response may
+/// v1.7.4: how long an exact data plan may go without being delivered a
+/// single body of its blocks before its sources are held to be withholding
+/// it (bytes that are no block end it at once, and terminals, which are only
+/// checked when the suffix is applied, do not count). One response may
 /// honestly take the transport's whole deadline
 /// ([`jetsam_p2p::behaviour::OBJECT_REQUEST_TIMEOUT`]); after it the plan
 /// gets the window an exhausted plan gets ([`EXACT_PLAN_NO_PROGRESS_TIMEOUT`])
@@ -6781,76 +6783,156 @@ fn quarantine_exact_suffix_sources(
     newly_rejected
 }
 
-/// v1.7.4: the header that a body just received for the active plan proves
-/// invalid, and the peer that served it, judged on arrival instead of after
-/// the whole suffix and its terminal are fetched and verified. A peer
-/// announcing 1.7.4 can relay the heavier 1.7.3 branch past R: its headers
-/// carry no mark, and its plan holds mining paused until a verdict. One body
-/// gives it: a coinbase without the node-version tag in force at its height
-/// (`coinbase_version_tag_carried`), in a body that is the plan's block (its
-/// header) and whose transactions recompute that header's tx_root, so the
-/// claim is the miner's ([`exact_suffix_context_error_condemns_block`] reads
-/// it the same way). The fees are read against the block's own parent: the
-/// previous header of the plan, or for its first body the canonical header
-/// at the plan's base (`base`; without it that body waits for the full
-/// check). Of the bodies among `objects`, the lowest that proves it is
-/// returned.
-fn outdated_version_body(
+/// v1.7.4: what the bodies just received for the active plan show, judged
+/// on arrival instead of after the whole suffix and its terminal are fetched
+/// and verified ([`judge_received_suffix_bodies`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReceivedSuffixBodies {
+    /// No body among them was judged: terminals, bodies answered unavailable,
+    /// a first body whose parent is not at hand, or a block the tag rule
+    /// gives no answer on (it waits for the full check).
+    Unjudged,
+    /// Bodies that are the plan's own blocks and carry the node-version tag
+    /// in force at their height (or none is in force): a block exists for
+    /// each of these headers. Only these keep the plan's window open.
+    Delivered(Vec<[u8; 32]>),
+    /// A block past R without the tag: a relayed 1.7.3 branch. The header,
+    /// and the peer that served it.
+    Outdated(jetsam_node::networking::ChainPoint, libp2p::PeerId),
+    /// Bytes that are not the plan's block (they do not decode, decode to
+    /// another header, or their transactions do not recompute its tx_root):
+    /// their source named a digest of its own choosing for them, so they
+    /// prove nothing about the header. The header, and that source.
+    Unusable(jetsam_node::networking::ChainPoint, libp2p::PeerId),
+}
+
+/// v1.7.4: judge the bodies among `objects` just received for the active
+/// plan. A peer announcing 1.7.4 can relay the heavier 1.7.3 branch past R:
+/// its headers carry no mark, and its plan holds mining paused until a
+/// verdict. One body gives it: a coinbase without the node-version tag in
+/// force at its height (`coinbase_version_tag_carried`), in a body that is
+/// the plan's block (its header) and whose transactions recompute that
+/// header's tx_root, so the claim is the miner's
+/// ([`exact_suffix_context_error_condemns_block`] reads it the same way). The
+/// fees are read against the block's own parent: the previous header of the
+/// plan, or for its first body the canonical header at the plan's base
+/// (`base`; without it that body is not judged on the tag). Bodies are
+/// requested all at once and a source answers any of them, so every body
+/// received is judged: the lowest outdated one wins, then the lowest
+/// unusable one.
+fn judge_received_suffix_bodies(
     sync: &jetsam_node::networking::suffix_sync::SuffixSync,
     objects: &[jetsam_p2p::object_protocol::ObjectId],
     base: Option<&jetsam_chain::BlockHeader>,
-) -> Option<(jetsam_node::networking::ChainPoint, libp2p::PeerId)> {
+) -> ReceivedSuffixBodies {
     use jetsam_p2p::object_protocol::ObjectId;
     let headers = sync.plan().headers();
     let base = base.filter(|header| jetsam_chain::block_id(header) == sync.plan().base().hash);
-    headers.iter().enumerate().find_map(|(index, expected)| {
-        jetsam_chain::consensus::emission::coinbase_version_tag_at(expected.header.height)?;
-        let object = objects.iter().find(|object| {
+    let mut unusable = None;
+    let mut delivered = Vec::new();
+    for (index, expected) in headers.iter().enumerate() {
+        let Some(object) = objects.iter().find(|object| {
             matches!(object, ObjectId::BlockBody(body) if body.claim.block_hash == expected.hash)
-        })?;
+        }) else {
+            continue;
+        };
+        let Some((bytes, source)) = sync.received_bytes(object) else {
+            continue;
+        };
+        let block = jetsam_chain::Block::from_bytes(bytes).ok().filter(|block| {
+            block.header == expected.header
+                && jetsam_chain::try_compute_tx_root(&block.transactions)
+                    .is_ok_and(|root| root == block.header.tx_root)
+        });
+        let Some(block) = block else {
+            unusable.get_or_insert((expected.point(), source));
+            continue;
+        };
         let parent = match index.checked_sub(1) {
             Some(previous) => &headers[previous].header,
-            None => base?,
+            None => match base {
+                Some(base) => base,
+                None => continue,
+            },
         };
-        let (bytes, source) = sync.received_bytes(object)?;
-        let block = jetsam_chain::Block::from_bytes(bytes).ok()?;
-        let condemned = block.header == expected.header
-            && matches!(
-                jetsam_chain::consensus::validation::coinbase_version_tag_carried(&block, parent),
-                Ok(Some(false))
-            )
-            && jetsam_chain::try_compute_tx_root(&block.transactions)
-                .is_ok_and(|root| root == block.header.tx_root);
-        condemned.then(|| (expected.point(), source))
-    })
+        match jetsam_chain::consensus::validation::coinbase_version_tag_carried(&block, parent) {
+            Ok(Some(false)) => return ReceivedSuffixBodies::Outdated(expected.point(), source),
+            Ok(Some(true) | None) => delivered.push(expected.hash),
+            Err(_) => {}
+        }
+    }
+    match unusable {
+        Some((point, source)) => ReceivedSuffixBodies::Unusable(point, source),
+        None if delivered.is_empty() => ReceivedSuffixBodies::Unjudged,
+        None => ReceivedSuffixBodies::Delivered(delivered),
+    }
 }
 
-/// v1.7.4: retire the active plan on a verdict of [`outdated_version_body`].
-/// The header leaves the HeaderDAG with every descendant and is never
-/// re-admitted ([`condemn_invalid_block`]), its source is quarantined like
-/// any provider of invalid bytes, and the plan goes with its other objects:
-/// mining waits on nothing more of that branch. Returns the verdict.
-fn retire_suffix_on_outdated_body(
+/// v1.7.4: act on [`judge_received_suffix_bodies`] for the active plan.
+/// - `Outdated`: the header leaves the HeaderDAG with every descendant and is
+///   never re-admitted ([`condemn_invalid_block`]), its source is quarantined
+///   like any provider of invalid bytes, and the plan goes: mining waits on
+///   nothing more of that branch.
+/// - `Unusable`: the source is quarantined and the plan goes, its headers
+///   withheld as if nothing had arrived ([`retire_withheld_suffix`]): served
+///   at once, bytes of no block would otherwise end each plan early, one
+///   short pause per identity, without ever withholding the branch.
+/// - `Delivered`: the plan's window restarts (`clock`), and a body of a
+///   withheld header releases its branch ([`HeaderDag::release_withheld`]):
+///   a plan on probation becomes one that holds mining.
+///
+/// Returns the judgment.
+#[allow(clippy::too_many_arguments)]
+fn settle_received_suffix_bodies(
     active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
+    clock: &mut ExactPlanReceiptClock,
+    now: Instant,
     objects: &[jetsam_p2p::object_protocol::ObjectId],
     base: Option<&jetsam_chain::BlockHeader>,
     header_dag: &mut jetsam_node::networking::header_dag::HeaderDag,
     rejected: &mut std::collections::HashSet<libp2p::PeerId>,
     highest_announced: &mut u64,
-    committed_height: u64,
-) -> Option<(jetsam_node::networking::ChainPoint, libp2p::PeerId)> {
-    let (block, source) = outdated_version_body(active.as_ref()?, objects, base)?;
-    *active = None;
-    condemn_invalid_block(header_dag, highest_announced, block, committed_height);
-    quarantine_exact_suffix_sources(header_dag, rejected, &[source]);
-    Some((block, source))
+    committed: jetsam_node::networking::ChainPoint,
+) -> ReceivedSuffixBodies {
+    let Some(sync) = active.as_ref() else {
+        return ReceivedSuffixBodies::Unjudged;
+    };
+    let judgment = judge_received_suffix_bodies(sync, objects, base);
+    match &judgment {
+        ReceivedSuffixBodies::Unjudged => {}
+        ReceivedSuffixBodies::Delivered(hashes) => {
+            *clock = Some((sync.plan_id(), now));
+            for hash in hashes {
+                header_dag.release_withheld(hash);
+            }
+        }
+        ReceivedSuffixBodies::Outdated(block, source) => {
+            *active = None;
+            condemn_invalid_block(header_dag, highest_announced, *block, committed.height);
+            quarantine_exact_suffix_sources(header_dag, rejected, &[*source]);
+        }
+        ReceivedSuffixBodies::Unusable(_, source) => {
+            let headers = sync
+                .plan()
+                .headers()
+                .iter()
+                .map(|header| header.hash)
+                .collect::<Vec<_>>();
+            *active = None;
+            *clock = None;
+            quarantine_exact_suffix_sources(header_dag, rejected, &[*source]);
+            header_dag.withhold(headers);
+            *highest_announced = committed.height.max(header_dag.best_tip().height);
+        }
+    }
+    judgment
 }
 
-/// v1.7.4: what [`retire_withheld_suffix`] last saw of the active plan: its
-/// id, how many objects it had received, and since when.
-type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, usize, Instant)>;
+/// v1.7.4: the active plan, and since when it has waited for a delivered
+/// body ([`ReceivedSuffixBodies::Delivered`]); see [`retire_withheld_suffix`].
+type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, Instant)>;
 
-/// v1.7.4: retire the active plan when not one of its objects has arrived for
+/// v1.7.4: retire the active plan when no body was delivered for
 /// [`EXACT_PLAN_WITHHELD_AFTER`] (checked every heartbeat). A peer announcing
 /// 1.7.4 can serve the headers of the heavier 1.7.3 branch and withhold the
 /// bodies: answering `Busy`, its plan never becomes extinct; answering
@@ -6858,11 +6940,14 @@ type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, usize, Ins
 /// HeaderDAG and the same peer admits it again. Either way mining stayed
 /// paused for good. Here every peer that offered an object still missing is
 /// quarantined (it brings no headers and no objects any more), and the
-/// headers on the path to the target that nobody else supplies are
-/// forgotten, not condemned: nothing proved them invalid, and an honest
-/// provider brings them back. A complete plan only waits to be applied and
-/// is left alone. `clock` holds what the last call saw; a new plan or a new
-/// object restarts the window. Returns the quarantined sources.
+/// plan's headers are withheld, with every descendant
+/// ([`HeaderDag::withhold`]): another peer relaying them, or their miner
+/// extending them, opens no plan that holds mining again, so the whole pause
+/// is one window whatever the number of identities or blocks. Nothing proved
+/// them invalid: a body brings them back. A complete plan only waits to be
+/// applied and is left alone. `clock` holds the plan and since when; a new
+/// plan, or a delivered body, restarts the window. Returns the quarantined
+/// sources.
 fn retire_withheld_suffix(
     active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
     clock: &mut ExactPlanReceiptClock,
@@ -6873,9 +6958,8 @@ fn retire_withheld_suffix(
     committed: jetsam_node::networking::ChainPoint,
 ) -> Option<Vec<libp2p::PeerId>> {
     let sync = active.as_ref()?;
-    let (plan, received) = (sync.plan_id(), sync.received_count());
     match *clock {
-        Some((seen_plan, seen_received, since)) if seen_plan == plan && seen_received == received => {
+        Some((plan, since)) if plan == sync.plan_id() => {
             if sync.is_complete()
                 || now.saturating_duration_since(since) < EXACT_PLAN_WITHHELD_AFTER
             {
@@ -6883,7 +6967,7 @@ fn retire_withheld_suffix(
             }
         }
         _ => {
-            *clock = Some((plan, received, now));
+            *clock = Some((sync.plan_id(), now));
             return None;
         }
     }
@@ -6891,9 +6975,112 @@ fn retire_withheld_suffix(
     *clock = None;
     let withholders = withheld.missing_object_sources();
     quarantine_exact_suffix_sources(header_dag, rejected, &withholders);
-    header_dag.forget_unsupplied_branch(&withheld.plan().target().hash, &committed.hash);
+    header_dag.withhold(withheld.plan().headers().iter().map(|header| header.hash));
     *highest_announced = committed.height.max(header_dag.best_tip().height);
     Some(withholders)
+}
+
+/// Whether the HeaderDAG path from `base` to `target` (`len` headers) is
+/// beyond exact reach from the committed tip `old_tip`: a live gap past the
+/// retained serving depth, or a reorg below finality or longer than twice
+/// it. Such a target is reached by snapshot sync, not by an exact suffix.
+fn suffix_needs_snapshot(
+    old_tip: jetsam_node::networking::ChainPoint,
+    base: jetsam_node::networking::ChainPoint,
+    target: jetsam_node::networking::ChainPoint,
+    len: usize,
+) -> bool {
+    use jetsam_chain::consensus::params::CONSENSUS_FINALITY_DEPTH;
+    if base == old_tip {
+        gap_requires_snapshot_sync(old_tip.height, target.height)
+    } else {
+        old_tip.height.saturating_sub(base.height) > CONSENSUS_FINALITY_DEPTH
+            || len > CONSENSUS_FINALITY_DEPTH as usize * 2
+    }
+}
+
+/// v1.7.4: whether the plan in flight holds mining. Every plan does, but one
+/// toward a withheld branch: it fetches that branch on probation
+/// ([`start_withheld_probation`]), mining going on, until a body releases it.
+fn suffix_plan_holds_mining(
+    active: Option<&jetsam_node::networking::suffix_sync::SuffixSync>,
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+) -> bool {
+    active.is_some_and(|sync| !header_dag.is_withheld(&sync.plan().target().hash))
+}
+
+/// v1.7.4: a validated header this node will not wait on: condemned, itself
+/// or its parent, or withheld (a child of a withheld header is withheld as
+/// it enters the HeaderDAG). It does not raise the height the network is
+/// held to have reached, which keeps the canonical tip from being confirmed
+/// ([`tip_confirmation_allowed`]) and calls for stale-gap recovery.
+fn header_is_dismissed(
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    hash: &[u8; 32],
+    parent: &[u8; 32],
+) -> bool {
+    header_dag.is_invalid(hash) || header_dag.is_invalid(parent) || header_dag.is_withheld(hash)
+}
+
+/// Whether a peer's header range ending at this node's tip confirms it for
+/// mining: no plan holding mining in flight ([`suffix_plan_holds_mining`]:
+/// one on probation does not count, or a probation would stop mining when
+/// the confirmations lapse), and nothing higher authenticated meanwhile.
+fn tip_confirmation_allowed(
+    active: Option<&jetsam_node::networking::suffix_sync::SuffixSync>,
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    tip_height: u64,
+    highest_announced: u64,
+) -> bool {
+    !suffix_plan_holds_mining(active, header_dag) && tip_height >= highest_announced
+}
+
+/// v1.7.4: a plan on probation gives way to a plan toward the selected tip:
+/// the chain this node follows is never held behind a withheld branch.
+/// Returns whether one gave way.
+fn yield_withheld_probation(
+    active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+) -> bool {
+    if active.is_none() || suffix_plan_holds_mining(active.as_ref(), header_dag) {
+        return false;
+    }
+    *active = None;
+    true
+}
+
+/// v1.7.4: when no plan is in flight, fetch the heaviest withheld branch
+/// that outweighs the selection on probation, from the providers it still
+/// has (the withholders were quarantined, their inventory dropped). Mining
+/// goes on: the plan holds it only once a body releases the branch
+/// ([`settle_received_suffix_bodies`]). That is how a branch that was merely
+/// slow comes back; a branch nobody delivers costs a probation that times
+/// out ([`retire_withheld_suffix`]) and quarantines its sources, and pauses
+/// nothing. Not a branch that would need a snapshot. Returns the target.
+fn start_withheld_probation(
+    active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    committed: jetsam_node::networking::ChainPoint,
+    failure_domain: impl Fn(libp2p::PeerId) -> jetsam_node::networking::FailureDomain,
+) -> Option<jetsam_node::networking::ChainPoint> {
+    if active.is_some() {
+        return None;
+    }
+    let (base, headers) = header_dag.withheld_path_from(committed)?;
+    let target = headers.last()?.point();
+    if suffix_needs_snapshot(committed, base, target, headers.len()) {
+        return None;
+    }
+    let (preferred, _) = header_dag.terminal_provider(target, None)?;
+    let (terminal_peer, offer, inventories) =
+        source_independent_suffix_offer(header_dag, preferred, committed, base, headers.clone())
+            .ok()?;
+    admit_exact_suffix_offer(active, terminal_peer, failure_domain(terminal_peer), offer).ok()?;
+    let sync = active.as_mut()?;
+    for (provider, inventory) in inventories {
+        let _ = sync.add_inventory(provider, failure_domain(provider), &headers, &inventory);
+    }
+    Some(target)
 }
 
 /// Local time admission is checked at the last fixed-width
@@ -7921,6 +8108,15 @@ mod withheld_and_outdated_body_tests {
             }
         }
 
+        /// The first `len` blocks of this branch.
+        fn prefix(&self, len: usize) -> Self {
+            Self {
+                headers: self.headers[..len].to_vec(),
+                served: self.served[..len].to_vec(),
+                records: self.records[..len].to_vec(),
+            }
+        }
+
         /// The same headers, `block` served as the body of the `index`-th.
         fn with_served(&self, index: usize, block: jetsam_chain::Block) -> Self {
             let mut served = self.served.clone();
@@ -7928,8 +8124,11 @@ mod withheld_and_outdated_body_tests {
             Self::serving(self.headers.clone(), served)
         }
 
+        /// Its offer, on the parent of its first block.
         fn offer(&self) -> SuffixOffer {
-            SuffixOffer::live(committed().point(), self.headers.clone(), &self.records).unwrap()
+            let first = self.headers[0].header;
+            let base = ChainPoint::new(first.height - 1, first.prev_block_hash);
+            SuffixOffer::live(base, self.headers.clone(), &self.records).unwrap()
         }
 
         /// What this branch's provider serves for `object`.
@@ -7985,6 +8184,9 @@ mod withheld_and_outdated_body_tests {
         rejected: std::collections::HashSet<PeerId>,
         highest_announced: u64,
         quorum: MiningPeerQuorum,
+        /// An up-to-date peer: its answers to the quorum probes confirm the
+        /// tip whenever the main loop lets them (`tip_confirmation_allowed`).
+        up_to_date: PeerId,
         proof_rx: tokio::sync::watch::Receiver<bool>,
         nonce_rx: tokio::sync::watch::Receiver<bool>,
     }
@@ -8009,6 +8211,7 @@ mod withheld_and_outdated_body_tests {
                 rejected: std::collections::HashSet::new(),
                 highest_announced: tip.header.height,
                 quorum,
+                up_to_date,
                 proof_rx,
                 nonce_rx,
             };
@@ -8025,17 +8228,27 @@ mod withheld_and_outdated_body_tests {
             header_dag_has_unresolved_better_tip(&self.dag, tip.point(), tip.cumulative_work)
         }
 
+        /// The target of the plan in flight, when it holds mining.
+        fn holds_mining(&self) -> bool {
+            suffix_plan_holds_mining(self.active.as_ref(), &self.dag)
+        }
+
         /// `peer` announces `branch` with its exact objects (a header range
-        /// with inventory). A quarantined source brings no headers (the main
-        /// loop's `rejected_suffix_object_peers` filter); otherwise they enter
-        /// the HeaderDAG and a better tip admits its exact plan, which pauses
-        /// mining (main loop: `set_sync_state(.., true)` on admission).
+        /// with inventory), as the main loop takes it: a quarantined source
+        /// brings nothing (`rejected_suffix_object_peers`); the headers enter
+        /// the HeaderDAG and the inventory is attached; the height counts
+        /// unless the tip is dismissed (`record_authenticated_height`); a
+        /// selected better tip takes the plan slot, a plan on probation
+        /// giving way, and pauses mining (`set_sync_state(.., true)` on
+        /// admission).
         fn announce(&mut self, peer: PeerId, branch: &Branch) -> Vec<HeaderDagUpdate> {
             if self.rejected.contains(&peer) {
                 return Vec::new();
             }
-            let tip = branch.headers.last().expect("a branch has headers").point();
-            if self.active.as_ref().is_some_and(|sync| sync.plan().target() == tip) {
+            let tip = *branch.headers.last().expect("a branch has headers");
+            if self.holds_mining()
+                && self.active.as_ref().is_some_and(|sync| sync.plan().target() == tip.point())
+            {
                 // Its plan is in flight: headers, inventory and offer are
                 // duplicates (no change), and the admission closes the gate.
                 self.quorum.set_sync_state(true, true);
@@ -8049,8 +8262,12 @@ mod withheld_and_outdated_body_tests {
             if updates.iter().any(|update| matches!(update, HeaderDagUpdate::Invalid)) {
                 return updates;
             }
-            self.dag.advertise_inventory(peer, &branch.records).unwrap();
-            if self.better_tip_unresolved() {
+            let _ = self.dag.advertise_inventory(peer, &branch.records);
+            if !header_is_dismissed(&self.dag, &tip.hash, &tip.header.prev_block_hash) {
+                self.highest_announced = self.highest_announced.max(tip.header.height);
+            }
+            if self.dag.best_tip() == tip.point() {
+                yield_withheld_probation(&mut self.active, &self.dag);
                 admit_exact_suffix_offer(&mut self.active, peer, FailureDomain(1), branch.offer())
                     .unwrap();
                 self.quorum.set_sync_state(true, true);
@@ -8058,9 +8275,13 @@ mod withheld_and_outdated_body_tests {
             updates
         }
 
-        /// The heartbeat: the withheld-plan check, then the pause decided from
-        /// what is still in flight (main loop: `unresolved_canonical_work`).
+        /// The heartbeat, in the main loop's order: the withheld-plan check,
+        /// a probation when nothing is in flight, the pause decided from what
+        /// is in flight (`unresolved_canonical_work`), stale confirmations
+        /// dropped, and the up-to-date peer's answer confirming the tip when
+        /// that is allowed (`HeaderInventoryPlan::Confirmed`).
         fn heartbeat(&mut self, now: Instant) -> Option<Vec<PeerId>> {
+            let tip = committed();
             let withheld = retire_withheld_suffix(
                 &mut self.active,
                 &mut self.clock,
@@ -8068,15 +8289,30 @@ mod withheld_and_outdated_body_tests {
                 &mut self.dag,
                 &mut self.rejected,
                 &mut self.highest_announced,
-                committed().point(),
+                tip.point(),
             );
-            self.quorum.set_sync_state(true, self.active.is_some());
+            start_withheld_probation(&mut self.active, &self.dag, tip.point(), |_| FailureDomain(1));
+            self.quorum.set_sync_state(true, self.holds_mining());
+            self.quorum.expire_stale(now);
+            if tip_confirmation_allowed(
+                self.active.as_ref(),
+                &self.dag,
+                tip.header.height,
+                self.highest_announced,
+            ) {
+                self.quorum.confirm_tip_at(self.up_to_date, tip.header.height, tip.hash, now);
+            }
             withheld
         }
 
-        /// One object response accepted, then judged on arrival (main loop:
-        /// `NetworkEvent::ObjectsResponse`).
-        fn receive(&mut self, request: &ExactObjectRequest, payloads: Vec<ObjectPayload>) -> Option<(ChainPoint, PeerId)> {
+        /// One object response accepted at `now`, then judged on arrival
+        /// (main loop: `NetworkEvent::ObjectsResponse`).
+        fn receive(
+            &mut self,
+            request: &ExactObjectRequest,
+            payloads: Vec<ObjectPayload>,
+            now: Instant,
+        ) -> ReceivedSuffixBodies {
             let objects = payloads.iter().map(|payload| payload.object).collect::<Vec<_>>();
             let received = self
                 .active
@@ -8085,17 +8321,19 @@ mod withheld_and_outdated_body_tests {
                 .accept_response(request.token, request.peer, payloads, None)
                 .unwrap();
             if received == 0 {
-                return None;
+                return ReceivedSuffixBodies::Unjudged;
             }
             let tip = committed();
-            retire_suffix_on_outdated_body(
+            settle_received_suffix_bodies(
                 &mut self.active,
+                &mut self.clock,
+                now,
                 &objects,
                 Some(&tip.header),
                 &mut self.dag,
                 &mut self.rejected,
                 &mut self.highest_announced,
-                tip.header.height,
+                tip.point(),
             )
         }
     }
@@ -8132,10 +8370,10 @@ mod withheld_and_outdated_body_tests {
             .iter()
             .find(|request| carries_body_at(request, r()))
             .expect("the body of R is requested first");
-        let verdict = node.receive(request, outdated.answer(request, &[r()], false));
+        let verdict = node.receive(request, outdated.answer(request, &[r()], false), Instant::now());
         assert_eq!(
             verdict,
-            Some((outdated.headers[0].point(), liar)),
+            ReceivedSuffixBodies::Outdated(outdated.headers[0].point(), liar),
             "one body past R is the verdict, not the {objects_in_plan} objects of the plan"
         );
         assert!(node.active.is_none(), "the plan is retired with its verdict");
@@ -8163,12 +8401,13 @@ mod withheld_and_outdated_body_tests {
         }
     }
 
-    /// What one body does NOT prove, and the parent its fees are read against.
+    /// What one body proves, and the parent its fees are read against.
     #[test]
     fn a_body_condemns_its_header_only_when_it_is_that_block_without_the_tag() {
+        use ReceivedSuffixBodies::{Delivered, Outdated, Unjudged, Unusable};
         let tip = committed();
         let source = PeerId::random();
-        let verdict = |plan: &Branch, heights: &[u64], base: Option<&jetsam_chain::BlockHeader>| {
+        let judge = |plan: &Branch, heights: &[u64], base: Option<&jetsam_chain::BlockHeader>| {
             let mut sync = SuffixSync::from_offer(source, FailureDomain(1), plan.offer()).unwrap();
             let mut objects = Vec::new();
             for request in sync.schedule(0) {
@@ -8176,7 +8415,7 @@ mod withheld_and_outdated_body_tests {
                 objects.extend(payloads.iter().map(|payload| payload.object));
                 sync.accept_response(request.token, request.peer, payloads, None).unwrap();
             }
-            outdated_version_body(&sync, &objects, base)
+            judge_received_suffix_bodies(&sync, &objects, base)
         };
         let honest = branch(TAG, 2, 2);
         let outdated = branch(OUTDATED, 2, 2);
@@ -8190,46 +8429,73 @@ mod withheld_and_outdated_body_tests {
             );
         }
 
-        // A 1.7.4 body is no verdict; a 1.7.3 body past R is, on its header.
-        assert_eq!(verdict(&honest, &[first, second], Some(&tip.header)), None);
-        assert_eq!(verdict(&outdated, &[first], Some(&tip.header)), Some((outdated.headers[0].point(), source)));
-        assert_eq!(verdict(&outdated, &[second], Some(&tip.header)), Some((outdated.headers[1].point(), source)));
+        // A 1.7.4 body is delivered; a 1.7.3 body past R is the verdict, on
+        // its header.
+        assert_eq!(
+            judge(&honest, &[first, second], Some(&tip.header)),
+            Delivered(vec![honest.headers[0].hash, honest.headers[1].hash])
+        );
+        assert_eq!(judge(&outdated, &[first], Some(&tip.header)), Outdated(outdated.headers[0].point(), source));
+        assert_eq!(judge(&outdated, &[second], Some(&tip.header)), Outdated(outdated.headers[1].point(), source));
         // The lowest body past R of a response is the one judged.
-        assert_eq!(verdict(&outdated, &[first, second], Some(&tip.header)), Some((outdated.headers[0].point(), source)));
+        assert_eq!(judge(&outdated, &[first, second], Some(&tip.header)), Outdated(outdated.headers[0].point(), source));
+        // Nothing received, nothing judged.
+        assert_eq!(judge(&honest, &[], Some(&tip.header)), Unjudged);
 
         // The first body's parent is the plan's base: without it, or with
-        // another header in its place, the first body waits for the full
-        // check; a later body's parent is in the plan.
+        // another header in its place, the first body is not judged on the
+        // tag; a later body's parent is in the plan.
         let mut other_base = tip.header;
         other_base.nonce += 1;
-        assert_eq!(verdict(&outdated, &[first], None), None);
-        assert_eq!(verdict(&outdated, &[first], Some(&other_base)), None);
-        assert_eq!(verdict(&outdated, &[second], None), Some((outdated.headers[1].point(), source)));
+        assert_eq!(judge(&outdated, &[first], None), Unjudged);
+        assert_eq!(judge(&outdated, &[first], Some(&other_base)), Unjudged);
+        assert_eq!(judge(&honest, &[first], None), Unjudged);
+        assert_eq!(judge(&outdated, &[second], None), Outdated(outdated.headers[1].point(), source));
+        assert_eq!(judge(&honest, &[second], None), Delivered(vec![honest.headers[1].hash]));
+
+        // Below every tag (before J), a block is delivered without one.
+        let mut early = tip.header;
+        early.height = 1_000;
+        let first_early = block_on(&early, 0, false, early.active_slot_count, 2);
+        let second_early = block_on(&first_early.header, 0, false, early.active_slot_count, 2);
+        assert_eq!(jetsam_chain::consensus::validation::coinbase_version_tag_carried(&first_early, &early), Ok(None));
+        let below = branch_of(vec![first_early, second_early]);
+        assert_eq!(
+            judge(&below, &[1_001, 1_002], Some(&early)),
+            Delivered(vec![below.headers[0].hash, below.headers[1].hash])
+        );
 
         // A relay that put a 1.7.3 coinbase into an honest block: its
-        // transactions no longer recompute the header's tx_root, so only the
-        // source is at fault (judged when the suffix is applied).
+        // transactions no longer recompute the header's tx_root. Not the
+        // header's block: nothing proved against the header, the source
+        // served bytes of its own choosing.
         let mut relayed = honest.served[0].clone();
         relayed.transactions[0].body.outputs[0].amount =
             outdated.served[0].transactions[0].body.outputs[0].amount;
         let altered = honest.with_served(0, relayed);
-        assert_eq!(verdict(&altered, &[first], Some(&tip.header)), None);
+        assert_eq!(judge(&altered, &[first], Some(&tip.header)), Unusable(honest.headers[0].point(), source));
+        assert_eq!(judge(&altered, &[first], None), Unusable(honest.headers[0].point(), source));
 
-        // Another branch's 1.7.3 block served as an honest header's body:
-        // not that header's block.
+        // Another branch's 1.7.3 block served as an honest header's body.
         let swapped = honest.with_served(0, outdated.served[0].clone());
-        assert_eq!(verdict(&swapped, &[first], Some(&tip.header)), None);
+        assert_eq!(judge(&swapped, &[first], Some(&tip.header)), Unusable(honest.headers[0].point(), source));
+        // An outdated block among them still condemns its header.
+        let mixed = outdated.with_served(0, honest.served[0].clone());
+        assert_eq!(judge(&mixed, &[first, second], Some(&tip.header)), Outdated(outdated.headers[1].point(), source));
+        // A delivered body does not hide an unusable one.
+        let half = honest.with_served(1, outdated.served[1].clone());
+        assert_eq!(judge(&half, &[first, second], Some(&tip.header)), Unusable(honest.headers[1].point(), source));
 
         // A body the tag rule gives no answer on (its payment pays what an
-        // empty state requires, below what its parent's requires): no
-        // verdict here, though its tx_root recomputes.
+        // empty state requires, below what its parent's requires): neither a
+        // verdict nor a delivery, though its tx_root recomputes.
         let mut empty = tip.header;
         empty.active_slot_count = 0;
         let mut underpaid = block_on(&empty, OUTDATED, true, 0, 3);
         underpaid.header.prev_block_hash = tip.hash;
         assert!(jetsam_chain::consensus::validation::coinbase_version_tag_carried(&underpaid, &tip.header).is_err());
         assert!(jetsam_chain::try_compute_tx_root(&underpaid.transactions).is_ok_and(|root| root == underpaid.header.tx_root));
-        assert_eq!(verdict(&branch_of(vec![underpaid]), &[first], Some(&tip.header)), None);
+        assert_eq!(judge(&branch_of(vec![underpaid]), &[first], Some(&tip.header)), Unjudged);
 
         // Paying blocks: each one's fees read against its own parent. Read
         // against any other header, an honest block would look outdated (or
@@ -8248,13 +8514,13 @@ mod withheld_and_outdated_body_tests {
                 assert_eq!(carried_by(0, &plan.served[0].header), Ok(Some(false)));
             }
         }
-        assert_eq!(verdict(&honest, &[first], Some(&tip.header)), None);
-        assert_eq!(verdict(&honest, &[second], Some(&tip.header)), None);
-        assert_eq!(verdict(&outdated, &[first], Some(&tip.header)), Some((outdated.headers[0].point(), source)));
-        assert_eq!(verdict(&outdated, &[second], Some(&tip.header)), Some((outdated.headers[1].point(), source)));
+        assert_eq!(judge(&honest, &[first], Some(&tip.header)), Delivered(vec![honest.headers[0].hash]));
+        assert_eq!(judge(&honest, &[second], Some(&tip.header)), Delivered(vec![honest.headers[1].hash]));
+        assert_eq!(judge(&outdated, &[first], Some(&tip.header)), Outdated(outdated.headers[0].point(), source));
+        assert_eq!(judge(&outdated, &[second], Some(&tip.header)), Outdated(outdated.headers[1].point(), source));
     }
 
-    /// How a withholding source answers each request for what it advertised.
+    /// How a peer answers each request for what it advertised.
     #[derive(Clone, Copy, Debug)]
     enum Withholding {
         /// `Busy`, every time: never a transport failure, so its plan never
@@ -8262,38 +8528,84 @@ mod withheld_and_outdated_body_tests {
         Busy,
         /// Never: every request fails at the transport's deadline.
         Silent,
+        /// `Busy`, but every so often one request for bodies in full, with
+        /// the bytes it advertised (never the terminal).
+        Trickle(Duration),
+    }
+
+    /// One peer of a run: from `from` on, it announces `branch` every
+    /// `ANNOUNCE_EVERY` (its gossip, its answers to probes) and answers the
+    /// object requests addressed to it as `mode` says.
+    struct Relay {
+        peer: PeerId,
+        branch: Branch,
+        from: Duration,
+        mode: Withholding,
+    }
+
+    const ANNOUNCE_EVERY: Duration = Duration::from_secs(15);
+
+    impl Relay {
+        fn new(branch: &Branch, from: Duration, mode: Withholding) -> Self {
+            Self { peer: PeerId::random(), branch: branch.clone(), from, mode }
+        }
     }
 
     #[derive(Debug, Default)]
     struct Run {
+        /// How long mining was paused, in all.
         paused: Duration,
+        /// How many times it paused.
+        pauses: usize,
         resumed_at: Option<Duration>,
         extinct_at: Option<Duration>,
-        withholders: Option<Vec<PeerId>>,
+        withholders: Vec<PeerId>,
     }
 
-    /// Run `node` for `span` on the controlled clock. Every second `liar`
-    /// announces `branch` again (its gossip, its answers to probes); it
-    /// answers every object request as `mode` says; every 500 ms the
-    /// heartbeat runs. Measures how long mining stays paused.
-    fn run(node: &mut Node, liar: PeerId, branch: &Branch, mode: Withholding, span: Duration) -> Run {
+    /// Run `node` from `start` over `span` on the controlled clock: the
+    /// relays announce and answer, every 500 ms the heartbeat runs. Measures
+    /// how long, and how many times, mining stays paused.
+    fn run(node: &mut Node, relays: &[Relay], span: Duration) -> Run {
         let start = Instant::now();
         let mut pending: Vec<(ExactObjectRequest, u64)> = Vec::new();
+        let mut pending_plan = None;
+        let mut next_trickle = std::collections::HashMap::new();
         let mut result = Run::default();
+        let mut mining = node.mines();
         let mut at = Duration::ZERO;
         while at <= span {
             let ms = at.as_millis() as u64;
-            if ms % 1_000 == 0 {
-                node.announce(liar, branch);
+            for relay in relays {
+                if at >= relay.from && (at - relay.from).as_millis() % ANNOUNCE_EVERY.as_millis() == 0 {
+                    node.announce(relay.peer, &relay.branch);
+                }
             }
+            let mut deliveries = Vec::new();
             match node.active.as_mut() {
                 Some(sync) => {
+                    if pending_plan != Some(sync.plan_id()) {
+                        pending.clear();
+                        pending_plan = Some(sync.plan_id());
+                    }
                     for request in sync.schedule(ms) {
-                        match mode {
-                            Withholding::Busy => sync
+                        let relay = relays.iter().find(|relay| relay.peer == request.peer);
+                        let carries_body = request
+                            .objects
+                            .iter()
+                            .any(|object| matches!(object, ObjectId::BlockBody(_)));
+                        match relay.map_or(Withholding::Busy, |relay| relay.mode) {
+                            Withholding::Silent => pending.push((request, ms)),
+                            Withholding::Trickle(every)
+                                if carries_body
+                                    && at >= next_trickle.get(&request.peer).copied().unwrap_or(every) =>
+                            {
+                                next_trickle.insert(request.peer, at + every);
+                                let relay = relay.expect("a trickling relay");
+                                deliveries.push((relay.branch.answer_all(&request), request));
+                            }
+                            _ => sync
                                 .request_busy(request.token, request.peer, &request.objects, ms + 250)
                                 .unwrap(),
-                            Withholding::Silent => pending.push((request, ms)),
                         }
                     }
                     pending.retain(|(request, issued)| {
@@ -8309,14 +8621,24 @@ mod withheld_and_outdated_body_tests {
                 }
                 None => pending.clear(),
             }
+            for (payloads, request) in deliveries {
+                if node.active.is_some() {
+                    node.receive(&request, payloads, start + at);
+                }
+            }
             if let Some(withholders) = node.heartbeat(start + at) {
-                result.withholders = Some(withholders);
+                result.withholders.extend(withholders);
             }
             if node.mines() {
-                if result.resumed_at.is_none() && !result.paused.is_zero() {
+                if !mining && result.resumed_at.is_none() {
                     result.resumed_at = Some(at);
                 }
+                mining = true;
             } else {
+                if mining {
+                    result.pauses += 1;
+                }
+                mining = false;
                 result.paused += HEARTBEAT;
             }
             at += HEARTBEAT;
@@ -8327,67 +8649,161 @@ mod withheld_and_outdated_body_tests {
     /// (ii) The lying peer serves the headers of the outdated branch and
     /// withholds every body, answering `Busy` or nothing at all. Mining
     /// pauses for exactly `EXACT_PLAN_WITHHELD_AFTER`, the withholder is
-    /// quarantined, the unsupplied headers no longer hold the selection, and
-    /// over six hours mining never pauses again for that branch.
+    /// quarantined, the branch is withheld (kept, not selected), and over
+    /// six hours mining never pauses again for that branch.
     #[test]
     fn a_withheld_outdated_branch_pauses_mining_once_and_for_a_bounded_time() {
         const SPAN: Duration = Duration::from_secs(6 * 3_600);
         let outdated = branch(OUTDATED, 6, 4);
         let runs = [Withholding::Busy, Withholding::Silent].map(|mode| {
-            let liar = PeerId::random();
+            let relay = Relay::new(&outdated, Duration::ZERO, mode);
             let mut node = Node::new();
-            let run = run(&mut node, liar, &outdated, mode, SPAN);
-            (mode, liar, node, run)
+            let run = run(&mut node, std::slice::from_ref(&relay), SPAN);
+            (mode, relay.peer, node, run)
         });
         let report = runs
             .iter()
             .map(|(mode, _, _, run)| {
                 format!(
-                    "{mode:?}: paused {:?} of {SPAN:?}, resumed at {:?}, transport extinct at {:?}",
-                    run.paused, run.resumed_at, run.extinct_at
+                    "{mode:?}: paused {:?} of {SPAN:?} ({} pause), resumed at {:?}, transport extinct at {:?}",
+                    run.paused, run.pauses, run.resumed_at, run.extinct_at
                 )
             })
             .collect::<Vec<_>>();
         eprintln!("withheld outdated branch: {report:#?}");
         for (mode, liar, node, run) in &runs {
             assert_eq!(
-                (run.paused, run.resumed_at),
-                (EXACT_PLAN_WITHHELD_AFTER, Some(EXACT_PLAN_WITHHELD_AFTER)),
+                (run.paused, run.pauses, run.resumed_at),
+                (EXACT_PLAN_WITHHELD_AFTER, 1, Some(EXACT_PLAN_WITHHELD_AFTER)),
                 "{report:#?}"
             );
-            assert_eq!(run.withholders, Some(vec![*liar]), "{mode:?}");
+            assert_eq!(run.withholders, vec![*liar], "{mode:?}");
             assert!(node.rejected.contains(liar), "{mode:?}");
             assert_eq!(node.dag.best_tip(), committed().point(), "{mode:?}");
             assert!(!node.better_tip_unresolved(), "{mode:?}");
             assert_eq!(node.highest_announced, r() - 1, "{mode:?}");
             for header in &outdated.headers {
-                assert!(!node.dag.is_invalid(&header.hash), "forgotten, not condemned: nothing proved it invalid");
+                assert!(node.dag.is_withheld(&header.hash), "withheld: {mode:?}");
+                assert!(!node.dag.is_invalid(&header.hash), "not condemned: nothing proved it invalid");
             }
         }
     }
 
-    /// (ii) A branch that is merely slow is not poisoned: once its
-    /// withholder is let go, an honest provider brings the very same headers
-    /// back, and one that delivers an object every 100 s (each within the
-    /// window, the whole far beyond it) is never let go, nor is a plan that
-    /// holds everything and waits to be applied.
+    /// (1) Twenty identities, one after the other, relay the same branch and
+    /// withhold its bodies. Its headers are withheld after the first window:
+    /// relayed again they open no plan that holds mining, only a probation
+    /// that times out and quarantines each one. Mining pauses once, for one
+    /// window, whatever the number of identities.
+    #[test]
+    fn twenty_identities_relaying_one_withheld_branch_pause_mining_once() {
+        let outdated = branch(OUTDATED, 6, 11);
+        let relays = (0..20)
+            .map(|k| Relay::new(&outdated, Duration::from_secs(150 * k), Withholding::Busy))
+            .collect::<Vec<_>>();
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, Duration::from_secs(150 * 20 + 600));
+        eprintln!(
+            "twenty identities, one withheld branch: paused {:?} in {} pause(s), {} quarantined",
+            run.paused,
+            run.pauses,
+            node.rejected.len()
+        );
+        assert_eq!((run.paused, run.pauses), (EXACT_PLAN_WITHHELD_AFTER, 1), "{run:?}");
+        assert!(node.mines());
+        for relay in &relays {
+            assert!(node.rejected.contains(&relay.peer), "each withholder is let go");
+        }
+        for header in &outdated.headers {
+            assert!(node.dag.is_withheld(&header.hash));
+        }
+        assert_eq!(node.highest_announced, r() - 1, "a withheld relay raises nothing");
+    }
+
+    /// (1) The outdated miner extends its branch by one block every 180 s,
+    /// twenty times, and each extension is relayed by a new identity that
+    /// withholds the bodies. A descendant of a withheld header is withheld:
+    /// mining pauses once, for one window, whatever the number of blocks and
+    /// identities.
+    #[test]
+    fn an_outdated_branch_extended_twenty_times_through_new_identities_pauses_mining_once() {
+        let grown = branch(OUTDATED, 20, 12);
+        let relays = (0..20)
+            .map(|k| Relay::new(&grown.prefix(k + 1), Duration::from_secs(180 * k as u64), Withholding::Busy))
+            .collect::<Vec<_>>();
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, Duration::from_secs(180 * 20 + 600));
+        eprintln!(
+            "an outdated branch extended twenty times through twenty identities: paused {:?} in {} pause(s)",
+            run.paused, run.pauses
+        );
+        assert_eq!((run.paused, run.pauses), (EXACT_PLAN_WITHHELD_AFTER, 1), "{run:?}");
+        assert!(node.mines());
+        for header in &grown.headers {
+            assert!(node.dag.is_withheld(&header.hash), "height {}", header.header.height);
+            assert!(node.dag.get(&header.hash).is_some());
+        }
+        assert_eq!(node.dag.best_tip(), committed().point());
+        assert_eq!(node.highest_announced, r() - 1);
+    }
+
+    /// (2) Bodies are requested all at once and a source answers any request
+    /// in full, with bytes of its own choosing (it names their digest). Bytes
+    /// that are no block of the plan end it on arrival, its headers withheld;
+    /// they do not restart its window, one response every 100 s.
+    #[test]
+    fn bytes_that_are_no_block_of_the_plan_end_it_instead_of_holding_it() {
+        let outdated = branch(OUTDATED, 24, 13);
+        let other = branch(TAG, 24, 14);
+        let garbage = Branch::serving(outdated.headers.clone(), other.served.clone());
+        let every = Duration::from_secs(100);
+        let relay = Relay::new(&garbage, Duration::ZERO, Withholding::Trickle(every));
+        let mut node = Node::new();
+        let run = run(&mut node, std::slice::from_ref(&relay), Duration::from_secs(3_600));
+        eprintln!(
+            "bytes of no block, one response every {every:?}: paused {:?} in {} pause(s)",
+            run.paused, run.pauses
+        );
+        assert_eq!((run.paused, run.pauses), (every, 1), "{run:?}");
+        assert!(node.rejected.contains(&relay.peer));
+        for header in &outdated.headers {
+            assert!(node.dag.is_withheld(&header.hash));
+            assert!(!node.dag.is_invalid(&header.hash), "bytes of no block prove nothing of a header");
+        }
+    }
+
+    /// (ii) A branch that is merely slow is not poisoned. Withheld, it is
+    /// fetched on probation from the provider that relays it next, mining
+    /// going on; its first body releases it, and from then on its plan holds
+    /// mining like any other. A provider that delivers a body every 100 s
+    /// (each within the window, the whole far beyond it) is never let go,
+    /// nor is a plan that holds everything and waits to be applied.
     #[test]
     fn a_slow_branch_comes_back_from_an_honest_provider() {
         let honest = branch(TAG, 3, 5);
-        let (liar, provider) = (PeerId::random(), PeerId::random());
+        let provider = PeerId::random();
         let mut node = Node::new();
         let start = Instant::now();
-        let run = run(&mut node, liar, &honest, Withholding::Busy, EXACT_PLAN_WITHHELD_AFTER);
-        assert_eq!(run.withholders, Some(vec![liar]));
+        let liar = Relay::new(&honest, Duration::ZERO, Withholding::Busy);
+        let run = run(&mut node, std::slice::from_ref(&liar), EXACT_PLAN_WITHHELD_AFTER);
+        assert_eq!(run.withholders, vec![liar.peer]);
         assert!(node.mines());
 
+        // Relayed again by an honest provider: kept withheld, mining goes on,
+        // and the branch is fetched on probation.
         let updates = node.announce(provider, &honest);
-        assert!(matches!(updates.last(), Some(HeaderDagUpdate::NewBest { .. })), "{updates:?}");
-        assert!(!node.mines(), "the branch selects the tip again and its plan pauses mining");
+        assert!(updates.iter().all(|update| *update == HeaderDagUpdate::Duplicate), "{updates:?}");
+        let mut at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
+        assert_eq!(node.heartbeat(start + at), None);
+        assert_eq!(
+            node.active.as_ref().map(|sync| sync.plan().target()),
+            Some(honest.headers[2].point()),
+            "fetched on probation"
+        );
+        assert!(!node.holds_mining());
+        assert!(node.mines(), "a plan on probation pauses nothing");
 
         // One response every 100 s (at least two: a terminal travels in a
         // request of its own), from the plan's own fresh window.
-        let mut at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
         let limit = at + Duration::from_secs(3_600);
         let mut next_delivery = at + Duration::from_secs(100);
         let mut queue = std::collections::VecDeque::new();
@@ -8395,19 +8811,35 @@ mod withheld_and_outdated_body_tests {
         while !node.active.as_ref().unwrap().is_complete() {
             assert!(at < limit, "the honest provider completes the plan");
             queue.extend(requests_for(&mut node, at.as_millis() as u64));
-            if at >= next_delivery {
-                if let Some(request) = queue.pop_front() {
-                    assert_eq!(node.receive(&request, honest.answer_all(&request)), None);
+            if at >= next_delivery && !queue.is_empty() {
+                // Its bodies first: only a delivered body keeps the window
+                // open, a terminal is checked when the suffix is applied.
+                let index = queue
+                    .iter()
+                    .position(|request: &ExactObjectRequest| {
+                        request.objects.iter().any(|object| matches!(object, ObjectId::BlockBody(_)))
+                    })
+                    .unwrap_or(0);
+                if let Some(request) = queue.remove(index) {
+                    let judged = node.receive(&request, honest.answer_all(&request), start + at);
+                    assert!(
+                        matches!(judged, ReceivedSuffixBodies::Delivered(_) | ReceivedSuffixBodies::Unjudged),
+                        "{judged:?}"
+                    );
                     responses += 1;
                     next_delivery = at + Duration::from_secs(100);
                 }
             }
             assert_eq!(node.heartbeat(start + at), None, "never let go at {at:?}");
             assert!(node.active.is_some(), "at {at:?}");
+            // Before its first body the plan is on probation; after it, the
+            // branch is released and its plan holds mining.
+            let released = !node.dag.is_withheld(&honest.headers[0].hash);
+            assert_eq!(node.mines(), !released, "at {at:?}");
             at += HEARTBEAT;
         }
         assert!(responses >= 2, "{responses} responses, 100 s apart");
-        assert!(node.active.as_ref().unwrap().is_complete());
+        assert_eq!(node.dag.best_tip(), honest.headers[2].point(), "selected again");
         // Complete, waiting to be applied (matrices, the selected tip moving):
         // nothing is withheld any more.
         let waited_until = at + 10 * EXACT_PLAN_WITHHELD_AFTER;
@@ -8419,6 +8851,116 @@ mod withheld_and_outdated_body_tests {
         assert!(!node.rejected.contains(&provider));
         for header in &honest.headers {
             assert!(!node.dag.is_invalid(&header.hash));
+            assert!(!node.dag.is_withheld(&header.hash));
+        }
+    }
+
+    /// (1) A body releases a withheld branch once per header: a provider
+    /// serving the same body again releases nothing (its probation pauses
+    /// nothing and times out), and only a body not seen before brings the
+    /// branch back, each one for at most one window.
+    #[test]
+    fn a_body_releases_a_withheld_branch_once() {
+        let honest = branch(TAG, 3, 15);
+        let mut node = Node::new();
+        let start = Instant::now();
+        let liar = Relay::new(&honest, Duration::ZERO, Withholding::Busy);
+        run(&mut node, std::slice::from_ref(&liar), EXACT_PLAN_WITHHELD_AFTER);
+        assert!(node.dag.is_withheld(&honest.headers[0].hash));
+        let mut at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
+
+        // Each provider delivers the bodies of `heights` at once, then
+        // withholds the rest. Returns how long mining paused meanwhile.
+        let mut serve = |node: &mut Node, heights: &[u64]| {
+            let provider = PeerId::random();
+            node.announce(provider, &honest);
+            let mut paused = Duration::ZERO;
+            let mut served = false;
+            let until = at + 3 * EXACT_PLAN_WITHHELD_AFTER;
+            while at <= until {
+                let ms = at.as_millis() as u64;
+                for request in requests_for(node, ms) {
+                    if !served && request.objects.iter().any(|object| matches!(object, ObjectId::BlockBody(body) if heights.contains(&body.claim.height))) {
+                        served = true;
+                        node.receive(&request, honest.answer(&request, heights, false), start + at);
+                    } else if let Some(sync) = node.active.as_mut() {
+                        let _ = sync.request_busy(request.token, request.peer, &request.objects, ms + 250);
+                    }
+                }
+                let let_go = node.heartbeat(start + at);
+                if !node.mines() {
+                    paused += HEARTBEAT;
+                }
+                at += HEARTBEAT;
+                if let_go.is_some_and(|withholders| withholders.contains(&provider)) {
+                    break;
+                }
+            }
+            assert!(served, "the provider's body was asked for");
+            assert!(node.rejected.contains(&provider), "it withheld the rest");
+            assert!(node.dag.is_withheld(&honest.headers[0].hash));
+            paused
+        };
+
+        let first = serve(&mut node, &[r()]);
+        assert_eq!(first, EXACT_PLAN_WITHHELD_AFTER, "released by its first body, then withheld anew");
+        let again = serve(&mut node, &[r()]);
+        assert_eq!(again, Duration::ZERO, "the same body releases nothing");
+        let next = serve(&mut node, &[r() + 1]);
+        assert_eq!(next, EXACT_PLAN_WITHHELD_AFTER, "a body not seen before releases it once more");
+    }
+
+    /// (1) A plan on probation gives way to the selected chain: an honest
+    /// block on the committed tip, lighter than the withheld branch, takes
+    /// the slot and is fetched at once.
+    #[test]
+    fn a_plan_on_probation_gives_way_to_the_selected_chain() {
+        let outdated = branch(OUTDATED, 3, 16);
+        let honest = branch(TAG, 1, 17);
+        let mut node = Node::new();
+        let start = Instant::now();
+        let liar = Relay::new(&outdated, Duration::ZERO, Withholding::Busy);
+        run(&mut node, std::slice::from_ref(&liar), EXACT_PLAN_WITHHELD_AFTER);
+        node.announce(PeerId::random(), &outdated);
+        let at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
+        node.heartbeat(start + at);
+        assert_eq!(node.active.as_ref().map(|sync| sync.plan().target()), Some(outdated.headers[2].point()));
+        assert!(node.mines());
+
+        let provider = PeerId::random();
+        node.announce(provider, &honest);
+        assert_eq!(
+            node.active.as_ref().map(|sync| sync.plan().target()),
+            Some(honest.headers[0].point()),
+            "the selected chain takes the slot"
+        );
+        assert!(!node.mines(), "and holds mining until it is fetched");
+        // No probation takes the slot back while a plan is in flight.
+        node.heartbeat(start + at);
+        assert_eq!(node.active.as_ref().map(|sync| sync.plan().target()), Some(honest.headers[0].point()));
+        for request in requests_for(&mut node, at.as_millis() as u64) {
+            node.receive(&request, honest.answer_all(&request), start + at);
+        }
+        assert!(node.active.as_ref().is_some_and(SuffixSync::is_complete));
+    }
+
+    /// (1) A withheld branch beyond exact reach (past the retained serving
+    /// depth) is not fetched on probation: snapshot sync is how a node
+    /// reaches such a target, never an exact plan.
+    #[test]
+    fn a_withheld_branch_beyond_exact_reach_is_not_fetched_on_probation() {
+        let depth = jetsam_chain::consensus::params::RETAINED_BLOCK_SERVING_DEPTH as usize;
+        let start = Instant::now();
+        for (len, fetched) in [(depth, true), (depth + 1, false)] {
+            let far = branch(OUTDATED, len, 18 + len as u128);
+            let liar = Relay::new(&far, Duration::ZERO, Withholding::Busy);
+            let mut node = Node::new();
+            run(&mut node, std::slice::from_ref(&liar), EXACT_PLAN_WITHHELD_AFTER);
+            assert!(node.dag.is_withheld(&far.headers[len - 1].hash));
+            node.announce(PeerId::random(), &far);
+            node.heartbeat(start + EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT);
+            assert_eq!(node.active.is_some(), fetched, "{len} blocks");
+            assert!(node.mines());
         }
     }
 
@@ -8447,7 +8989,10 @@ mod withheld_and_outdated_body_tests {
             let ms = at.as_millis() as u64;
             for request in requests_for(&mut node, ms) {
                 if request.peer == partial {
-                    assert_eq!(node.receive(&request, first.answer(&request, &[r()], false)), None);
+                    assert_eq!(
+                        node.receive(&request, first.answer(&request, &[r()], false), start + at),
+                        ReceivedSuffixBodies::Delivered(vec![first.headers[0].hash])
+                    );
                     delivered_at.get_or_insert(at);
                 } else {
                     let sync = node.active.as_mut().unwrap();
@@ -8459,12 +9004,15 @@ mod withheld_and_outdated_body_tests {
                 assert_eq!(withholders, vec![liar]);
                 assert!(!node.rejected.contains(&partial));
                 assert!(node.rejected.contains(&liar));
-                assert_eq!(at, delivered_at + EXACT_PLAN_WITHHELD_AFTER, "the window runs from the last object received");
+                assert_eq!(at, delivered_at + EXACT_PLAN_WITHHELD_AFTER, "the window runs from the last body delivered");
                 break;
             }
             at += HEARTBEAT;
         }
-        assert!(node.active.is_none(), "let go within three windows");
+        assert!(
+            node.active.as_ref().is_none_or(|sync| !suffix_plan_holds_mining(Some(sync), &node.dag)),
+            "let go within three windows"
+        );
 
         // A heavier branch replaces a plan already 100 s old: the new plan's
         // window starts with it.
@@ -8493,7 +9041,7 @@ mod withheld_and_outdated_body_tests {
             }
             at += HEARTBEAT;
         }
-        assert!(node.active.is_none());
+        assert!(node.dag.is_withheld(&heavier.headers[2].hash));
     }
 }
 
@@ -15414,11 +15962,14 @@ async fn handle_p2p_events(
                     // data plan has actually been admitted. This prevents a
                     // header-only source from pinning miners in sync forever.
                     mining_peer_quorum.observe_compatible(from);
-                    // A header already proved invalid (M3.10) is no target:
-                    // re-announcing it must not hold this node behind it.
-                    if header_dag.is_invalid(&jetsam_chain::block_id(&announced_header))
-                        || header_dag.is_invalid(&announced_header.prev_block_hash)
-                    {
+                    // A header already proved invalid (M3.10), or withheld
+                    // (v1.7.4), is no target: re-announcing it must not hold
+                    // this node behind it.
+                    if header_is_dismissed(
+                        &header_dag,
+                        &jetsam_chain::block_id(&announced_header),
+                        &announced_header.prev_block_hash,
+                    ) {
                         continue;
                     }
                     record_authenticated_height!(height, from);
@@ -15502,6 +16053,7 @@ async fn handle_p2p_events(
                                 let domain = peer_failure_domains.get(&from).copied().unwrap_or(
                                     jetsam_node::networking::FailureDomain(u64::MAX),
                                 );
+                                yield_withheld_probation(&mut active_suffix_sync, &header_dag);
                                 match admit_exact_suffix_offer(
                                     &mut active_suffix_sync,
                                     from,
@@ -15678,39 +16230,78 @@ async fn handle_p2p_events(
                         if received > 0 {
                             suffix_plan_last_progress = Some(Instant::now());
                             suffix_provider_discovery_rounds = 0;
-                            // v1.7.4: a body is judged as it arrives; one
-                            // body past R of a relayed 1.7.3 branch drops it
-                            // (`retire_suffix_on_outdated_body`).
+                            // v1.7.4: a body is judged as it arrives
+                            // (`settle_received_suffix_bodies`).
                             let base_height = sync.plan().base().height;
-                            let (base_header, committed_height) = {
+                            let (base_header, committed) = {
                                 let ctx = chain.read().await;
                                 (
                                     ctx.get_header_from_store(base_height).ok().flatten(),
-                                    ctx.tip_height(),
+                                    jetsam_node::networking::ChainPoint::new(
+                                        ctx.tip_height(),
+                                        ctx.tip_hash(),
+                                    ),
                                 )
                             };
-                            if let Some((block, source)) = retire_suffix_on_outdated_body(
+                            let held_before =
+                                suffix_plan_holds_mining(active_suffix_sync.as_ref(), &header_dag);
+                            match settle_received_suffix_bodies(
                                 &mut active_suffix_sync,
+                                &mut suffix_plan_receipt_clock,
+                                Instant::now(),
                                 &response_objects,
                                 base_header.as_ref(),
                                 &mut header_dag,
                                 &mut rejected_suffix_object_peers,
                                 &mut highest_announced,
-                                committed_height,
+                                committed,
                             ) {
-                                suffix_plan_last_progress = None;
-                                suffix_provider_discovery_rounds = 0;
-                                suffix_inventory_probe_peers.clear();
-                                mining_peer_quorum.resolve_committed_view();
-                                tracing::warn!(
-                                    peer = %source,
-                                    height = block.height,
-                                    hash = %hex::encode(&block.hash[..8]),
-                                    best_height = header_dag.best_tip().height,
-                                    "exact suffix body built by an outdated node version: its \
-                                     branch is dropped on this one body and its source quarantined"
-                                );
-                                continue;
+                                ReceivedSuffixBodies::Outdated(block, source) => {
+                                    suffix_plan_last_progress = None;
+                                    suffix_provider_discovery_rounds = 0;
+                                    suffix_inventory_probe_peers.clear();
+                                    mining_peer_quorum.resolve_committed_view();
+                                    tracing::warn!(
+                                        peer = %source,
+                                        height = block.height,
+                                        hash = %hex::encode(&block.hash[..8]),
+                                        best_height = header_dag.best_tip().height,
+                                        "exact suffix body built by an outdated node version: \
+                                         its branch is dropped on this one body and its source \
+                                         quarantined"
+                                    );
+                                    continue;
+                                }
+                                ReceivedSuffixBodies::Unusable(block, source) => {
+                                    suffix_plan_last_progress = None;
+                                    suffix_provider_discovery_rounds = 0;
+                                    suffix_inventory_probe_peers.clear();
+                                    mining_peer_quorum.resolve_committed_view();
+                                    tracing::warn!(
+                                        peer = %source,
+                                        height = block.height,
+                                        hash = %hex::encode(&block.hash[..8]),
+                                        best_height = header_dag.best_tip().height,
+                                        "exact suffix body is not the block its header promises: \
+                                         its source is quarantined and the plan's headers withheld \
+                                         until a body brings them back"
+                                    );
+                                    continue;
+                                }
+                                ReceivedSuffixBodies::Delivered(_)
+                                    if !held_before
+                                        && suffix_plan_holds_mining(
+                                            active_suffix_sync.as_ref(),
+                                            &header_dag,
+                                        ) =>
+                                {
+                                    tracing::info!(
+                                        best_height = header_dag.best_tip().height,
+                                        "a withheld branch delivered a body: it is selectable again"
+                                    );
+                                }
+                                ReceivedSuffixBodies::Delivered(_)
+                                | ReceivedSuffixBodies::Unjudged => {}
                             }
                         }
                         let Some(sync) = active_suffix_sync.as_mut() else {
@@ -16706,7 +17297,12 @@ async fn handle_p2p_events(
                 .await;
                 match plan {
                     Ok(HeaderInventoryPlan::Confirmed { tip }) => {
-                        if active_suffix_sync.is_none() && tip.height >= highest_announced {
+                        if tip_confirmation_allowed(
+                            active_suffix_sync.as_ref(),
+                            &header_dag,
+                            tip.height,
+                            highest_announced,
+                        ) {
                             clear_manifest_round_state!();
                             mark_initial_sync_ready(&initial_sync_ready);
                             mining_peer_quorum.confirm_tip(from, tip.height, tip.hash);
@@ -16796,7 +17392,10 @@ async fn handle_p2p_events(
                                 "validated object inventory was not attached to HeaderDAG"
                             );
                         }
-                        if !header_dag.is_invalid(&target.hash) {
+                        let target_parent = headers
+                            .last()
+                            .map_or([0; 32], |header| header.header.prev_block_hash);
+                        if !header_is_dismissed(&header_dag, &target.hash, &target_parent) {
                             record_authenticated_height!(target.height, from);
                         }
 
@@ -16868,16 +17467,8 @@ async fn handle_p2p_events(
                         mining_peer_quorum.observe_compatible(from);
 
                         let selected_rebase_base = (base != old_tip).then_some(base);
-                        let needs_snapshot = if base == old_tip {
-                            gap_requires_snapshot_sync(old_tip.height, target.height)
-                        } else {
-                            old_tip.height.saturating_sub(base.height)
-                                > jetsam_chain::consensus::params::CONSENSUS_FINALITY_DEPTH
-                                || headers.len()
-                                    > jetsam_chain::consensus::params::CONSENSUS_FINALITY_DEPTH
-                                        as usize
-                                        * 2
-                        };
+                        let needs_snapshot =
+                            suffix_needs_snapshot(old_tip, base, target, headers.len());
 
                         // A snapshot manifest can race ahead of the header
                         // control plane after restart. If HeaderDAG later
@@ -16996,6 +17587,7 @@ async fn handle_p2p_events(
                                     .copied()
                                     .unwrap_or(jetsam_node::networking::FailureDomain(u64::MAX));
                                 clear_manifest_round_state!();
+                                yield_withheld_probation(&mut active_suffix_sync, &header_dag);
                                 match admit_exact_suffix_offer(
                                     &mut active_suffix_sync,
                                     terminal_peer,
@@ -20452,7 +21044,40 @@ async fn handle_p2p_events(
                      provider can bring them back)"
                 );
             }
-            let unresolved_canonical_work = active_suffix_sync.is_some()
+            // v1.7.4: with nothing else in flight, a withheld branch heavier
+            // than the selection is fetched on probation; mining goes on.
+            if exact_suffix_apply_inflight.is_none()
+                && !snapshot_plan_active!()
+                && !header_dag_faulted
+                && *initial_sync_ready.borrow()
+            {
+                if let Some(target) = start_withheld_probation(
+                    &mut active_suffix_sync,
+                    &header_dag,
+                    jetsam_node::networking::ChainPoint::new(our_height, our_hash),
+                    |peer| {
+                        peer_failure_domains
+                            .get(&peer)
+                            .copied()
+                            .unwrap_or(jetsam_node::networking::FailureDomain(u64::MAX))
+                    },
+                ) {
+                    suffix_plan_last_progress = Some(now);
+                    suffix_provider_discovery_rounds = 0;
+                    suffix_inventory_probe_peers.clear();
+                    tracing::info!(
+                        target_height = target.height,
+                        target_hash = %hex::encode(&target.hash[..8]),
+                        "fetching a withheld branch on probation; mining goes on until a body \
+                         of it arrives"
+                    );
+                    if let Some(sync) = active_suffix_sync.as_mut() {
+                        dispatch_exact_suffix_requests(sync, &p2p_cmd);
+                    }
+                }
+            }
+            let unresolved_canonical_work =
+                suffix_plan_holds_mining(active_suffix_sync.as_ref(), &header_dag)
                 || exact_suffix_apply_inflight.is_some()
                 || header_dag_faulted
                 || pending_manifest.is_some()
@@ -21059,8 +21684,13 @@ async fn handle_p2p_events(
             // probes still bootstrap discovery; once a snapshot, suffix, or
             // reorg session is active, the readiness gate can safely remain
             // closed until that exact canonical transition has completed.
-            let canonical_sync_idle = active_suffix_sync.is_none()
-                && exact_suffix_apply_inflight.is_none()
+            // v1.7.4: a plan on probation is no such transition: it holds
+            // nothing, and the confirmations it would let lapse (45 s) would
+            // stop mining for each withheld branch a new identity relays.
+            let canonical_sync_idle = !suffix_plan_holds_mining(
+                active_suffix_sync.as_ref(),
+                &header_dag,
+            ) && exact_suffix_apply_inflight.is_none()
                 && pending_manifest.is_none()
                 && pending_snapshot_header_sync.is_none()
                 && snapshot_header_pipeline.is_none()

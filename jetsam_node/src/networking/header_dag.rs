@@ -53,6 +53,9 @@ pub enum HeaderDagUpdate {
     /// The header, or its parent, was condemned by [`HeaderDag::invalidate`]:
     /// it is not retained and can never be selected.
     Invalid,
+    /// The header, or its parent, was withheld ([`HeaderDag::withhold`]): it
+    /// is retained but not selected until a body releases its branch.
+    Withheld,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -92,6 +95,15 @@ pub struct HeaderDag {
     /// Headers whose block was proved invalid (a body refused by a native
     /// rule under a verified terminal), with every descendant seen since.
     invalid: HashSet<Hash32>,
+    /// v1.7.4: headers whose exact plan was delivered none of their blocks in
+    /// time (or bytes that are none of them), with every descendant seen
+    /// since. Retained, never selected: a header is a promise of a block, and
+    /// a branch nobody delivers must not pause mining again each time another
+    /// peer relays it or its miner extends it. Only a body brings it back
+    /// ([`Self::release_withheld`]).
+    withheld: HashSet<Hash32>,
+    /// v1.7.4: the headers whose own body released their branch, once each.
+    released: HashSet<Hash32>,
     /// Availability hints are deliberately subordinate to the validated DAG.
     /// They can select a byte source, never a branch or a cumulative-work view.
     inventories: HashMap<Hash32, HashMap<PeerId, HeaderInventoryRecord>>,
@@ -108,6 +120,8 @@ impl HeaderDag {
             best_work: finalized_work,
             nodes: HashMap::new(),
             invalid: HashSet::new(),
+            withheld: HashSet::new(),
+            released: HashSet::new(),
             inventories: HashMap::new(),
             max_nodes,
         }
@@ -206,23 +220,108 @@ impl HeaderDag {
         }
     }
 
-    /// Remove `hash` and every descendant the DAG holds; returns them.
-    fn remove_with_descendants(&mut self, hash: &Hash32) -> HashSet<Hash32> {
-        let mut removed = HashSet::from([*hash]);
+    /// v1.7.4: withhold `headers` (the headers of an exact plan that was
+    /// delivered none of their blocks in time, or bytes that are none of
+    /// them) and every descendant the DAG holds.
+    /// They stay, so that a peer relaying them again or a miner extending
+    /// them brings nothing new ([`Self::insert`] gives a child the same
+    /// status), but no withheld header is selected: no exact plan is formed
+    /// toward it and mining does not wait on it. Nothing proved them invalid,
+    /// so a body brings them back ([`Self::release_withheld`]). The finalized
+    /// point is never withheld. Returns whether the best tip changed.
+    pub fn withhold(&mut self, headers: impl IntoIterator<Item = Hash32>) -> bool {
+        let roots = headers
+            .into_iter()
+            .filter(|hash| *hash != self.finalized.hash)
+            .collect();
+        let withheld = self.with_descendants(roots);
+        self.withheld.extend(withheld);
+        self.reselect_best()
+    }
+
+    /// Whether `hash` is withheld ([`Self::withhold`]).
+    pub fn is_withheld(&self, hash: &Hash32) -> bool {
+        self.withheld.contains(hash)
+    }
+
+    /// v1.7.4: a body received for the withheld header `hash`, the block its
+    /// header promised (the caller checked it), releases that header's branch:
+    /// its withheld ancestors and its descendants are selectable again. Once
+    /// per header: the same body served again releases nothing, so a branch
+    /// withheld anew comes back only with a block not seen before, and each
+    /// such block costs its miner the work of a real one. Returns whether the
+    /// branch was released.
+    pub fn release_withheld(&mut self, hash: &Hash32) -> bool {
+        if !self.withheld.contains(hash) || !self.released.insert(*hash) {
+            return false;
+        }
+        let mut lifted = self.with_descendants(HashSet::from([*hash]));
+        let mut cursor = *hash;
+        while let Some(node) = self.nodes.get(&cursor) {
+            cursor = node.header.prev_block_hash;
+            if !self.withheld.contains(&cursor) {
+                break;
+            }
+            lifted.insert(cursor);
+        }
+        for hash in &lifted {
+            self.withheld.remove(hash);
+        }
+        self.reselect_best();
+        true
+    }
+
+    /// v1.7.4: the heaviest withheld tip, when it outweighs the selected one,
+    /// and its path from the common ancestor with `committed`: what a plan on
+    /// probation fetches, mining going on meanwhile, to learn whether a body
+    /// of it exists. `None` when no withheld branch outweighs the selection.
+    pub fn withheld_path_from(
+        &self,
+        committed: ChainPoint,
+    ) -> Option<(ChainPoint, Vec<ValidatedHeader>)> {
+        let (mut tip, mut tip_work) = (self.best, self.best_work);
+        for node in self
+            .nodes
+            .values()
+            .filter(|node| self.withheld.contains(&node.hash))
+        {
+            if matches!(
+                choose_chain_by_work(&node.cumulative_work, &node.hash, &tip_work, &tip.hash),
+                ChainChoice::A
+            ) {
+                tip = node.point();
+                tip_work = node.cumulative_work;
+            }
+        }
+        if tip == self.best {
+            return None;
+        }
+        let ancestor = self.common_ancestor(committed, tip).ok()?;
+        let path = self.path_from(ancestor, tip).ok()?;
+        Some((ancestor, path))
+    }
+
+    /// `roots` and every descendant of them the DAG holds.
+    fn with_descendants(&self, mut roots: HashSet<Hash32>) -> HashSet<Hash32> {
         loop {
             let descendants: Vec<Hash32> = self
                 .nodes
                 .values()
                 .filter(|node| {
-                    !removed.contains(&node.hash) && removed.contains(&node.header.prev_block_hash)
+                    !roots.contains(&node.hash) && roots.contains(&node.header.prev_block_hash)
                 })
                 .map(|node| node.hash)
                 .collect();
             if descendants.is_empty() {
-                break;
+                return roots;
             }
-            removed.extend(descendants);
+            roots.extend(descendants);
         }
+    }
+
+    /// Remove `hash` and every descendant the DAG holds; returns them.
+    fn remove_with_descendants(&mut self, hash: &Hash32) -> HashSet<Hash32> {
+        let removed = self.with_descendants(HashSet::from([*hash]));
         for hash in &removed {
             self.nodes.remove(hash);
             self.inventories.remove(hash);
@@ -235,7 +334,11 @@ impl HeaderDag {
     fn reselect_best(&mut self) -> bool {
         let previous = self.best;
         let (mut best, mut best_work) = (self.finalized, self.finalized_work);
-        for node in self.nodes.values() {
+        for node in self
+            .nodes
+            .values()
+            .filter(|node| !self.withheld.contains(&node.hash))
+        {
             if matches!(
                 choose_chain_by_work(&node.cumulative_work, &node.hash, &best_work, &best.hash),
                 ChainChoice::A
@@ -445,6 +548,10 @@ impl HeaderDag {
                 Err(HeaderDagError::HashCollision)
             };
         }
+        // A withheld header comes back withheld, and a child inherits it:
+        // the extension of a branch nobody delivers promises no more.
+        let withheld = self.withheld.contains(&candidate.hash)
+            || self.withheld.contains(&candidate.header.prev_block_hash);
 
         let (parent, parent_work) = if candidate.header.prev_block_hash == self.finalized.hash {
             (self.finalized, self.finalized_work)
@@ -474,6 +581,10 @@ impl HeaderDag {
         let candidate_point = candidate.point();
         let candidate_work = candidate.cumulative_work;
         self.nodes.insert(candidate.hash, candidate);
+        if withheld {
+            self.withheld.insert(candidate.hash);
+            return Ok(HeaderDagUpdate::Withheld);
+        }
         if matches!(
             choose_chain_by_work(
                 &candidate_work,
@@ -944,6 +1055,80 @@ mod tests {
         dag.advertise_inventory(PeerId::random(), &[inventory(stripped_2, 2, true)]).unwrap();
         assert!(!dag.forget_unsupplied_branch(&stripped_2.hash, &applied.hash));
         assert_eq!(dag.best_tip(), stripped_2.point());
+    }
+
+    /// v1.7.4: a withheld branch is kept but never selected; relayed again,
+    /// extended, or evicted and relayed, it comes back withheld, while a
+    /// lighter honest block is selected; a body releases it whole, once per
+    /// header.
+    #[test]
+    fn a_withheld_branch_is_kept_unselected_until_a_body_releases_it_once() {
+        let genesis = genesis_header();
+        let finalized = ChainPoint::new(0, block_id(&genesis));
+        let mut dag = HeaderDag::new(finalized, [1; 32], 16);
+        let honest_1 = child(genesis, [1; 32], 1);
+        dag.insert(honest_1).unwrap();
+        let held_2 = child(honest_1.header, honest_1.cumulative_work, 2);
+        let held_3 = child(held_2.header, held_2.cumulative_work, 3);
+        dag.insert(held_2).unwrap();
+        dag.insert(held_3).unwrap();
+        assert_eq!(dag.best_tip(), held_3.point());
+
+        // Withholding the root withholds what the DAG holds above it.
+        assert!(dag.withhold([held_2.hash]));
+        assert_eq!(dag.best_tip(), honest_1.point());
+        assert!(dag.is_withheld(&held_2.hash) && dag.is_withheld(&held_3.hash));
+        assert!(dag.get(&held_3.hash).is_some(), "kept");
+        assert!(!dag.is_invalid(&held_2.hash), "nothing proved it invalid");
+        assert_eq!(
+            dag.withheld_path_from(honest_1.point()),
+            Some((honest_1.point(), vec![held_2, held_3]))
+        );
+        assert_eq!(dag.insert(held_3), Ok(HeaderDagUpdate::Duplicate));
+        let held_4 = child(held_3.header, held_3.cumulative_work, 4);
+        assert_eq!(dag.insert(held_4), Ok(HeaderDagUpdate::Withheld));
+        assert!(dag.is_withheld(&held_4.hash));
+        dag.forget(&held_4.hash);
+        assert!(dag.get(&held_4.hash).is_none());
+        assert_eq!(dag.insert(held_4), Ok(HeaderDagUpdate::Withheld));
+        assert_eq!(dag.best_tip(), honest_1.point());
+
+        // The honest chain goes on under the heavier withheld branch.
+        let honest_2 = child(honest_1.header, honest_1.cumulative_work, 5);
+        assert!(matches!(
+            dag.insert(honest_2).unwrap(),
+            HeaderDagUpdate::NewBest { best, .. } if best == honest_2.point()
+        ));
+        assert_eq!(
+            dag.withheld_path_from(honest_2.point()),
+            Some((honest_1.point(), vec![held_2, held_3, held_4]))
+        );
+
+        // A body of the middle header releases its ancestor and descendant.
+        assert!(dag.release_withheld(&held_3.hash));
+        for header in [held_2, held_3, held_4] {
+            assert!(!dag.is_withheld(&header.hash));
+        }
+        assert_eq!(dag.best_tip(), held_4.point());
+        assert_eq!(dag.withheld_path_from(honest_2.point()), None);
+
+        // Withheld again: the same body releases nothing, another one does.
+        assert!(dag.withhold([held_2.hash, held_3.hash, held_4.hash]));
+        assert_eq!(dag.best_tip(), honest_2.point());
+        assert!(!dag.release_withheld(&held_3.hash));
+        assert!(dag.is_withheld(&held_2.hash));
+        assert_eq!(dag.best_tip(), honest_2.point());
+        assert!(dag.release_withheld(&held_4.hash));
+        assert_eq!(dag.best_tip(), held_4.point());
+
+        // Only a withheld header is released; a lighter withheld branch is
+        // nothing to fetch; the finalized point is never withheld.
+        assert!(!dag.release_withheld(&honest_2.hash));
+        assert!(!dag.withhold([honest_2.hash]));
+        assert!(dag.is_withheld(&honest_2.hash));
+        assert_eq!(dag.withheld_path_from(held_4.point()), None);
+        dag.withhold([finalized.hash]);
+        assert!(!dag.is_withheld(&finalized.hash));
     }
 
     /// v1.7 gate 1: the bytes a body provider advertises are told apart. The
