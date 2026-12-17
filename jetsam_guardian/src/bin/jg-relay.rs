@@ -1818,10 +1818,31 @@ fn signed_test_prover(cfg: &RelayConfig, l1: &L1, tx: &L1Tx) -> anyhow::Result<r
     Ok(relayer::SignedTestProver::new(key, cp_vkey, claim_vkey))
 }
 
+/// The word before an error that ends the process: `refusé` for the cold key signed by hand (`cosign --manual`: the
+/// operator's own "no", or a signature file already there, is a refusal, not the relayer dying), `fatal` otherwise.
+/// Either way the exit status stays 1: a script never takes a refusal for a signature.
+fn exit_word(args: &[String]) -> &'static str {
+    if args.get(1).map(String::as_str) == Some("cosign") && args.iter().any(|a| a == "--manual") { "refusé" } else { "fatal" }
+}
+
 fn main() {
     if let Err(e) = run() {
-        log(&format!("fatal: {e:#}"));
+        log(&format!("{}: {e:#}", exit_word(&std::env::args().collect::<Vec<_>>())));
         std::process::exit(1);
     }
 }
 
+
+#[cfg(test)]
+mod exit_word_tests {
+    use super::exit_word;
+    fn args(a: &[&str]) -> Vec<String> { a.iter().map(|s| s.to_string()).collect() }
+
+    /// The operator's own refusal (or an existing signature file) at the cold key is not the relayer dying.
+    #[test]
+    fn a_manual_cosign_that_ends_in_an_error_says_refused_not_fatal() {
+        assert_eq!(exit_word(&args(&["jg-relay", "cosign", "--config", "c.toml", "--manual", "r.json", "s.txt"])), "refusé");
+        assert_eq!(exit_word(&args(&["jg-relay", "--config", "r1.toml"])), "fatal");
+        assert_eq!(exit_word(&args(&["jg-relay", "cosign", "--config", "c.toml"])), "fatal");
+    }
+}
