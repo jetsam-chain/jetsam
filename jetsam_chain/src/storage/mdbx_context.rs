@@ -3415,7 +3415,7 @@ impl MdbxChainContext {
         if !crate::consensus::params::snapshot_boundary_crossings_pinned(
             tip_height,
             crate::consensus::emission::coinbase_version_tags(),
-            crate::consensus::params::HARD_CHECKPOINTS,
+            crate::consensus::params::hard_checkpoints(),
         ) {
             return Err(MdbxContextError::Consensus(
                 ConsensusError::UnpinnedVersionCrossing { height: tip_height },

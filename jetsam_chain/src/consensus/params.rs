@@ -1715,6 +1715,47 @@ pub(crate) fn hard_checkpoint_in(pins: &[(u64, [u8; 32])], height: u64) -> Optio
         .map(|(_, id)| *id)
 }
 
+/// The pins in force: [`HARD_CHECKPOINTS`] (a test thread may install others,
+/// `test_pins`).
+pub(crate) fn hard_checkpoints() -> &'static [(u64, [u8; 32])] {
+    #[cfg(test)]
+    if let Some(pins) = test_pins::installed() {
+        return pins;
+    }
+    HARD_CHECKPOINTS
+}
+
+/// v1.7.4: the pins a test thread installs in place of [`HARD_CHECKPOINTS`]
+/// (as `emission::test_tags` installs coinbase version tags), so a fresh
+/// node's snapshot install past a crossing the public constants do not pin
+/// yet (R, until the release that follows it) is exercised with test-only ids.
+#[cfg(test)]
+pub(crate) mod test_pins {
+    use std::cell::Cell;
+
+    thread_local! {
+        static INSTALLED: Cell<Option<&'static [(u64, [u8; 32])]>> = const { Cell::new(None) };
+    }
+
+    /// Restores the consensus pins when dropped.
+    pub(crate) struct Installed(());
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            INSTALLED.with(|cell| cell.set(None));
+        }
+    }
+
+    pub(crate) fn install(pins: &'static [(u64, [u8; 32])]) -> Installed {
+        INSTALLED.with(|cell| cell.set(Some(pins)));
+        Installed(())
+    }
+
+    pub(crate) fn installed() -> Option<&'static [(u64, [u8; 32])]> {
+        INSTALLED.with(Cell::get)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod hard_checkpoint_tests {
     use super::*;

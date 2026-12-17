@@ -21551,6 +21551,75 @@ mod divergent_branch_capture_tests {
         );
     }
 
+    /// v1.7.4 (private rehearsal V174HF, measure 2): a fresh node judges the
+    /// snapshots offered at and past R, on the public network's heights and
+    /// version tags. Without R − 1 and R pinned (the public network between R
+    /// and the release that pins them: `V1_7_4_CROSSING_PINS` is `None`) every
+    /// boundary at or above R is refused, and a node with no chain cannot start
+    /// (the rehearsal's Q stayed at 0); one below R waits for the pinned J.
+    /// With R − 1 and R pinned (test-only ids) a boundary past R waits for its
+    /// sender to show the pinned block at R and is then admitted; the branch
+    /// that is not pinned is refused: its boundary at R contradicts the pin,
+    /// and its sender, once it shows its own block at R, follows a branch this
+    /// node refuses.
+    #[test]
+    fn v1_7_4_a_fresh_node_takes_a_snapshot_past_r_only_on_the_pinned_branch() {
+        use jetsam_chain::consensus::params::{HARD_CHECKPOINTS, V1_7_2_ACTIVATION_HEIGHT, V1_7_4_ACTIVATION_HEIGHT};
+        let j = V1_7_2_ACTIVATION_HEIGHT.expect("v1.7.2 is armed on the public network");
+        let r = V1_7_4_ACTIVATION_HEIGHT.expect("v1.7.4 is armed on the public network");
+        // Blocks R − 1 and R of the pinned branch, and the other branch's own R on the same R − 1.
+        let genesis = jetsam_chain::consensus::genesis_header();
+        let mut before = genesis;
+        before.height = r - 1;
+        let mut ours = before;
+        ours.height = r;
+        ours.prev_block_hash = block_id(&before);
+        let mut theirs = ours;
+        theirs.nonce ^= 0xFFFF;
+        assert_ne!(block_id(&theirs), block_id(&ours));
+        // The pins through J, then R − 1 and R: this release, then the one that follows R.
+        let unpinned: Vec<_> = HARD_CHECKPOINTS.iter().copied().filter(|(height, _)| *height < r - 1).collect();
+        let mut pinned = unpinned.clone();
+        pinned.extend([(r - 1, block_id(&before)), (r, block_id(&ours))]);
+
+        let cold_tip = ChainPoint::new(0, block_id(&genesis));
+        let now = Instant::now();
+        let mut evidence = PeerChainEvidence::default();
+        let (honest, forked) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+        let work = more_work([0; 32], 1);
+        let past = manifest(r + 30, [0xA1; 32], work);
+        let our_r = manifest(r, block_id(&ours), work);
+        let their_r = manifest(r, block_id(&theirs), work);
+        let below = manifest(r - 2, [0xA2; 32], work);
+        let judge = |offered, pins: &[(u64, [u8; 32])], evidence: &PeerChainEvidence<_>, peer| {
+            judge_snapshot_manifest(offered, pins, evidence, peer, now, cold_tip, &[0; 32], None, None)
+        };
+
+        for offered in [&past, &our_r, &their_r] {
+            assert_eq!(
+                judge(offered, &unpinned, &evidence, &honest),
+                ManifestCandidacy::Refuse(
+                    "its boundary is past a version crossing (v1.7.2 at J, v1.7.4 at R) this release does not pin"
+                ),
+                "boundary {} without the R crossing pinned",
+                offered.tip_height
+            );
+        }
+        assert_eq!(judge(&below, &unpinned, &evidence, &honest), ManifestCandidacy::AwaitPinProof { pin_height: j });
+
+        assert_eq!(judge(&their_r, &pinned, &evidence, &forked), ManifestCandidacy::ContradictsPin { height: r });
+        for peer in [&honest, &forked] {
+            assert_eq!(judge(&past, &pinned, &evidence, peer), ManifestCandidacy::AwaitPinProof { pin_height: r });
+        }
+        evidence.observe_headers(honest, [&ours], &pinned, now);
+        evidence.observe_headers(forked, [&theirs], &pinned, now);
+        assert_eq!(judge(&past, &pinned, &evidence, &honest), ManifestCandidacy::Admit);
+        assert_eq!(
+            judge(&past, &pinned, &evidence, &forked),
+            ManifestCandidacy::Refuse("its sender follows a branch this node refuses")
+        );
+    }
+
     /// On a cold node a peer showed the (public) pinned block,
     /// offered a boundary above the real tip claiming any work, and the plan
     /// stalled once the real headers ran out. Its next manifest — another
