@@ -1550,6 +1550,11 @@ pub(crate) const PINS_THROUGH_V1_7: [(u64, [u8; 32]); PINS_THROUGH_V1_7_COUNT] =
 /// 1.7.3 or older is refused by its id at R whatever its height or its work.
 #[cfg(not(feature = "testnet"))]
 pub const V1_7_4_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = None;
+/// The test chain and the private rehearsal declare no v1.7.4 crossing (their pins, if any, are
+/// [`HARD_CHECKPOINTS`]'): the co-signer's past-R check (`jetsam_guardian::cosign`) reads this name on every
+/// profile.
+#[cfg(feature = "testnet")]
+pub const V1_7_4_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = None;
 
 /// v1.7.4: the raw wire headers R − 1, R and R + 1 (hex,
 /// `jetsam_getHeaderByHeight`, identical on the four seeds), the source of
