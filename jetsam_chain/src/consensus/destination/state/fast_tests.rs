@@ -3150,3 +3150,173 @@ mod two_bridges {
         rules(l, false)
     }
 }
+
+// ---------------------------------------------------------------------------
+// v1.7.4 F4 on REAL proofs: the E1 anvil (a fork of Base mainnet, loopback) answered eth_getProof for the old
+// bridge (d56ca97, at its real address) and the fork-v174 snapshot minter (N_G = 3, its snapshot() sent on the
+// fork) at one block, and for the minter again at a later block (testdata/e1_f4_real_proofs.json, captured by
+// /opt/jetsam-v17-logs/V174X/capture-e1-f4-proofs.py). The fork's headers carry stateRoot 0: the root is keccak
+// of the first account-proof node, the one both accounts' proofs start from. The fork proves the old bridge's
+// pre-fork storage as empty (it holds it remotely), so these tests stop at the snapshot rule and the bridge's
+// account and genesis; the withdrawals are the synthetic worlds' (two_bridges above).
+// ---------------------------------------------------------------------------
+
+mod real_e1_proofs {
+    use super::*;
+    use crate::consensus::destination::base_read::BaseState;
+    use crate::consensus::destination::l1_read::verify_bridge_account;
+    use crate::consensus::destination::mpt::keccak256;
+    use crate::consensus::vault::{encode_bridge_account_proof, encode_bridge_account_proof_with_snapshot};
+
+    struct Proof {
+        address: [u8; 20],
+        code_hash: [u8; 32],
+        account: Vec<Vec<u8>>,
+        /// (key, value word, proof), in the captured order
+        storage: Vec<([u8; 32], [u8; 32], Vec<Vec<u8>>)>,
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert!(s.len() % 2 == 0, "even hex");
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
+    }
+    fn bytes(v: &serde_json::Value) -> Vec<u8> {
+        unhex(v.as_str().expect("hex").trim_start_matches("0x"))
+    }
+    fn word(v: &serde_json::Value) -> [u8; 32] {
+        let s = v.as_str().expect("hex").trim_start_matches("0x");
+        unhex(&format!("{s:0>64}")).try_into().expect("32 bytes")
+    }
+    fn nodes(v: &serde_json::Value) -> Vec<Vec<u8>> {
+        v.as_array().expect("list").iter().map(bytes).collect()
+    }
+    fn proof(v: &serde_json::Value) -> Proof {
+        Proof {
+            address: bytes(&v["address"]).try_into().expect("20 bytes"),
+            code_hash: word(&v["codeHash"]),
+            account: nodes(&v["accountProof"]),
+            storage: v["storage"]
+                .as_array()
+                .expect("list")
+                .iter()
+                .map(|s| (word(&s["key"]), word(&s["value"]), nodes(&s["proof"])))
+                .collect(),
+        }
+    }
+
+    struct E1 {
+        root: [u8; 32],
+        bridge: Proof,
+        minter: Proof,
+        empty: Proof,
+        later_root: [u8; 32],
+        later_minter: Proof,
+    }
+
+    fn e1() -> E1 {
+        let path = format!("{}/src/consensus/destination/testdata/e1_f4_real_proofs.json", env!("CARGO_MANIFEST_DIR"));
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let (bridge, minter, empty) = (proof(&j["at"]["old_bridge"]), proof(&j["at"]["minter"]), proof(&j["at"]["empty_slot_account"]));
+        let later_minter = proof(&j["later"]["minter"]);
+        E1 { root: keccak256(&bridge.account[0]), bridge, minter, empty, later_root: keccak256(&later_minter.account[0]), later_minter }
+    }
+
+    /// The old bridge as the node pins it: its real address and code hash, `withdrawals` at 9, `genesisId` at 13.
+    fn old_bridge(e: &E1) -> L1BridgeParams {
+        L1BridgeParams {
+            address: e.bridge.address,
+            code_hash: e.bridge.code_hash,
+            withdrawals_slot: 9,
+            genesis_id_slot: 13,
+            genesis_id: e.bridge.storage[0].1,
+        }
+    }
+
+    /// The account-proof object of an old fast release: the bridge's account and genesis proofs, then `minter`'s
+    /// account and its slot-1 proof.
+    fn objects_with(e: &E1, minter: &Proof) -> Vec<u8> {
+        encode_bridge_account_proof_with_snapshot(&e.bridge.account, &e.bridge.storage[0].2, &minter.account, &minter.storage[0].2)
+    }
+
+    /// decode_base_objects_with(…, true) on `account_proof` (the other objects a synthetic world's), then
+    /// check_previous_bridge_indices under `root` for the releases `ns`.
+    fn check(root: [u8; 32], account_proof: &[u8], minter: [u8; 20], ns: &[u64]) -> Result<(), DestinationBlockError> {
+        let l = lane();
+        let world = base_world(&release(1, ALICE, 5 * JTM), VALID, TIMES);
+        let objects = BaseReleaseObjects {
+            finality: &finality_update(&l.c0, P0, world.l1_root).encode_payload(),
+            game_proof: &crate::consensus::destination::base_read::encode_game_proof(&world.game),
+            output_preimage: &crate::consensus::destination::base_read::encode_output_root_preimage(&world.preimage),
+            account_proof,
+        };
+        let decoded = decode_base_objects_with(&objects, true)?;
+        let base = BaseState { game: [0u8; 20], l2_block_number: 0, state_root: root };
+        let previous = PreviousFastLane { bridge: L1BridgeParams { address: [0x0b; 20], ..prototype_bridge() }, minter, first_burn: SECOND_FIRST_BURN };
+        let releases: Vec<VaultRelease> = ns.iter().map(|&n| release(n, ALICE, 5 * JTM)).collect();
+        check_previous_bridge_indices(&base, &previous, &decoded, &releases)
+    }
+
+    #[test]
+    fn the_captured_proofs_are_what_the_fork_holds() {
+        let e = e1();
+        // the bridge and the minter at one block: one root; the later capture another (a 1-wei local transfer)
+        assert_eq!(keccak256(&e.minter.account[0]), e.root);
+        assert_eq!(keccak256(&e.empty.account[0]), e.root);
+        assert_ne!(e.later_root, e.root);
+        // the bridge's pinned code (d56ca97's, record bridge_deployment_mainnet.json) and its genesis, read as V7 does
+        assert_eq!(e.bridge.code_hash.to_vec(), unhex("baf618904e2afb1766a446e2e38d78d46dbd831837878f38b94711de64d1e728"));
+        assert!(verify_bridge_account(e.root, &old_bridge(&e), &e.bridge.account, &e.bridge.storage[0].2).is_ok());
+        // N_G = 3 in the minter's slot 1 (its low 8 bytes; the word packs more above), none in the empty account's
+        assert_eq!(u64::from_be_bytes(e.minter.storage[0].1[24..32].try_into().unwrap()), 3);
+        assert_ne!(e.minter.storage[0].1[..24], [0u8; 24], "the packed word: the node reads its low 8 bytes only");
+        assert_eq!(e.empty.storage[0].1, [0u8; 32]);
+    }
+
+    #[test]
+    fn real_minter_n_below_n_g_is_paid_at_or_above_refused() {
+        let e = e1();
+        let obj = objects_with(&e, &e.minter);
+        let m = e.minter.address;
+        assert_eq!(check(e.root, &obj, m, &[1]), Ok(()));
+        assert_eq!(check(e.root, &obj, m, &[2, 1]), Ok(()));
+        assert_eq!(check(e.root, &obj, m, &[3]), Err(DestinationBlockError::AtOrAboveTheSnapshot { n: 3, snapshot: 3 }));
+        assert_eq!(check(e.root, &obj, m, &[1, 4]), Err(DestinationBlockError::AtOrAboveTheSnapshot { n: 4, snapshot: 3 }));
+        assert_eq!(
+            check(e.root, &obj, m, &[SECOND_FIRST_BURN]),
+            Err(DestinationBlockError::NotThePreviousBridgesIndex { n: SECOND_FIRST_BURN })
+        );
+    }
+
+    /// F1: an account whose slot 1 is empty (a real exclusion proof: no minter of this fork lacks its snapshot, so
+    /// the F4 deployment's new wJTM stands in) reads N_G = 0: nothing is paid.
+    #[test]
+    fn real_empty_slot_reads_n_g_zero_and_pays_nothing() {
+        let e = e1();
+        let obj = objects_with(&e, &e.empty);
+        assert_eq!(check(e.root, &obj, e.empty.address, &[1]), Err(DestinationBlockError::BeforeTheSnapshot { n: 1 }));
+    }
+
+    /// The minter's proof of another block than the bridge's: refused under the bridge's root.
+    #[test]
+    fn real_minter_proof_of_another_block_is_refused() {
+        let e = e1();
+        let obj = objects_with(&e, &e.later_minter);
+        assert!(matches!(check(e.root, &obj, e.minter.address, &[1]), Err(DestinationBlockError::SnapshotMinter(_))));
+        // under its own root it reads N_G = 3 again
+        assert_eq!(check(e.later_root, &obj, e.minter.address, &[1]), Ok(()));
+        // the minter of the right block, but under the wrong address in the rules: refused
+        let obj = objects_with(&e, &e.minter);
+        assert!(matches!(check(e.root, &obj, e.empty.address, &[1]), Err(DestinationBlockError::SnapshotMinter(_))));
+    }
+
+    /// The object without the minter's two lists is malformed where the minter's proof is due.
+    #[test]
+    fn real_bridge_proof_without_the_minters_is_malformed() {
+        let e = e1();
+        let obj = encode_bridge_account_proof(&e.bridge.account, &e.bridge.storage[0].2);
+        assert!(matches!(
+            check(e.root, &obj, e.minter.address, &[1]),
+            Err(DestinationBlockError::MalformedObject { kind: DestinationObjectKind::BridgeAccountProof })
+        ));
+    }
+}
