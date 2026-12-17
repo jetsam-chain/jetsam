@@ -538,36 +538,83 @@ fn the_programs_header_schedule_is_the_nodes() {
     assert_eq!(Some(s.v1_5_activation), p::V1_5_ACTIVATION_HEIGHT);
     assert_eq!(s.v1_6_activation, p::V1_6_ACTIVATION_HEIGHT);
     // The program deployed on Base is frozen (its verifying key): it carries the node's pins as they
-    // were before the v1.7 crossing. The node added the crossing's pair (J - 1, J) in 1.7.1; the program
-    // never checks a header at or below the bridge genesis (spv.rs: the parent's locked block is at or
-    // above it, a fork never goes below that block), and that pair lies below it.
-    // The crossing pins exist on the public network's profile only.
-    #[cfg(not(any(feature = "testnet", feature = "rehearsal-v1-7")))]
-    let crossing: Vec<u64> = match p::V1_7_CROSSING_PINS {
-        Some(_) => {
-            let j = p::V1_7_ACTIVATION_HEIGHT.expect("crossing pins without a v1.7 height");
-            vec![j - 1, j]
-        }
-        None => vec![],
-    };
-    #[cfg(any(feature = "testnet", feature = "rehearsal-v1-7"))]
-    let crossing: Vec<u64> = vec![];
+    // were before the v1.7 crossing. Every crossing pair the node added since is one the program lacks,
+    // each for its own reason ([`crossings_the_frozen_program_lacks`]).
+    let crossing: Vec<u64> = crossings_the_frozen_program_lacks().iter().map(|c| c.height).collect();
     let node_pins_the_program_can_check: Vec<(u64, [u8; 32])> =
         p::HARD_CHECKPOINTS.iter().copied().filter(|(h, _)| !crossing.contains(h)).collect();
     assert_eq!(s.pins, node_pins_the_program_can_check.as_slice());
     assert_eq!(rules::GENESIS_TARGET, p::GENESIS_TARGET);
 }
 
-/// The public network's bridge genesis: `initGenesis` on Base locked block 61 448 (release notes of
-/// 1.7.1). Every pin the frozen program lacks lies at or below it, where the program checks nothing.
+/// The public network's first bridge's genesis: `initGenesis` on Base locked block 61 448 (release notes of 1.7.1).
+const BRIDGE1_GENESIS_LOCKED_HEIGHT: u64 = 61_448;
+/// The first bridge's final checkpoint's locked height, read on Base on 17/12/2026 (`nodeOf(finalId())`, block
+/// 71 585 030: final 68 902, locked 68 894). Finality only moves up while no stall rolls it back, and the second
+/// bridge's genesis is the first bridge's final locked point when it is paused: at or above this height.
+const BRIDGE1_FINAL_LOCKED_HEIGHT_17_12: u64 = 68_894;
+
+/// A crossing pair (J − 1, J) the node pins and the frozen program does not, and why the program never needs it.
+struct LackedPin {
+    height: u64,
+    why: &'static str,
+}
+
+/// The node's crossing pins the frozen program lacks, one pair per crossing, each with its reason. A pin missing
+/// from the program and missing from this list fails [`the_pins_the_program_lacks_are_each_accounted_for`].
+#[cfg(not(any(feature = "testnet", feature = "rehearsal-v1-7")))]
+fn crossings_the_frozen_program_lacks() -> Vec<LackedPin> {
+    use jetsam_chain::consensus::params as p;
+    let mut out = Vec::new();
+    let mut pair = |j: Option<u64>, declared: bool, why: &'static str| {
+        if declared {
+            let j = j.expect("crossing pins without their height");
+            out.push(LackedPin { height: j - 1, why });
+            out.push(LackedPin { height: j, why });
+        }
+    };
+    // v1.7 (J = 61 440, added in 1.7.1): at or below the first bridge's genesis (61 448). The program never checks
+    // a header at or below its bridge's genesis (spv.rs: the parent's locked block is at or above it, MN-2 keeps
+    // every block up to it).
+    pair(p::V1_7_ACTIVATION_HEIGHT, p::V1_7_CROSSING_PINS.is_some(),
+        "v1.7: at or below the first bridge's genesis");
+    // v1.7.2 (J = 67 680, added in 1.7.2.x): above the first bridge's genesis. On the first bridge, a segment holds
+    // them only from a parent locked below 67 679, i.e. below its final checkpoint (locked 68 894 on 17/12):
+    // refused (JetsamBridge d56ca97 :711 ParentBeforeFinal) unless the bridge has stalled (:552-556), where a
+    // branch must also out-work the whole chain since (:679) and an attacker able to do so needs no branch through
+    // 67 680 (a fork just above it is cheaper): the pin would close nothing. On the second bridge: below its genesis.
+    pair(p::V1_7_2_ACTIVATION_HEIGHT, p::V1_7_2_CROSSING_PINS.is_some(),
+        "v1.7.2: below the first bridge's final locked block, below the second bridge's genesis");
+    // v1.7.4 (R, added in 1.7.4.x): ABOVE the second bridge's genesis: the program checks headers at R without the
+    // pins. The guard at R lives in the nodes (the 1.7.4 mark from R, the R − 1 / R pins) and in the co-signers,
+    // which sign only a point of their own 1.7.4 node's branch (V174_PLAN.md I1).
+    pair(p::V1_7_4_ACTIVATION_HEIGHT, p::V1_7_4_CROSSING_PINS.is_some(),
+        "v1.7.4: above the second bridge's genesis; the guard at R is the nodes' and the co-signers' (I1)");
+    out
+}
+#[cfg(any(feature = "testnet", feature = "rehearsal-v1-7"))]
+fn crossings_the_frozen_program_lacks() -> Vec<LackedPin> {
+    Vec::new()
+}
+
+/// Every pin the frozen program lacks is either at or below the bridge genesis of the bridge it serves, or one of
+/// the crossing pairs accounted for above. A v1.7.2 or v1.7.4 pair must also sit where its reason says.
 #[cfg(not(any(feature = "testnet", feature = "rehearsal-v1-7")))]
 #[test]
-fn the_pins_the_program_lacks_lie_below_the_bridge_genesis() {
+fn the_pins_the_program_lacks_are_each_accounted_for() {
     use jetsam_chain::consensus::params as p;
-    const BRIDGE_GENESIS_LOCKED_HEIGHT: u64 = 61_448;
+    let lacked = crossings_the_frozen_program_lacks();
     for (h, id) in p::HARD_CHECKPOINTS {
-        if rules::PRODUCTION.hard_checkpoint(*h) != Some(*id) {
-            assert!(*h <= BRIDGE_GENESIS_LOCKED_HEIGHT, "pin {h} above the bridge genesis is missing from the program");
+        if rules::PRODUCTION.hard_checkpoint(*h) == Some(*id) || *h <= BRIDGE1_GENESIS_LOCKED_HEIGHT {
+            continue;
+        }
+        let l = lacked.iter().find(|l| l.height == *h);
+        assert!(l.is_some(), "pin {h} above the bridge genesis is missing from the program and accounted for nowhere");
+        let why = l.unwrap().why;
+        if why.starts_with("v1.7.2") {
+            assert!(*h < BRIDGE1_FINAL_LOCKED_HEIGHT_17_12, "pin {h}: {why}");
+        } else {
+            assert!(why.starts_with("v1.7.4") && Some(*h) >= p::V1_7_4_ACTIVATION_HEIGHT.map(|r| r - 1), "pin {h}: {why}");
         }
     }
 }
