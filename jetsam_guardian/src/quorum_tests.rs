@@ -130,7 +130,7 @@ fn cfg_of(urls: &[&str]) -> QuorumConfig {
         cosigners: urls
             .iter()
             .enumerate()
-            .map(|(i, u)| CosignerEndpoint { name: format!("c{i}"), url: u.to_string(), signer: format!("0x{}", hex::encode([i as u8 + 1; 20])) })
+            .map(|(i, u)| CosignerEndpoint { name: format!("c{i}"), url: u.to_string(), signer: format!("0x{}", hex::encode([i as u8 + 1; 20])), token_file: None })
             .collect(),
     }
 }

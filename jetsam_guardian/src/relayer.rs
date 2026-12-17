@@ -2148,6 +2148,10 @@ pub struct CosignConfig {
     /// The co-signer's key (`HotKey::load`: 0600 or 0400, created on this machine): one of the bridge's five
     /// signers; it signs EIP-712 digests only, never a transaction.
     pub key_file: PathBuf,
+    /// v1.7.4 (security review F3): the collector's token (`Authorization: Bearer`, `cosign_net::load_token`: 0600 or
+    /// 0400, at least 32 characters): a request without it is closed unanswered. Required off the private rehearsal.
+    #[serde(default)]
+    pub auth_token_file: Option<PathBuf>,
 }
 
 /// A loopback node URL (`http://127.0.0.1:…`, `http://localhost:…`, `http://[::1]:…`): a co-signer's own node.
@@ -2183,6 +2187,20 @@ impl RelayConfig {
         let prove_ahead = c.prove_ahead();
         if let Some(x) = &c.cosign {
             c.check_cosign_only(x)?;
+            // v1.7.4 (security review F3): off the rehearsal a co-signer answers its collector only
+            anyhow::ensure!(
+                rehearsal || x.auth_token_file.is_some(),
+                "[cosign] auth_token_file is required on {profile}: a co-signer answers its collector only (security review F3)"
+            );
+        }
+        if let Some(q) = &c.quorum {
+            for co in q.cosigners.iter().filter(|co| crate::quorum::manual_dir(&co.url).is_none()) {
+                anyhow::ensure!(
+                    rehearsal || co.token_file.is_some(),
+                    "[[quorum.cosigners]] {}: token_file is required on {profile}: the co-signer answers its collector only (security review F3)",
+                    co.name
+                );
+            }
         }
         let cosign_only = c.cosign.is_some();
         anyhow::ensure!(

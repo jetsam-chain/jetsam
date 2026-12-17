@@ -27,6 +27,11 @@ pub struct CosignerEndpoint {
     pub name: String,
     pub url: String,
     pub signer: String,
+    /// v1.7.4 (security review F3): the token this co-signer wants from its collector (`Authorization: Bearer`), a
+    /// file of the collector's (0600/0400, `cosign_net::load_token`); required off the private rehearsal for every
+    /// co-signer reached over the network, none for the cold key (`manual:`).
+    #[serde(default)]
+    pub token_file: Option<std::path::PathBuf>,
 }
 
 /// `[quorum]` of `relay.toml` (v1.7.4): the co-signers a submitting relayer asks.
@@ -133,10 +138,10 @@ pub fn collect(
 }
 
 /// Asks a co-signer at `url` (`POST`, the relayer's egress) for its answer to `req` (a checkpoint's or the
-/// snapshot's request).
-pub fn ask_http(egress: &crate::rpc::Egress, url: &str, req: &impl serde::Serialize, timeout: Duration) -> anyhow::Result<Response> {
+/// snapshot's request), with its `token` (`Authorization: Bearer`, security review F3) when configured.
+pub fn ask_http(egress: &crate::rpc::Egress, url: &str, req: &impl serde::Serialize, timeout: Duration, token: Option<&str>) -> anyhow::Result<Response> {
     let body = serde_json::to_vec(req)?;
-    let v = crate::rpc::post_json_via(egress, url, &body, timeout)?;
+    let v = crate::rpc::post_json_bearer_via(egress, url, &body, timeout, token)?;
     Ok(serde_json::from_value(v)?)
 }
 

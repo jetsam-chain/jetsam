@@ -202,6 +202,8 @@ struct Relay {
 struct Quorum {
     names: Vec<String>,
     urls: Vec<String>,
+    /// F3: each co-signer's token (`token_file`), None for the cold key and on the rehearsal without one.
+    tokens: Vec<Option<zeroize::Zeroizing<String>>>,
     signers: Vec<[u8; 20]>,
     egress: jetsam_guardian::rpc::Egress,
     chain_id: u64,
@@ -215,8 +217,11 @@ const COSIGN_ASK_SECS: u64 = 60;
 /// listener, what it read at its last step.
 struct CosignService {
     key: cosign::LockedSigner,
-    /// None: `cosign --manual` (G4, the cold key: one request read from a file, no socket).
-    listener: Option<std::net::TcpListener>,
+    /// None: `cosign --manual` (G4, the cold key: one request read from a file, no socket). F3: the requests are read
+    /// on the listener's own threads (the collector's token checked, one deadline a request); the main loop answers.
+    listener: Option<jetsam_guardian::cosign_net::Listener>,
+    /// F3: connections closed unanswered, as last logged.
+    refused_logged: u64,
     chain_id: u64,
     bridge: [u8; 20],
     /// The bridge genesis's locked height (`anchorBase() − 1`), None before the genesis.
@@ -1110,7 +1115,7 @@ impl Relay {
                     }
                     jetsam_guardian::quorum::read_manual_signature(dir, &digest)
                 }
-                None => jetsam_guardian::quorum::ask_http(&q.egress, &q.urls[i], &req, Duration::from_secs(COSIGN_ASK_SECS)),
+                None => jetsam_guardian::quorum::ask_http(&q.egress, &q.urls[i], &req, Duration::from_secs(COSIGN_ASK_SECS), q.tokens[i].as_deref().map(|t| t.as_str())),
             },
             &mut |d| {
                 for path in cold.borrow_mut().drain(..) {
@@ -1207,14 +1212,19 @@ impl Relay {
     fn serve_cosign(&mut self) {
         let Some(c) = self.cosign.as_mut() else { return };
         let Some(listener) = c.listener.as_ref() else { return };
+        let refused = listener.refused.load(std::sync::atomic::Ordering::SeqCst);
+        if refused > c.refused_logged {
+            log(&format!(
+                "cosign: {} connection(s) closed unanswered (no collector's token, not complete within {} s, malformed, or beyond the limits), {refused} in all",
+                refused - c.refused_logged,
+                jetsam_guardian::cosign_net::REQUEST_DEADLINE.as_secs()
+            ));
+            c.refused_logged = refused;
+        }
         loop {
-            let (mut conn, _) = match listener.accept() {
+            let (mut conn, body) = match listener.inbox.try_recv() {
                 Ok(x) => x,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-                Err(e) => {
-                    log(&format!("cosign: accept: {e}"));
-                    return;
-                }
+                Err(_) => return,
             };
             let minute = now_unix() / 60;
             if c.served.0 != minute {
@@ -1225,10 +1235,8 @@ impl Relay {
                 continue;
             }
             c.served.1 += 1;
-            let _ = conn.set_nonblocking(false);
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
-            let raw = cosign::read_request(&mut conn);
+            let raw: anyhow::Result<Vec<u8>> = Ok(body);
             // v1.7.4 G2: the snapshot's request (its own shape), signed from R on only
             if let Some(req) = raw.as_ref().ok().and_then(|b| serde_json::from_slice::<cosign::SnapshotRequest>(b).ok()) {
                 let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
@@ -1600,6 +1608,11 @@ fn run() -> anyhow::Result<()> {
             Some(Quorum {
                 names: q.cosigners.iter().map(|c| c.name.clone()).collect(),
                 urls: q.cosigners.iter().map(|c| c.url.clone()).collect(),
+                tokens: q
+                    .cosigners
+                    .iter()
+                    .map(|c| c.token_file.as_deref().map(jetsam_guardian::cosign_net::load_token).transpose().map_err(|e| anyhow::anyhow!("[[quorum.cosigners]] {}: {e:#}: jg-relay does not start", c.name)))
+                    .collect::<anyhow::Result<_>>()?,
                 signers,
                 egress,
                 chain_id,
@@ -1682,12 +1695,20 @@ fn run() -> anyhow::Result<()> {
                 log(&format!("COSIGN_MANUAL: cold key 0x{}, one request signed by hand, no socket; this process sends nothing to the L1", hex::encode(cosign::Cosigner::address(&key))));
                 None
             } else {
+                let token = x.auth_token_file.as_deref().map(jetsam_guardian::cosign_net::load_token).transpose().map_err(|e| anyhow::anyhow!("[cosign] {e:#}: jg-relay does not start"))?;
+                let authenticated = token.is_some();
                 let listener = std::net::TcpListener::bind(&x.listen).map_err(|e| anyhow::anyhow!("[cosign] listen {}: {e}: jg-relay does not start", x.listen))?;
-                listener.set_nonblocking(true)?;
-                log(&format!("COSIGN_ONLY: co-signer 0x{} listening on {}; this process sends nothing to the L1", hex::encode(cosign::Cosigner::address(&key)), x.listen));
+                let listener = jetsam_guardian::cosign_net::spawn(listener, token, jetsam_guardian::cosign_net::REQUEST_DEADLINE)?;
+                log(&format!(
+                    "COSIGN_ONLY: co-signer 0x{} listening on {} ({}; a request within {} s, read off the main loop); this process sends nothing to the L1",
+                    hex::encode(cosign::Cosigner::address(&key)),
+                    x.listen,
+                    if authenticated { "its collector's token required" } else { "NO token: the private rehearsal only" },
+                    jetsam_guardian::cosign_net::REQUEST_DEADLINE.as_secs()
+                ));
                 Some(listener)
             };
-            Some(CosignService { key, listener, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
+            Some(CosignService { key, listener, refused_logged: 0, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
         }
     };
     let mut r = Relay {

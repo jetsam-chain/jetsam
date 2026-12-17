@@ -41,7 +41,15 @@ fn relay_toml(dir: &std::path::Path, cosign: bool) -> std::path::PathBuf {
     let mainnet = hex::encode(jetsam_guardian::MAINNET_NETWORK);
     let key = key_file(dir);
     let tail = if cosign {
-        format!("[prover]\nmode = \"none\"\n[cosign]\nonly = true\nlisten = \"127.0.0.1:0\"\nkey_file = {:?}\n", key.display().to_string())
+        // F3: off the rehearsal a co-signer holds its collector's token
+        let token = dir.join("collector.token");
+        std::fs::write(&token, "0123456789abcdef0123456789abcdef-test-token\n").unwrap();
+        std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        format!(
+            "[prover]\nmode = \"none\"\n[cosign]\nonly = true\nlisten = \"127.0.0.1:0\"\nkey_file = {:?}\nauth_token_file = {:?}\n",
+            key.display().to_string(),
+            token.display().to_string()
+        )
     } else {
         "[prover]\nmode = \"command\"\ncommand = [\"/bin/false\"]\n".to_string()
     };

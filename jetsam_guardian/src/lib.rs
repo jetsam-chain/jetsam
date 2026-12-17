@@ -35,6 +35,7 @@ pub mod basezk_backend;
 pub mod ceremony;
 pub mod chain;
 pub mod cosign;
+pub mod cosign_net;
 pub mod quorum;
 pub mod checkpoint;
 pub mod config;

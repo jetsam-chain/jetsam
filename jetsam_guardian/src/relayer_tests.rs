@@ -2433,7 +2433,7 @@ fn cosign_toml(top: &str, prover: &str, cosign: &str, nodes: &str) -> String {
     )
 }
 
-const COSIGN_OK: &str = "only = true\nlisten = \"127.0.0.1:8721\"\nkey_file = \"/home/jtm/keys/cosign.key\"";
+const COSIGN_OK: &str = "only = true\nlisten = \"127.0.0.1:8721\"\nkey_file = \"/home/jtm/keys/cosign.key\"\nauth_token_file = \"/home/jtm/keys/cosign.token\"";
 const ONE_NODE: &str = "[[nodes]]\nname = \"own\"\nrpc = \"http://127.0.0.1:9701\"\n";
 
 /// v1.7.4, condition of the operator: in cosign_only there is no way to the L1 but reads. A Base key, an endpoint
@@ -2476,6 +2476,36 @@ fn cosign_only_refuses_to_start_with_any_way_to_send_or_any_node_but_its_own() {
     assert!(RelayConfig::parse(&plain).unwrap_err().to_string().contains("co-signer only"));
     // unknown fields in [cosign]
     assert!(RelayConfig::parse(&cosign_toml("", none, &format!("{COSIGN_OK}\nsend = true"), ONE_NODE)).is_err());
+}
+
+/// v1.7.4 (security review F3): off the private rehearsal a co-signer answers its collector only
+/// (`auth_token_file`), and a relayer that collects names each hot co-signer's token (`token_file`); the cold key
+/// (`manual:`) is no network address and has none.
+#[test]
+fn off_the_rehearsal_the_cosigners_and_their_collector_hold_a_token() {
+    let none = "mode = \"none\"";
+    let without = COSIGN_OK.replace("\nauth_token_file = \"/home/jtm/keys/cosign.token\"", "");
+    let e = RelayConfig::parse(&cosign_toml("", none, &without, ONE_NODE)).unwrap_err().to_string();
+    assert!(e.contains("auth_token_file"), "{e}");
+    assert!(RelayConfig::parse(&cosign_toml("", none, COSIGN_OK, ONE_NODE)).is_ok());
+    let mainnet = hex::encode(crate::MAINNET_NETWORK);
+    let cmd = "[prover]\nmode = \"command\"\ncommand = [\"/bin/prove\", \"{input}\", \"{proof}\"]\n";
+    let base = relay_toml(&mainnet, 1, "0x1111111111111111111111111111111111111111", cmd);
+    let hot = |i: usize, token: bool| {
+        format!(
+            "[[quorum.cosigners]]\nname = \"c{i}\"\nurl = \"http://{}.onion/cosign\"\nsigner = \"0x{}\"\n{}",
+            format!("{}{}", ["b", "c", "d", "e"][i - 1], "a".repeat(55)),
+            format!("{i}{i}").repeat(20),
+            if token { format!("token_file = \"/home/jtm/keys/c{i}.token\"\n") } else { String::new() }
+        )
+    };
+    let cold = "[[quorum.cosigners]]\nname = \"cold\"\nurl = \"manual:/var/lib/jg/cold\"\nsigner = \"0x5555555555555555555555555555555555555555\"\n";
+    let all = format!("{base}[quorum]\n{}{}{}{}{cold}", hot(1, true), hot(2, true), hot(3, true), hot(4, true));
+    let parsed = RelayConfig::parse(&all).unwrap();
+    assert_eq!(parsed.quorum.as_ref().unwrap().cosigners[1].token_file.as_deref(), Some(std::path::Path::new("/home/jtm/keys/c2.token")));
+    let missing = format!("{base}[quorum]\n{}{}{}{}{cold}", hot(1, true), hot(2, false), hot(3, true), hot(4, true));
+    let e = RelayConfig::parse(&missing).unwrap_err().to_string();
+    assert!(e.contains("token_file") && e.contains("c2"), "{e}");
 }
 
 #[test]

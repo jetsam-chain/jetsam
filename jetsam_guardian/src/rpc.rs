@@ -543,6 +543,11 @@ pub fn post_json_via(egress: &Egress, url: &str, body: &[u8], timeout: Duration)
     post_json(egress, url, body, timeout, None)
 }
 
+/// v1.7.4 (security review F3): [`post_json_via`] with the co-signer's token (`Authorization: Bearer`).
+pub fn post_json_bearer_via(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer: Option<&str>) -> anyhow::Result<Value> {
+    post_json(egress, url, body, timeout, bearer)
+}
+
 /// POST `body` (JSON) to `url` by `egress`; the answer's JSON. E-2: within the call's deadline, and no more than
 /// [`MAX_ANSWER_BYTES`] read.
 fn post_json(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer: Option<&str>) -> anyhow::Result<Value> {
