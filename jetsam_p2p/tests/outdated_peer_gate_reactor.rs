@@ -12,9 +12,9 @@
 //! outdated peer hands over up to R − 1 (valid under both rules) reaches the
 //! node, whatever the heights around it; nothing it hands over past R − 1
 //! does — not as a header answer, not as a pushed announcement, not as a
-//! gossiped one — so it can neither become the node's selected tip nor raise
-//! the network height the gate reads. Only on the public profile, where R is
-//! armed.
+//! gossiped one, not as a state manifest — so it can neither become the
+//! node's selected tip nor raise the network height the gate reads. Only on
+//! the public profile, where R is armed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,14 @@ use jetsam_p2p::object_protocol::{
     BlockBodyClaimId, BlockBodyObjectId, ChainPoint, DataResponseStatus, TerminalClaimId,
     TerminalObjectId,
 };
-use jetsam_p2p::protocol::GetHeadersResponse;
-use jetsam_p2p::{BackgroundCapacity, NetworkCommand, NetworkTopics, P2PNetwork};
+use jetsam_p2p::protocol::{
+    GetHeadersResponse, GetStateManifestHeader, SnapshotManifestPageRef,
+    SNAPSHOT_MANIFEST_DESCRIPTOR_BYTES, SNAPSHOT_MANIFEST_FORMAT_VERSION,
+    SNAPSHOT_MANIFEST_PAGE_HEADER_BYTES,
+};
+use jetsam_p2p::{
+    BackgroundCapacity, NetworkCommand, NetworkTopics, P2PNetwork, RequestFailureKind,
+};
 use libp2p::{
     gossipsub, identify, noise, request_response, swarm::SwarmEvent, tcp, yamux, Multiaddr, PeerId,
     SwarmBuilder,
@@ -115,6 +121,45 @@ fn announcement_at(height: u64) -> HeaderAnnouncement {
     }
 }
 
+/// A state manifest of one segment whose boundary is `tip` and bridge tip
+/// `bridge`: canonical in shape (the codec checks it on the wire) and
+/// sealed, so a node that takes it goes on to ask the peer that served it
+/// for its descriptor page.
+fn manifest_at(tip: u64, bridge: u64) -> GetStateManifestHeader {
+    let (tip_hash, cumulative_chainwork) = ([0xC1; 32], [1; 32]);
+    // A bridge tip past the boundary carries more work; at it, the same.
+    let (bridge_tip_hash, bridge_cumulative_chainwork) = if bridge > tip {
+        ([0xC3; 32], [2; 32])
+    } else {
+        (tip_hash, cumulative_chainwork)
+    };
+    let mut manifest = GetStateManifestHeader {
+        tip_height: tip,
+        tip_hash,
+        cumulative_chainwork,
+        format_version: SNAPSHOT_MANIFEST_FORMAT_VERSION,
+        state_root: [0xC2; 32],
+        log_slots: 1,
+        active_slot_count: 1,
+        alloc_counter: 1,
+        eff_log: 1,
+        bridge_tip_height: bridge,
+        bridge_tip_hash,
+        bridge_cumulative_chainwork,
+        segment_count: 1,
+        descriptor_pages: vec![SnapshotManifestPageRef {
+            page_index: 0,
+            byte_digest: [0xC4; 32],
+            encoded_len: (SNAPSHOT_MANIFEST_PAGE_HEADER_BYTES + SNAPSHOT_MANIFEST_DESCRIPTOR_BYTES)
+                as u32,
+            descriptor_count: 1,
+        }],
+        ..Default::default()
+    };
+    assert!(manifest.seal_manifest_digest());
+    manifest
+}
+
 enum Push {
     /// A direct availability announcement to the node that dialed it.
     Direct(HeaderAnnouncement),
@@ -124,13 +169,17 @@ enum Push {
 
 /// A peer with the production behaviour announcing `agent`. It answers the
 /// network-profile handshake, answers every header request with the
-/// requested heights (and a snapshot boundary at `boundary_height`), and
-/// pushes what it is handed.
+/// requested heights (and a snapshot boundary at `boundary_height`), serves
+/// the state manifest set in `manifest` (boundary, bridge tip) and reports
+/// the boundary of every descriptor page it is asked for, and pushes what it
+/// is handed.
 struct Peer {
     id: PeerId,
     port: u16,
     push: mpsc::UnboundedSender<Push>,
     direct_answers: mpsc::UnboundedReceiver<AvailabilityResponse>,
+    manifest: Arc<std::sync::Mutex<(u64, u64)>>,
+    manifest_pages: mpsc::UnboundedReceiver<u64>,
 }
 
 async fn spawn_peer(agent: &str, boundary_height: u64) -> Peer {
@@ -178,6 +227,9 @@ async fn spawn_peer(agent: &str, boundary_height: u64) -> Peer {
     let id = *swarm.local_peer_id();
     let (push, mut pushes) = mpsc::unbounded_channel::<Push>();
     let (answer, direct_answers) = mpsc::unbounded_channel();
+    let manifest = Arc::new(std::sync::Mutex::new((0, 0)));
+    let served = Arc::clone(&manifest);
+    let (page_asked, manifest_pages) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut node = None;
         let mut gossip_pending = Vec::new();
@@ -229,6 +281,26 @@ async fn spawn_peer(agent: &str, boundary_height: u64) -> Peer {
                     )) => {
                         let _ = answer.send(response);
                     }
+                    SwarmEvent::Behaviour(NodeBehaviourEvent::StateManifestSync(
+                        request_response::Event::Message {
+                            message: request_response::Message::Request { channel, .. },
+                            ..
+                        },
+                    )) => {
+                        let (tip, bridge) = *served.lock().unwrap();
+                        let _ = swarm
+                            .behaviour_mut()
+                            .state_manifest_sync
+                            .send_response(channel, manifest_at(tip, bridge));
+                    }
+                    SwarmEvent::Behaviour(NodeBehaviourEvent::ManifestPageSync(
+                        request_response::Event::Message {
+                            message: request_response::Message::Request { request, .. },
+                            ..
+                        },
+                    )) => {
+                        let _ = page_asked.send(request.object.snapshot.boundary.height);
+                    }
                     _ => {}
                 },
                 Some(next) = pushes.recv() => match next {
@@ -258,6 +330,8 @@ async fn spawn_peer(agent: &str, boundary_height: u64) -> Peer {
         port,
         push,
         direct_answers,
+        manifest,
+        manifest_pages,
     }
 }
 
@@ -320,6 +394,28 @@ async fn still_connected(node: &P2PNetwork, peer: PeerId) -> bool {
         .any(|entry| entry.peer_id == peer.to_string() && entry.connected)
 }
 
+/// Whether `peer` is kept: the node reports no disconnect of it for two
+/// seconds and still counts it connected. The connection table alone can
+/// miss a drop: the node may dial the dropped peer again at once.
+async fn kept(
+    node: &P2PNetwork,
+    events: &mut jetsam_p2p::NetworkEventReceiver,
+    peer: PeerId,
+) -> bool {
+    let dropped = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(NetworkEvent::PeerDisconnected(disconnected)) = events.recv().await {
+                if disconnected == peer {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok();
+    !dropped && still_connected(node, peer).await
+}
+
 /// The answer the node gets to a header request to `peer`: the heights it
 /// takes and the snapshot boundary, or `None` when the answer is refused.
 async fn header_answer(
@@ -357,6 +453,54 @@ async fn header_answer(
     })
     .await
     .expect("the header request is answered")
+}
+
+/// Whether the node takes the state manifest `peer` serves at boundary `tip`
+/// and bridge tip `bridge`: taken, it asks the peer for the manifest's
+/// descriptor page; refused, the request fails and no page is asked for.
+async fn manifest_taken(
+    node: &P2PNetwork,
+    events: &mut jetsam_p2p::NetworkEventReceiver,
+    peer: &mut Peer,
+    generation: u64,
+    tip: u64,
+    bridge: u64,
+) -> bool {
+    *peer.manifest.lock().unwrap() = (tip, bridge);
+    node.cmd_tx
+        .send(NetworkCommand::RequestStateManifest {
+            generation,
+            peer: peer.id,
+            requester_height: 0,
+            requested_manifest_digest: [0; 32],
+        })
+        .await
+        .unwrap();
+    if let Ok(Some(height)) =
+        tokio::time::timeout(Duration::from_secs(5), peer.manifest_pages.recv()).await
+    {
+        assert_eq!(height, tip, "the page asked for is the served manifest's");
+        return true;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(NetworkEvent::StateManifestRequestFailed {
+                generation: failed,
+                from,
+                kind,
+                ..
+            }) = events.recv().await
+            {
+                if from == peer.id && failed == generation {
+                    assert_eq!(kind, RequestFailureKind::InvalidResponse);
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the manifest request is answered, and refused");
+    false
 }
 
 /// The heights of the header announcements from `peer` the node is handed
@@ -404,7 +548,7 @@ async fn an_outdated_peers_header_answer_is_taken_up_to_r_minus_one_and_cut_ther
         "an outdated peer's headers are taken up to R - 1 and cut there"
     );
     assert!(
-        still_connected(&node, outdated.id).await,
+        kept(&node, &mut events, outdated.id).await,
         "its connection is kept"
     );
     assert_eq!(
@@ -412,7 +556,7 @@ async fn an_outdated_peers_header_answer_is_taken_up_to_r_minus_one_and_cut_ther
         None
     );
     assert!(
-        still_connected(&node, outdated.id).await,
+        kept(&node, &mut events, outdated.id).await,
         "its connection is kept"
     );
 
@@ -491,4 +635,42 @@ async fn an_outdated_peers_gossiped_announcement_past_r_minus_one_never_reaches_
     .expect("the gossiped R - 1 reaches the node");
     heights.extend(announced_heights(&mut events, outdated.id, Duration::from_secs(2)).await);
     assert_eq!(heights, vec![r - 1]);
+}
+
+/// (c) A fresh node syncing from a snapshot with an outdated peer connected:
+/// its state manifest ending at R − 1 is taken (the node goes on to fetch the
+/// descriptor page from it), one whose boundary or bridge tip reaches R is
+/// refused, and its connection is kept. An up-to-date peer's manifest at R is
+/// taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outdated_peers_state_manifest_is_taken_up_to_r_minus_one_and_refused_past_it() {
+    let Some(r) = jetsam_chain::consensus::params::V1_7_4_ACTIVATION_HEIGHT else {
+        return;
+    };
+    let mut outdated = spawn_peer(OUTDATED, 0).await;
+    let node_dir = tempfile::tempdir().unwrap();
+    let (node, mut events) = connected_node(node_dir.path(), &outdated).await;
+
+    for (generation, tip, bridge) in [(1, r, r), (2, r - 1, r)] {
+        assert!(
+            !manifest_taken(&node, &mut events, &mut outdated, generation, tip, bridge).await,
+            "an outdated peer's manifest reaching R is refused ({tip}, bridge {bridge})"
+        );
+        assert!(
+            kept(&node, &mut events, outdated.id).await,
+            "its connection is kept"
+        );
+    }
+    assert!(
+        manifest_taken(&node, &mut events, &mut outdated, 3, r - 1, r - 1).await,
+        "an outdated peer's manifest ending at R - 1 is taken"
+    );
+
+    let mut current = spawn_peer(CURRENT, 0).await;
+    let current_dir = tempfile::tempdir().unwrap();
+    let (current_node, mut current_events) = connected_node(current_dir.path(), &current).await;
+    assert!(
+        manifest_taken(&current_node, &mut current_events, &mut current, 1, r, r).await,
+        "an up-to-date peer's manifest at R is taken"
+    );
 }
