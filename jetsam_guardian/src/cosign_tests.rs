@@ -319,23 +319,52 @@ fn a_refused_lock_is_no_start() {
 
 // ---------------------------------------------------------------- v1.7.4 G2: the snapshot
 
-/// `SnapshotMinter.snapshotDigest(holders, 3)` of the real contract (forge, 15/12: the bridge of `SnapshotMint.t.sol`
-/// at 0xc7183455a4C133Ae270771860664b6B7ec320bB1 on chain 31337, holders 0x11…, 0x22…, 0x33…).
+/// `SnapshotMinter.snapshotDigest(holders, listedTotal, deadline)` of the contract (F4 with its deadline, 17/12): the
+/// domain of the bridge of `SnapshotMint.t.sol` (0xc7183455a4C133Ae270771860664b6B7ec320bB1, chain 31337), holders
+/// 0x11…, 0x22…, 0x33…, listedTotal 53 612 393 019, deadline 1 797 600 000 — the vector computed with cast.
 #[test]
 fn the_snapshot_digest_is_the_contracts() {
     let bridge = crate::fill::parse20("0xc7183455a4C133Ae270771860664b6B7ec320bB1").unwrap();
     assert_eq!(hex::encode(domain_separator(31337, &bridge)), "290eb24fac70f2cbfd07de69d01b35d1baeb97c875afc5c690977fe039cac274");
+    assert_eq!(SNAPSHOT_TYPE, "Snapshot(bytes32 holders,uint256 listedTotal,uint64 deadline)");
     let holders = [[0x11u8; 20], [0x22; 20], [0x33; 20]];
-    assert_eq!(hex::encode(snapshot_digest(31337, &bridge, &holders, 3)), "db5ce3d4b79215bee29a61afd75dbe57ee4f938563a51519dfacdadaa7d5ed70");
+    assert_eq!(hex::encode(snapshot_digest(31337, &bridge, &holders, 53_612_393_019, 1_797_600_000)), SNAPSHOT_VECTOR);
 }
+const SNAPSHOT_VECTOR: &str = "8548f9e6f34d1c05c5b44a4a4db53194fada0622c58c4820436ac23e289cb532";
 
-fn snap_req(holders: &[[u8; 20]], n: u64) -> SnapshotRequest {
+const T: u64 = 1_797_500_000; // the Base block's time read
+const SUPPLY: u128 = 53_704_393_019;
+
+fn snap_req(holders: &[[u8; 20]], listed_total: u128, deadline: u64) -> SnapshotRequest {
     SnapshotRequest {
         bridge: "0x1111111111111111111111111111111111111111".into(),
         chain_id: 8453,
         holders: holders.iter().map(|h| format!("0x{}", hex::encode(h))).collect(),
-        next_burn_index: n,
+        listed_total: listed_total.to_string(),
+        deadline,
     }
+}
+
+/// Base as read at one block: the old bridge paused, `balances` (also every known receiver), the supply.
+fn view(balances: &[([u8; 20], u128)], supply: u128) -> SnapshotView {
+    SnapshotView {
+        block: 71_200_000,
+        time: T,
+        old_paused: true,
+        total_supply: supply,
+        balances: balances.iter().copied().collect(),
+        known: balances.iter().map(|(a, _)| *a).collect(),
+    }
+}
+
+const A: [u8; 20] = [0x0a; 20];
+const B: [u8; 20] = [0x0b; 20];
+const C: [u8; 20] = [0x0c; 20];
+fn honest_view() -> SnapshotView {
+    view(&[(A, 3_704_393_019), (B, 49_981_000_000), (C, 19_000_000)], SUPPLY)
+}
+fn honest_req() -> SnapshotRequest {
+    snap_req(&[A, B, C], SUPPLY, T + 3_600)
 }
 
 /// The co-signer signs the snapshot only at or above R (its own node's tip), caught up; never before R.
@@ -343,38 +372,141 @@ fn snap_req(holders: &[[u8; 20]], n: u64) -> SnapshotRequest {
 fn the_snapshot_is_signed_only_from_r_on() {
     let key = HotKey::from_bytes(&rep(0x42)).unwrap();
     let bridge = [0x11u8; 20];
-    let holders = [[0x0au8; 20], [0x0b; 20]];
-    let req = snap_req(&holders, 3);
+    let req = honest_req();
+    let base = Ok(honest_view());
     let r = 73_920;
-    let before = answer_snapshot(&key, 8453, &bridge, r - 1, Some(r), true, &req);
+    let before = answer_snapshot(&key, 8453, &bridge, r - 1, Some(r), true, &req, &base);
     assert_eq!(before.signature, None);
     assert!(before.refusal.as_deref().unwrap().starts_with("NOT_READY before R"), "{before:?}");
-    let behind = answer_snapshot(&key, 8453, &bridge, r, Some(r), false, &req);
+    let behind = answer_snapshot(&key, 8453, &bridge, r, Some(r), false, &req, &base);
     assert!(behind.refusal.as_deref().unwrap().starts_with("NOT_READY"));
-    let at = answer_snapshot(&key, 8453, &bridge, r, Some(r), true, &req);
+    let at = answer_snapshot(&key, 8453, &bridge, r, Some(r), true, &req, &base);
     let sig: [u8; 65] = hex::decode(at.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
-    assert_eq!(signer_of(&snapshot_digest(8453, &bridge, &holders, 3), &sig).unwrap(), key.address());
-    assert!(answer_snapshot(&key, 8453, &bridge, r + 10_000, Some(r), true, &req).signature.is_some());
+    assert_eq!(signer_of(&snapshot_digest(8453, &bridge, &[A, B, C], SUPPLY, T + 3_600), &sig).unwrap(), key.address());
+    assert!(answer_snapshot(&key, 8453, &bridge, r + 10_000, Some(r), true, &req, &base).signature.is_some());
+    let unread = answer_snapshot(&key, 8453, &bridge, r, Some(r), true, &req, &Err("eth_call failed".into()));
+    assert!(unread.signature.is_none() && unread.refusal.unwrap().starts_with("NOT_READY"), "Base not read: no signature");
 }
 
-/// No switch to this bridge in the build, another bridge or chain, a list the contract refuses, N_G = 0: no signature.
+/// No switch to this bridge in the build, another bridge or chain, a list the contract refuses (i): no signature.
 #[test]
 fn a_snapshot_the_contract_would_refuse_is_never_signed() {
     let key = HotKey::from_bytes(&rep(0x42)).unwrap();
     let bridge = [0x11u8; 20];
-    let refused = |tip, r, req: &SnapshotRequest| answer_snapshot(&key, 8453, &bridge, tip, r, true, req).signature.is_none();
-    let ok = [[0x0au8; 20], [0x0b; 20]];
-    assert!(refused(100, None, &snap_req(&ok, 3)), "no R in this build for this bridge");
-    assert!(refused(100, Some(50), &SnapshotRequest { chain_id: 1, ..snap_req(&ok, 3) }));
-    assert!(refused(100, Some(50), &SnapshotRequest { bridge: "0x2222222222222222222222222222222222222222".into(), ..snap_req(&ok, 3) }));
-    assert!(refused(100, Some(50), &snap_req(&[], 3)), "empty");
-    assert!(refused(100, Some(50), &snap_req(&[[0x0b; 20], [0x0a; 20]], 3)), "not ascending");
-    assert!(refused(100, Some(50), &snap_req(&[[0x0a; 20], [0x0a; 20]], 3)), "twice");
-    assert!(refused(100, Some(50), &snap_req(&[[0u8; 20]], 3)), "the zero address");
-    assert!(refused(100, Some(50), &snap_req(&ok, 0)), "N_G = 0 leaves it open");
+    let base = Ok(honest_view());
+    let refused = |tip, r, req: &SnapshotRequest| answer_snapshot(&key, 8453, &bridge, tip, r, true, req, &base).signature.is_none();
+    let ok = honest_req();
+    assert!(refused(100, None, &ok), "no R in this build for this bridge");
+    assert!(refused(100, Some(50), &SnapshotRequest { chain_id: 1, ..ok.clone() }));
+    assert!(refused(100, Some(50), &SnapshotRequest { bridge: "0x2222222222222222222222222222222222222222".into(), ..ok.clone() }));
+    assert!(refused(100, Some(50), &snap_req(&[], SUPPLY, T + 60)), "empty");
+    assert!(refused(100, Some(50), &snap_req(&[B, A, C], SUPPLY, T + 60)), "not ascending");
+    assert!(refused(100, Some(50), &snap_req(&[A, A, B, C], SUPPLY, T + 60)), "twice");
+    assert!(refused(100, Some(50), &snap_req(&[[0u8; 20], A, B, C], SUPPLY, T + 60)), "the zero address");
+    assert!(refused(100, Some(50), &SnapshotRequest { listed_total: "12x".into(), ..ok.clone() }), "not an amount");
     let many: Vec<[u8; 20]> = (1..=257u32).map(|i| { let mut a = [0u8; 20]; a[16..].copy_from_slice(&i.to_be_bytes()); a }).collect();
-    assert!(refused(100, Some(50), &snap_req(&many, 3)), "more than 256");
-    assert!(!refused(100, Some(50), &snap_req(&many[..256], 3)), "256 is the bound");
+    assert!(refused(100, Some(50), &snap_req(&many, SUPPLY, T + 60)), "more than 256");
+    assert!(!refused(100, Some(50), &ok));
+}
+
+/// (v): the old bridge must be paused at the block read.
+#[test]
+fn snapshot_v_the_old_bridge_paused_at_the_block_read() {
+    let mut v = honest_view();
+    assert_eq!(check_snapshot_on_base(&[A, B, C], SUPPLY, T + 60, &v), Ok(()));
+    v.old_paused = false;
+    assert!(check_snapshot_on_base(&[A, B, C], SUPPLY, T + 60, &v).unwrap_err().contains("not paused"));
+}
+
+/// The deadline (Base time of the block read, never this host's clock): after it, at most 2 h after it.
+#[test]
+fn snapshot_the_deadline_is_after_the_base_time_read_and_within_2_hours() {
+    let v = honest_view();
+    let c = |d| check_snapshot_on_base(&[A, B, C], SUPPLY, d, &v);
+    assert_eq!(c(T + 1), Ok(()));
+    assert_eq!(c(T + SNAPSHOT_DEADLINE_MAX_SECS), Ok(()), "2 h exactly");
+    assert!(c(T + SNAPSHOT_DEADLINE_MAX_SECS + 1).unwrap_err().contains("deadline"), "beyond 2 h");
+    assert!(c(T).unwrap_err().contains("deadline"), "already reached");
+    assert!(c(T - 1).unwrap_err().contains("deadline"), "already passed");
+}
+
+/// (ii): the listed balances sum to listed_total, exactly.
+#[test]
+fn snapshot_ii_the_listed_balances_sum_to_the_signed_total() {
+    let v = honest_view();
+    assert!(check_snapshot_on_base(&[A, B, C], SUPPLY + 1, T + 60, &v).unwrap_err().contains("listed_total"), "one too many");
+    assert!(check_snapshot_on_base(&[A, B, C], SUPPLY - 1, T + 60, &v).unwrap_err().contains("listed_total"), "one too few");
+    // a listed address it has no balance for: not read, never assumed 0
+    let mut w = v.clone();
+    w.balances.remove(&C);
+    w.known.remove(&C);
+    assert!(check_snapshot_on_base(&[A, B, C], SUPPLY, T + 60, &w).unwrap_err().starts_with("NOT_READY"));
+}
+
+/// (iii): listed_total + 1 wJTM covers the supply.
+#[test]
+fn snapshot_iii_the_signed_total_covers_the_supply_within_1_wjtm() {
+    let dust = view(&[(A, 3_704_393_019), (B, 49_981_000_000)], SUPPLY); // C's 19 wJTM read nowhere
+    let total = 3_704_393_019 + 49_981_000_000;
+    assert!(check_snapshot_on_base(&[A, B], total, T + 60, &dust).unwrap_err().contains("supply"), "19 wJTM short");
+    let one = view(&[(A, 3_704_393_019), (B, 49_981_000_000)], total + SNAPSHOT_TOLERANCE);
+    assert_eq!(check_snapshot_on_base(&[A, B], total, T + 60, &one), Ok(()), "1 wJTM short: the contract's tolerance");
+    let more = view(&[(A, 3_704_393_019), (B, 49_981_000_000)], total + SNAPSHOT_TOLERANCE + 1);
+    assert!(check_snapshot_on_base(&[A, B], total, T + 60, &more).is_err());
+}
+
+/// (iv): every address that ever received old wJTM and holds some is listed — the "forgotten holder" an inflated
+/// listed_total would otherwise hide (the contract's `test_f4_an_inflated_signed_total_never_mints_more_…`).
+#[test]
+fn snapshot_iv_no_holder_seen_on_base_is_left_out() {
+    let v = honest_view();
+    // A and B forgotten, C listed with a total inflated to cover the supply: refused, A named
+    let e = check_snapshot_on_base(&[C], SUPPLY, T + 60, &v).unwrap_err();
+    assert!(e.contains("listed_total") || e.contains(&hex::encode(A)), "{e}");
+    let mut w = v.clone();
+    w.balances.insert([0x0d; 20], 5);
+    w.known.insert([0x0d; 20]);
+    w.total_supply += 5;
+    let e = check_snapshot_on_base(&[A, B, C], SUPPLY, T + 60, &w).unwrap_err();
+    assert!(e.contains(&hex::encode([0x0d; 20])), "a holder of 5 µJTM left out is named: {e}");
+    // a known receiver that holds nothing now need not be listed; a listed address holding nothing is fine
+    let mut z = v.clone();
+    z.balances.insert([0x0d; 20], 0);
+    z.known.insert([0x0d; 20]);
+    assert_eq!(check_snapshot_on_base(&[A, B, C], SUPPLY, T + 60, &z), Ok(()));
+    assert_eq!(check_snapshot_on_base(&[A, B, C, [0x0d; 20]], SUPPLY, T + 60, &z), Ok(()));
+}
+
+/// (iv)'s scan: every receiver of the old wJTM, window by window, never past what was read; an error skips nothing.
+#[test]
+fn the_holder_scan_reads_every_window_once_and_skips_nothing() {
+    let mut scan = HolderScan::new([0x77; 20], 100);
+    let asked = RefCell::new(Vec::new());
+    let mut fail_at = Some(100 + 2 * HOLDER_SCAN_WINDOW);
+    let mut r = |from: u64, to: u64| -> anyhow::Result<Vec<[u8; 20]>> {
+        if Some(from) == fail_at {
+            fail_at = None;
+            anyhow::bail!("eth_getLogs failed");
+        }
+        asked.borrow_mut().push((from, to));
+        Ok(vec![[(from % 251) as u8 + 1; 20], [0u8; 20]])
+    };
+    let upto = 100 + 3 * HOLDER_SCAN_WINDOW + 5;
+    assert!(!scan.advance(upto, 1, &mut r).unwrap(), "one window per call here");
+    assert_eq!(scan.next, 100 + HOLDER_SCAN_WINDOW);
+    assert!(scan.advance(upto, 10, &mut r).is_err(), "the third window fails");
+    assert_eq!(scan.next, 100 + 2 * HOLDER_SCAN_WINDOW, "nothing skipped past the failure");
+    assert!(scan.advance(upto, 10, &mut r).unwrap());
+    assert_eq!(scan.next, upto + 1);
+    assert_eq!(*asked.borrow(), vec![
+        (100, 100 + HOLDER_SCAN_WINDOW - 1),
+        (100 + HOLDER_SCAN_WINDOW, 100 + 2 * HOLDER_SCAN_WINDOW - 1),
+        (100 + 2 * HOLDER_SCAN_WINDOW, 100 + 3 * HOLDER_SCAN_WINDOW - 1),
+        (100 + 3 * HOLDER_SCAN_WINDOW, upto),
+    ]);
+    assert!(!scan.seen.contains(&[0u8; 20]), "the zero address (mints) is no holder");
+    assert_eq!(scan.seen.len(), 4);
+    assert!(scan.advance(upto, 10, &mut r).unwrap(), "nothing more to read");
 }
 
 /// The build's R for a bridge: the height of the rotation to it that keeps the old bridge's fast lane.
@@ -400,22 +532,22 @@ fn the_cold_key_signs_by_hand_only_its_chains_point_and_only_when_confirmed() {
     let cp = honest_at(&c, &index, 60);
     let req = ManualRequest::Checkpoint(request(cp));
     let shown = RefCell::new(Vec::<String>::new());
-    let no = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut |s| { shown.borrow_mut().push(s.to_string()); false });
+    let no = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &Err(String::new()), &mut |s| { shown.borrow_mut().push(s.to_string()); false });
     assert!(no.signature.is_none() && no.refusal.as_deref().unwrap().contains("did not confirm"), "{no:?}");
     assert_eq!(shown.borrow().len(), 1);
     let s = &shown.borrow()[0];
     assert!(s.contains("Point de contrôle") && s.contains(&format!("hauteur {}", cp.height)) && s.contains(&format!("hauteur verrouillée {}", cp.locked_height)), "{s}");
     assert!(s.contains(&hex::encode(manual_digest(&req).unwrap())), "the digest shown: {s}");
-    let yes = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut |_| true);
+    let yes = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &Err(String::new()), &mut |_| true);
     let sig: [u8; 65] = hex::decode(yes.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
     assert_eq!(signer_of(&manual_digest(&req).unwrap(), &sig).unwrap(), key.address());
     let mut bad = cp;
     bad.deposit_root = [9; 32];
     let asked = std::cell::Cell::new(false);
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &ManualRequest::Checkpoint(request(bad)), &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &ManualRequest::Checkpoint(request(bad)), &Err(String::new()), &mut |_| { asked.set(true); true });
     assert_eq!(r.refusal.as_deref(), Some("MISMATCH depositRoot"));
     assert!(!asked.get(), "never shown to the operator");
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, None, &req, &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, None, &req, &Err(String::new()), &mut |_| { asked.set(true); true });
     assert!(r.refusal.unwrap().starts_with("NOT_READY") && !asked.get(), "its chain still read");
 }
 
@@ -425,17 +557,22 @@ fn the_cold_key_signs_the_snapshot_by_hand_from_r_on() {
     let (c, index) = setup();
     let key = HotKey::from_bytes(&rep(0x42)).unwrap();
     let tip = c.tip_height();
-    let mut sr = snap_req(&[[0x0a; 20], [0x0b; 20], [0x0c; 20]], 3);
+    let mut sr = honest_req();
     sr.bridge = format!("0x{}", hex::encode(BRIDGE));
     let req = ManualRequest::Snapshot(sr);
+    let base = Ok(honest_view());
     let asked = std::cell::Cell::new(false);
-    let early = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip + 1), &req, &mut |_| { asked.set(true); true });
+    let early = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip + 1), &req, &base, &mut |_| { asked.set(true); true });
     assert!(early.refusal.unwrap().contains("before R") && !asked.get());
+    let mut short = honest_view();
+    short.old_paused = false;
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &Ok(short), &mut |_| { asked.set(true); true });
+    assert!(r.refusal.unwrap().contains("not paused") && !asked.get(), "Base's checks come before the operator");
     let shown = RefCell::new(String::new());
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut |s| { *shown.borrow_mut() = s.to_string(); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &base, &mut |s| { *shown.borrow_mut() = s.to_string(); true });
     assert!(r.signature.is_some(), "{r:?}");
     let s = shown.borrow();
-    assert!(s.contains("Photo") && s.contains("3 détenteurs") && s.contains("N_G = 3"), "{s}");
+    assert!(s.contains("Photo") && s.contains("3 détenteurs") && s.contains(&format!("total listé {SUPPLY}")) && s.contains(&format!("{}", T + 3_600)), "{s}");
 }
 
 /// The request file: a snapshot's or a checkpoint's, nothing else; its digest is the one the collector names.
@@ -447,9 +584,9 @@ fn a_manual_request_is_a_checkpoints_or_the_snapshots() {
     let parsed = parse_manual(&serde_json::to_vec(&rq).unwrap()).unwrap();
     assert_eq!(parsed, ManualRequest::Checkpoint(rq.clone()));
     assert_eq!(manual_digest(&parsed).unwrap(), digest(8453, &BRIDGE, &rep(0x66), &cp));
-    let sr = SnapshotRequest { bridge: format!("0x{}", hex::encode(BRIDGE)), ..snap_req(&[[0x0a; 20]], 3) };
+    let sr = SnapshotRequest { bridge: format!("0x{}", hex::encode(BRIDGE)), ..snap_req(&[[0x0a; 20]], 7, T + 60) };
     let parsed = parse_manual(&serde_json::to_vec(&sr).unwrap()).unwrap();
-    assert_eq!(manual_digest(&parsed).unwrap(), snapshot_digest(8453, &BRIDGE, &[[0x0a; 20]], 3));
+    assert_eq!(manual_digest(&parsed).unwrap(), snapshot_digest(8453, &BRIDGE, &[[0x0a; 20]], 7, T + 60));
     assert!(parse_manual(b"{\"anything\": 1}").is_err());
     assert!(parse_manual(b"not json").is_err());
 }

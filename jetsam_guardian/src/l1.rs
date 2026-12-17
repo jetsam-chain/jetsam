@@ -321,6 +321,12 @@ impl L1 {
         Ok(hex::decode(v.as_str().unwrap_or("0x").trim_start_matches("0x"))?)
     }
 
+    /// `eth_call` of `data` at `to`, at block `block` (a snapshot's checks read everything at one block).
+    pub fn call_at(&self, to: &str, data: &[u8], block: u64) -> anyhow::Result<Vec<u8>> {
+        let v = self.rpc("eth_call", json!([{"to": to, "data": format!("0x{}", hex::encode(data))}, format!("0x{block:x}")]))?;
+        Ok(hex::decode(v.as_str().unwrap_or("0x").trim_start_matches("0x"))?)
+    }
+
     /// Send from an unlocked TEST account and wait for the receipt (a
     /// reverted transaction is a receipt with `status = false`; a call the
     /// node refuses to estimate is an error carrying the revert reason).

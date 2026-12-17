@@ -222,6 +222,14 @@ struct CosignService {
     listener: Option<jetsam_guardian::cosign_net::Listener>,
     /// F3: connections closed unanswered, as last logged.
     refused_logged: u64,
+    /// F4/F5 (17/12): the old wJTM's first block (`[cosign] old_wjtm_from_block`), its receivers read from there, and
+    /// Base as read at one block for the snapshot's checks (refreshed at most every [`SNAPSHOT_VIEW_EVERY_SECS`]
+    /// once R is reached), with the old wJTM and the old bridge read from the snapshot minter.
+    old_wjtm_from: Option<u64>,
+    old: Option<([u8; 20], [u8; 20])>,
+    scan: Option<cosign::HolderScan>,
+    scan_complete: bool,
+    view: Option<(u64, cosign::SnapshotView)>,
     chain_id: u64,
     bridge: [u8; 20],
     /// The bridge genesis's locked height (`anchorBase() − 1`), None before the genesis.
@@ -229,6 +237,10 @@ struct CosignService {
     /// Requests answered in the current minute (host clock), and that minute.
     served: (u64, u32),
 }
+
+/// F4/F5: Base is read again for the snapshot's checks at most this often (a deadline is checked against the time of
+/// the block read: a collector asks for one well within 2 h of Base's time).
+const SNAPSHOT_VIEW_EVERY_SECS: u64 = 300;
 
 /// v1.7.4: at most this many requests a minute are answered (the others are closed unanswered): a collector asks
 /// once per point and per round.
@@ -1204,6 +1216,73 @@ impl Relay {
         if let Some(c) = self.cosign.as_mut() {
             c.gl = gl;
         }
+        if let Err(e) = self.snapshot_base() {
+            log(&format!("cosign: Base not read for the snapshot's checks: {e:#}"));
+        }
+        Ok(())
+    }
+
+    /// F4/F5 (17/12): once R is reached, the old wJTM's receivers read up to Base's readable head, then Base read at
+    /// that one block (the old bridge's pause, the supply, every receiver's balance) for [`cosign::check_snapshot_on_base`].
+    fn snapshot_base(&mut self) -> anyhow::Result<()> {
+        let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
+        let tip = self.chain.tip_height();
+        let Some(c) = self.cosign.as_mut() else { return Ok(()) };
+        let (Some(from), Some(minter), Some(r)) = (c.old_wjtm_from, cosign::snapshot_minter(rotations, &c.bridge), cosign::switch_height(rotations, &c.bridge)) else {
+            return Ok(());
+        };
+        if tip < r {
+            return Ok(());
+        }
+        let l1 = &self.l1;
+        let addr = |v: Vec<u8>| -> [u8; 20] { word(&v, 0)[12..].try_into().expect("20") };
+        if c.old.is_none() {
+            let token = addr(l1.call(&hex0x(&minter), &l1::selector("oldToken()"))?);
+            let old_bridge = addr(l1.call(&hex0x(&minter), &l1::selector("oldBridge()"))?);
+            log(&format!("cosign: snapshot minter 0x{}: old wJTM 0x{}, old bridge 0x{}, its receivers read from block {from}", hex::encode(minter), hex::encode(token), hex::encode(old_bridge)));
+            c.old = Some((token, old_bridge));
+            c.scan = Some(cosign::HolderScan::new(token, from));
+        }
+        let (token, old_bridge) = c.old.expect("set");
+        let (head, _) = l1.readable_head(self.cfg.l1_confirmations()?)?;
+        let scan = c.scan.as_mut().expect("set");
+        let token_hex = hex0x(&token);
+        c.scan_complete = scan.advance(head, cosign::HOLDER_SCAN_WINDOWS_PER_STEP, &mut |f, t| {
+            l1.logs(&token_hex, json!([cosign::TRANSFER_TOPIC]), f, t)?
+                .iter()
+                .map(|lg| {
+                    let t2 = lg["topics"][2].as_str().ok_or_else(|| anyhow::anyhow!("a Transfer log without its topic 2"))?;
+                    let w = jetsam_guardian::parse32(t2)?;
+                    Ok(w[12..].try_into().expect("20"))
+                })
+                .collect()
+        })?;
+        if !c.scan_complete || c.view.as_ref().is_some_and(|(at, _)| now_unix() < at + SNAPSHOT_VIEW_EVERY_SECS) {
+            return Ok(());
+        }
+        let block = scan.next - 1;
+        let b = l1.rpc("eth_getBlockByNumber", json!([format!("0x{block:x}"), false]))?;
+        let time = l1::hex_u64(&b["timestamp"])?;
+        let amount = |v: Vec<u8>| -> anyhow::Result<u128> {
+            let w = word(&v, 0);
+            anyhow::ensure!(w[..16] == [0u8; 16], "an amount above 2^128");
+            Ok(u128::from_be_bytes(w[16..].try_into().expect("16")))
+        };
+        let old_paused = word(&l1.call_at(&hex0x(&old_bridge), &l1::selector("paused()"), block)?, 0)[31] == 1;
+        let total_supply = amount(l1.call_at(&token_hex, &l1::selector("totalSupply()"), block)?)?;
+        let mut balances = std::collections::BTreeMap::new();
+        for a in &scan.seen {
+            let mut data = l1::selector("balanceOf(address)").to_vec();
+            data.extend_from_slice(&l1::address_word(a));
+            balances.insert(*a, amount(l1.call_at(&token_hex, &data, block)?)?);
+        }
+        let holding = balances.values().filter(|b| **b > 0).count();
+        log(&format!(
+            "cosign: Base read at block {block} (time {time}) for the snapshot: old bridge {}, old wJTM supply {total_supply}, {} receivers, {holding} holding",
+            if old_paused { "paused" } else { "NOT paused" },
+            scan.seen.len()
+        ));
+        c.view = Some((now_unix(), cosign::SnapshotView { block, time, old_paused, total_supply, balances, known: scan.seen.clone() }));
         Ok(())
     }
 
@@ -1242,11 +1321,17 @@ impl Relay {
                 let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
                 let r = cosign::switch_height(rotations, &c.bridge);
                 let tip = self.chain.tip_height();
-                let a = cosign::answer_snapshot(&c.key, c.chain_id, &c.bridge, tip, r, self.caught_up, &req);
+                let base: Result<cosign::SnapshotView, String> = match (&c.old_wjtm_from, &c.view) {
+                    (None, _) => Err("[cosign] old_wjtm_from_block is not configured: no snapshot is signed".into()),
+                    (_, None) => Err("Base not read yet (the old wJTM's receivers still being read)".into()),
+                    (_, Some((_, v))) => Ok(v.clone()),
+                };
+                let a = cosign::answer_snapshot(&c.key, c.chain_id, &c.bridge, tip, r, self.caught_up, &req, &base);
                 log(&format!(
-                    "cosign: snapshot of {} holders, N_G {} (tip {tip}, R {}): {}",
+                    "cosign: snapshot of {} holders, listed total {} µJTM, deadline {} (tip {tip}, R {}): {}",
                     req.holders.len(),
-                    req.next_burn_index,
+                    req.listed_total,
+                    req.deadline,
                     r.map_or("none".into(), |r| r.to_string()),
                     a.refusal.as_deref().unwrap_or("SIGNED")
                 ));
@@ -1708,7 +1793,7 @@ fn run() -> anyhow::Result<()> {
                 ));
                 Some(listener)
             };
-            Some(CosignService { key, listener, refused_logged: 0, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
+            Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, old: None, scan: None, scan_complete: false, view: None, chain_id, bridge: jetsam_guardian::fill::parse20(&cfg.l1_bridge)?, gl: None, served: (0, 0) })
         }
     };
     let mut r = Relay {
@@ -1799,10 +1884,29 @@ fn manual_sign(r: &mut Relay, request: &std::path::Path, signature: &std::path::
         }
         std::thread::sleep(Duration::from_secs(r.cfg.poll_secs.max(1)));
     }
+    // F4/F5: a snapshot by hand is checked against Base too: its receivers read to the end first
+    if matches!(req, cosign::ManualRequest::Snapshot(_)) {
+        eprintln!("Lecture de l'ancien wJTM sur Base (détenteurs, soldes, pause de l'ancien pont)…");
+        for _ in 0..10_000 {
+            anyhow::ensure!(!STOP.load(Ordering::SeqCst), "arrêté : rien n'est signé");
+            if let Err(e) = r.snapshot_base() {
+                log(&format!("cosign: Base: {e:#}"));
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            if r.cosign.as_ref().is_some_and(|c| c.view.is_some() || c.old_wjtm_from.is_none()) {
+                break;
+            }
+        }
+    }
     let c = r.cosign.as_ref().ok_or_else(|| anyhow::anyhow!("no co-signing key"))?;
     let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
     let switch = cosign::switch_height(rotations, &c.bridge);
-    let a = cosign::answer_manual(&c.key, c.chain_id, &c.bridge, &r.chain, &r.archive.index, c.gl, r.caught_up, switch, &req, &mut |summary| {
+    let base: Result<cosign::SnapshotView, String> = match (&c.old_wjtm_from, &c.view) {
+        (None, _) => Err("[cosign] old_wjtm_from_block is not configured: no snapshot is signed".into()),
+        (_, None) => Err("Base not read".into()),
+        (_, Some((_, v))) => Ok(v.clone()),
+    };
+    let a = cosign::answer_manual(&c.key, c.chain_id, &c.bridge, &r.chain, &r.archive.index, c.gl, r.caught_up, switch, &req, &base, &mut |summary| {
         eprintln!("\n{summary}\n\nTape OUI (en majuscules) puis Entrée pour signer ; n'importe quoi d'autre refuse :");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "OUI"

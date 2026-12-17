@@ -2152,6 +2152,11 @@ pub struct CosignConfig {
     /// 0400, at least 32 characters): a request without it is closed unanswered. Required off the private rehearsal.
     #[serde(default)]
     pub auth_token_file: Option<PathBuf>,
+    /// v1.7.4 (F4/F5, 17/12): the old wJTM's first block on Base: the co-signer reads every receiver of it from there
+    /// ([`crate::cosign::HolderScan`]) to refuse a snapshot list that leaves a holder out. Without it, no snapshot is
+    /// signed.
+    #[serde(default)]
+    pub old_wjtm_from_block: Option<u64>,
 }
 
 /// A loopback node URL (`http://127.0.0.1:…`, `http://localhost:…`, `http://[::1]:…`): a co-signer's own node.
