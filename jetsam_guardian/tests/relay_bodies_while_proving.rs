@@ -19,7 +19,7 @@ mod quorum_fake;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,8 +266,7 @@ fn prover(dir: &Path) -> String {
         "#!/bin/sh\nif [ ! -e {d}/started ]; then\n  date +%s > {d}/started\n  sleep {PROOF_SECS}\n  cp {} {d}/index-at-proof-end.json\n  date +%s > {d}/ended\nelse\n  sleep 1\nfi\nprintf PROOF > \"$2\"\n",
         index.display()
     );
-    std::fs::write(&p, body).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    jetsam_guardian::testkit::executable_script(&p, &body, 0o700);
     p.to_string_lossy().into_owned()
 }
 

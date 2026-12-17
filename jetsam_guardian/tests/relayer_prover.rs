@@ -6,7 +6,6 @@
 //! file, must write the proof, may write the public values it proved (checked), runs under a timeout, and
 //! never through a shell (its arguments are substituted, not interpreted).
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -53,8 +52,7 @@ fn encode(r: &ProofRequest) -> anyhow::Result<Vec<u8>> {
 
 fn script(dir: &Path, name: &str, body: &str) -> String {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    jetsam_guardian::testkit::executable_script(&p, &format!("#!/bin/sh\n{body}\n"), 0o700);
     p.to_string_lossy().into_owned()
 }
 

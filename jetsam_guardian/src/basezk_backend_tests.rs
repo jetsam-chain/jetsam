@@ -5,7 +5,6 @@
 //! `crates/infra/basectl/src/commands/proofs.rs`), the bounded run of a command, and the whole backend driven against a
 //! stand-in `basectl` script.
 
-use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -168,8 +167,7 @@ fn the_prove_balance_is_one_decimal_number() {
 fn the_backend_reads_the_prove_balance_with_the_operators_command() {
     let dir = tempfile::tempdir().unwrap();
     let cmd = dir.path().join("balance");
-    std::fs::write(&cmd, "#!/bin/sh\necho 987.25\n").unwrap();
-    std::fs::set_permissions(&cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::executable_script(&cmd, "#!/bin/sh\necho 987.25\n", 0o755);
     let mut c = cfg(BackendKind::Network, DeliveryMode::ProofBytesCommand, "/unused");
     let mut b = BasectlBackend::new(c.clone(), FACTORY, "http://127.0.0.1:8545", Some("/k".into()));
     assert_eq!(b.prove_balance().unwrap(), None, "no balance_command: not known here");
@@ -231,8 +229,7 @@ esac
 "#,
         log = log.display()
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::executable_script(&path, &script, 0o755);
     path
 }
 
@@ -275,8 +272,7 @@ fn a_dry_run_backend_never_submits() {
 fn a_failing_basectl_is_an_error_with_its_words() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("basectl");
-    std::fs::write(&path, "#!/bin/sh\necho 'Error: game is not provable: game already has a ZK proof' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::executable_script(&path, "#!/bin/sh\necho 'Error: game is not provable: game already has a ZK proof' >&2\nexit 1\n", 0o755);
     let mut b = BasectlBackend::new(cfg(BackendKind::Network, DeliveryMode::ProofBytesCommand, path.to_str().unwrap()), FACTORY, "http://127.0.0.1:8545", Some("/k".into()));
     let e = b.start(&GAME, &PROVER, false).unwrap_err().to_string();
     assert!(e.contains("already has a ZK proof"), "{e}");
@@ -286,8 +282,7 @@ fn a_failing_basectl_is_an_error_with_its_words() {
 fn the_proof_bytes_command_hands_the_bytes_and_nothing_is_submitted_by_it() {
     let dir = tempfile::tempdir().unwrap();
     let export = dir.path().join("export");
-    std::fs::write(&export, "#!/bin/sh\n[ \"$1\" = sess-42 ] || exit 9\necho 0x015a093a2fabcd\n").unwrap();
-    std::fs::set_permissions(&export, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testkit::executable_script(&export, "#!/bin/sh\n[ \"$1\" = sess-42 ] || exit 9\necho 0x015a093a2fabcd\n", 0o755);
     let mut c = cfg(BackendKind::Network, DeliveryMode::ProofBytesCommand, "/unused");
     c.proof_bytes_command = vec![export.to_str().unwrap().into(), "{session}".into()];
     let mut b = BasectlBackend::new(c, FACTORY, "http://127.0.0.1:8545", Some("/k".into()));

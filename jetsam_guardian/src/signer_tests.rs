@@ -54,7 +54,7 @@ fn signer(dir: &std::path::Path, chain: &Chain, index: u32) -> Signer {
 fn reopen(dir: &std::path::Path, index: u32) -> Signer {
     let mut d = test_dealing("fixture");
     let share = d.shares.remove(index as usize - 1);
-    Signer::start(cfg(), Journal::open(dir).unwrap(), share, d.commitments).unwrap()
+    Signer::start(cfg(), testkit::reopen_journal(dir).unwrap(), share, d.commitments).unwrap()
 }
 
 fn att(chain: &Chain, h: u64) -> GuardianStatement {
@@ -486,7 +486,7 @@ fn signer_second_instance_refused_by_lock() {
     let first = signer(dir.path(), &chain, 1);
     assert!(Journal::open(dir.path()).is_err(), "the journal is locked by the running signer");
     drop(first);
-    assert!(Journal::open(dir.path()).is_ok());
+    assert!(testkit::reopen_journal(dir.path()).is_ok());
 }
 
 #[test]

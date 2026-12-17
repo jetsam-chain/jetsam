@@ -36,7 +36,7 @@ fn journal_replays_its_chain_and_its_signatures() {
         j.append(RecordType::Signed, serde_json::to_vec(&signed).unwrap()).unwrap();
         assert_eq!(j.t_max(), Some(1));
     }
-    let j = Journal::open(dir.path()).unwrap();
+    let j = crate::testkit::reopen_journal(dir.path()).unwrap();
     assert_eq!(j.genesis, Some(genesis_body()));
     assert_eq!(j.t_max(), Some(1));
     assert_eq!(j.entry(1).unwrap().id, [0x44u8; 32]);
@@ -60,7 +60,7 @@ fn signer_truncated_tail_is_discarded_only_before_release() {
     let mut f = OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(&record[..record.len() / 2]).unwrap();
     drop(f);
-    let j = Journal::open(dir.path()).unwrap();
+    let j = crate::testkit::reopen_journal(dir.path()).unwrap();
     assert!(j.halted.is_none(), "a cut tail is not a broken journal");
     assert_eq!(j.discarded_tail as u64, (record.len() / 2) as u64);
     assert_eq!(std::fs::metadata(&path).unwrap().len(), good, "the tail is cut off the file");
@@ -81,7 +81,7 @@ fn signer_halts_on_broken_hash_chain() {
     let middle = bytes.len() / 2;
     bytes[middle] ^= 0x01;
     std::fs::write(&path, &bytes).unwrap();
-    let j = Journal::open(dir.path()).unwrap();
+    let j = crate::testkit::reopen_journal(dir.path()).unwrap();
     assert!(j.halted.as_deref().is_some_and(|c| c.starts_with("BROKEN_JOURNAL")), "{:?}", j.halted);
 }
 
@@ -93,7 +93,7 @@ fn halt_persists_across_restarts() {
         j.init_genesis(&genesis_body(), [0u8; 32]).unwrap();
         j.halt("HALT_DEEP_DIVERGENCE", "test", 7).unwrap();
     }
-    let j = Journal::open(dir.path()).unwrap();
+    let j = crate::testkit::reopen_journal(dir.path()).unwrap();
     assert_eq!(j.halted.as_deref(), Some("HALT_DEEP_DIVERGENCE"));
 }
 
@@ -107,7 +107,7 @@ fn a_failed_write_is_an_error_and_changes_nothing() {
     assert!(j.append(RecordType::Published, b"{}".to_vec()).is_err());
     assert_eq!(j.head(), before);
     drop(j);
-    assert_eq!(Journal::open(dir.path()).unwrap().head(), before);
+    assert_eq!(crate::testkit::reopen_journal(dir.path()).unwrap().head(), before);
 }
 
 #[test]
@@ -155,4 +155,23 @@ fn no_unit_test_of_the_library_spawns_a_process() {
         }
     }
     assert!(found.is_empty(), "unit tests that spawn a process (move them to tests/): {found:?}");
+}
+
+/// The bounded retry of the tests' reopenings ([`crate::testkit::reopen_journal`]) keeps the property it must not
+/// hide: a journal still held is refused (after the 2 s), and an error that is no lock refusal comes at once.
+#[test]
+fn a_journal_still_held_is_refused_even_with_the_tests_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = Journal::open(dir.path()).unwrap();
+    let t = std::time::Instant::now();
+    let e = crate::testkit::reopen_journal(dir.path()).err().expect("a held journal is refused");
+    assert!(e.to_string().contains("is locked by another signer instance"), "{e}");
+    assert!(t.elapsed() >= std::time::Duration::from_secs(2), "retried for its 2 s");
+    drop(held);
+    assert!(crate::testkit::reopen_journal(dir.path()).is_ok());
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, b"x").unwrap();
+    let t = std::time::Instant::now();
+    assert!(crate::testkit::reopen_journal(&file).is_err());
+    assert!(t.elapsed() < std::time::Duration::from_secs(1), "another error is not retried");
 }

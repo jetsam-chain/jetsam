@@ -70,3 +70,50 @@ pub fn raw_range(c: &Chain, from: u64, to: u64) -> Vec<String> {
         .map(|h| c.header_at(h).expect("header").raw_hex())
         .collect()
 }
+
+/// [`crate::journal::Journal::open`] of a journal this test process held and dropped: retried for at most 2 s, on the
+/// lock refusal ONLY (any other error at once). While another test thread spawns a process (`CommandProver`, an alert
+/// command, `basezk`), the child holds a copy of every descriptor between its fork and its exec, the journal's `flock`
+/// included: measured on 17/12/2026, 364 refusals in 2 000 reopenings with a thread spawning `/bin/true`, 0 without,
+/// and a live exec'd child keeps none (`O_CLOEXEC`). A lock never released still fails, after the 2 s.
+pub fn reopen_journal(dir: &std::path::Path) -> anyhow::Result<crate::journal::Journal> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match crate::journal::Journal::open(dir) {
+            Err(e) if e.to_string().contains("is locked by another signer instance") && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Write the executable test script `body` (its `#!/bin/sh` line first) at `path` (mode `mode`), then wait (at most
+/// 2 s) until it can be executed. While another test thread spawns a process, the child holds a copy of every
+/// descriptor between its fork and its exec, the script's write descriptor included, and executing the script
+/// meanwhile fails with ETXTBSY ("Text file busy", seen on 17/12/2026 in `basezk_backend`): the same window as
+/// [`reopen_journal`]'s. The script is probed with `JG_TEST_SCRIPT_PROBE=1`, on which it exits at once; once one
+/// probe runs, no copy of the write descriptor is left (it was closed before), so none can come back.
+pub fn executable_script(path: &std::path::Path, body: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let (shebang, rest) = body.split_once('\n').expect("a #! line first");
+    assert!(shebang.starts_with("#!/bin/sh"), "a /bin/sh script");
+    std::fs::write(path, format!("{shebang}\n[ -n \"$JG_TEST_SCRIPT_PROBE\" ] && exit 0\n{rest}")).expect("write the script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("its mode");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let r = std::process::Command::new(path)
+            .env("JG_TEST_SCRIPT_PROBE", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match r {
+            Ok(_) => return,
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{}: {e}", path.display()),
+        }
+    }
+}
