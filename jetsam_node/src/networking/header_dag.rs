@@ -99,10 +99,10 @@ pub struct HeaderDag {
     /// time (or bytes that are none of them), with every descendant seen
     /// since. Retained, never selected: a header is a promise of a block, and
     /// a branch nobody delivers must not pause mining again each time another
-    /// peer relays it or its miner extends it. Only a body brings it back
-    /// ([`Self::release_withheld`]).
+    /// peer relays it or its miner extends it. Only its blocks, delivered,
+    /// bring it back ([`Self::release_withheld`]).
     withheld: HashSet<Hash32>,
-    /// v1.7.4: the headers whose own body released their branch, once each.
+    /// v1.7.4: the tips whose delivered branch released it, once each.
     released: HashSet<Hash32>,
     /// Availability hints are deliberately subordinate to the validated DAG.
     /// They can select a byte source, never a branch or a cumulative-work view.
@@ -227,7 +227,7 @@ impl HeaderDag {
     /// them brings nothing new ([`Self::insert`] gives a child the same
     /// status), but no withheld header is selected: no exact plan is formed
     /// toward it and mining does not wait on it. Nothing proved them invalid,
-    /// so a body brings them back ([`Self::release_withheld`]). The finalized
+    /// so their blocks bring them back ([`Self::release_withheld`]). The finalized
     /// point is never withheld. Returns whether the best tip changed.
     pub fn withhold(&mut self, headers: impl IntoIterator<Item = Hash32>) -> bool {
         let roots = headers
@@ -244,13 +244,13 @@ impl HeaderDag {
         self.withheld.contains(hash)
     }
 
-    /// v1.7.4: a body received for the withheld header `hash`, the block its
-    /// header promised (the caller checked it), releases that header's branch:
-    /// its withheld ancestors and its descendants are selectable again. Once
-    /// per header: the same body served again releases nothing, so a branch
-    /// withheld anew comes back only with a block not seen before, and each
-    /// such block costs its miner the work of a real one. Returns whether the
-    /// branch was released.
+    /// v1.7.4: the withheld tip `hash`, every block of its branch delivered
+    /// (the caller fetched them on probation), releases its branch: its
+    /// withheld ancestors and its descendants are selectable again, and the
+    /// branch is applied, its blocks checked in full. Once per tip: a tip
+    /// released and withheld anew is not fetched on probation again
+    /// ([`Self::withheld_path_from`]); a block extending it, a real one, is a
+    /// new tip. Returns whether the branch was released.
     pub fn release_withheld(&mut self, hash: &Hash32) -> bool {
         if !self.withheld.contains(hash) || !self.released.insert(*hash) {
             return false;
@@ -271,20 +271,19 @@ impl HeaderDag {
         true
     }
 
-    /// v1.7.4: the heaviest withheld tip, when it outweighs the selected one,
-    /// and its path from the common ancestor with `committed`: what a plan on
-    /// probation fetches, mining going on meanwhile, to learn whether a body
-    /// of it exists. `None` when no withheld branch outweighs the selection.
+    /// v1.7.4: the heaviest withheld tip not released before, when it
+    /// outweighs the selected one, and its path from the common ancestor with
+    /// `committed`: what a plan on probation fetches, mining going on
+    /// meanwhile, to learn whether its blocks exist. `None` when no such
+    /// branch outweighs the selection.
     pub fn withheld_path_from(
         &self,
         committed: ChainPoint,
     ) -> Option<(ChainPoint, Vec<ValidatedHeader>)> {
         let (mut tip, mut tip_work) = (self.best, self.best_work);
-        for node in self
-            .nodes
-            .values()
-            .filter(|node| self.withheld.contains(&node.hash))
-        {
+        for node in self.nodes.values().filter(|node| {
+            self.withheld.contains(&node.hash) && !self.released.contains(&node.hash)
+        }) {
             if matches!(
                 choose_chain_by_work(&node.cumulative_work, &node.hash, &tip_work, &tip.hash),
                 ChainChoice::A
@@ -1059,8 +1058,8 @@ mod tests {
 
     /// v1.7.4: a withheld branch is kept but never selected; relayed again,
     /// extended, or evicted and relayed, it comes back withheld, while a
-    /// lighter honest block is selected; a body releases it whole, once per
-    /// header.
+    /// lighter honest block is selected; its tip, delivered, releases it
+    /// whole, once per tip, and a released tip is not fetched again.
     #[test]
     fn a_withheld_branch_is_kept_unselected_until_a_body_releases_it_once() {
         let genesis = genesis_header();
@@ -1112,7 +1111,7 @@ mod tests {
             Some((honest_1.point(), vec![held_2, held_3, held_4]))
         );
 
-        // A body of the middle header releases its ancestor and descendant.
+        // A tip in the middle releases its ancestor and descendant.
         assert!(dag.release_withheld(&held_3.hash));
         for header in [held_2, held_3, held_4] {
             assert!(!dag.is_withheld(&header.hash));
@@ -1120,12 +1119,17 @@ mod tests {
         assert_eq!(dag.best_tip(), held_4.point());
         assert_eq!(dag.withheld_path_from(honest_2.point()), None);
 
-        // Withheld again: the same body releases nothing, another one does.
+        // Withheld again: the same tip releases nothing, another one does;
+        // a released tip is not fetched on probation again.
         assert!(dag.withhold([held_2.hash, held_3.hash, held_4.hash]));
         assert_eq!(dag.best_tip(), honest_2.point());
         assert!(!dag.release_withheld(&held_3.hash));
         assert!(dag.is_withheld(&held_2.hash));
         assert_eq!(dag.best_tip(), honest_2.point());
+        assert_eq!(
+            dag.withheld_path_from(honest_2.point()),
+            Some((honest_1.point(), vec![held_2, held_3, held_4]))
+        );
         assert!(dag.release_withheld(&held_4.hash));
         assert_eq!(dag.best_tip(), held_4.point());
 
@@ -1137,6 +1141,13 @@ mod tests {
         assert_eq!(dag.withheld_path_from(held_4.point()), None);
         dag.withhold([finalized.hash]);
         assert!(!dag.is_withheld(&finalized.hash));
+
+        // Both tips released once: withheld anew, neither is fetched again.
+        dag.withhold([held_3.hash]);
+        assert!(dag.is_withheld(&held_4.hash));
+        assert!(dag
+            .withheld_path_from(honest_2.point())
+            .is_none_or(|(_, path)| !path.contains(&held_3) && !path.contains(&held_4)));
     }
 
     /// v1.7 gate 1: the bytes a body provider advertises are told apart. The

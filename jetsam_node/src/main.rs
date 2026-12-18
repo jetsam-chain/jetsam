@@ -493,7 +493,9 @@ const EXACT_PLAN_DISCOVERY_ROUNDS: u8 = 6;
 /// ([`jetsam_p2p::behaviour::OBJECT_REQUEST_TIMEOUT`]); after it the plan
 /// gets the window an exhausted plan gets ([`EXACT_PLAN_NO_PROGRESS_TIMEOUT`])
 /// to find a source that delivers. Waiting is not an extinct transport here:
-/// a source answering `Busy` forever never makes its plan extinct.
+/// a source answering `Busy` forever never makes its plan extinct. A plan on
+/// probation gets this window once, from its start, whatever it is
+/// delivered: it must hold every object by then.
 const EXACT_PLAN_WITHHELD_AFTER: std::time::Duration = std::time::Duration::from_secs(
     jetsam_p2p::behaviour::OBJECT_REQUEST_TIMEOUT.as_secs()
         + EXACT_PLAN_NO_PROGRESS_TIMEOUT.as_secs(),
@@ -6794,7 +6796,8 @@ enum ReceivedSuffixBodies {
     Unjudged,
     /// Bodies that are the plan's own blocks and carry the node-version tag
     /// in force at their height (or none is in force): a block exists for
-    /// each of these headers. Only these keep the plan's window open.
+    /// each of these headers. Only these keep a plan's window open, and only
+    /// that of a plan which holds mining.
     Delivered(Vec<[u8; 32]>),
     /// A block past R without the tag: a relayed 1.7.3 branch. The header,
     /// and the peer that served it.
@@ -6877,9 +6880,17 @@ fn judge_received_suffix_bodies(
 ///   withheld as if nothing had arrived ([`retire_withheld_suffix`]): served
 ///   at once, bytes of no block would otherwise end each plan early, one
 ///   short pause per identity, without ever withholding the branch.
-/// - `Delivered`: the plan's window restarts (`clock`), and a body of a
-///   withheld header releases its branch ([`HeaderDag::release_withheld`]):
-///   a plan on probation becomes one that holds mining.
+/// - `Delivered`: the window of a plan that holds mining restarts (`clock`).
+///   A plan on probation keeps the time it was given: it holds nothing, and
+///   bodies that bring its branch nowhere must not keep it alive.
+///
+/// A plan on probation that then holds every object releases its branch
+/// ([`HeaderDag::release_withheld`]): it holds mining only from there, for
+/// its application, where its blocks are checked in full. If its target is
+/// then off the selected chain (a heavier one was selected meanwhile), it
+/// goes. A liar, then, can make an honest plan let go of its branch, never
+/// pause mining again for it: only every block of it, delivered, brings it
+/// back, and then nothing a peer serves is waited on any more.
 ///
 /// Returns the judgment.
 #[allow(clippy::too_many_arguments)]
@@ -6900,10 +6911,9 @@ fn settle_received_suffix_bodies(
     let judgment = judge_received_suffix_bodies(sync, objects, base);
     match &judgment {
         ReceivedSuffixBodies::Unjudged => {}
-        ReceivedSuffixBodies::Delivered(hashes) => {
-            *clock = Some((sync.plan_id(), now));
-            for hash in hashes {
-                header_dag.release_withheld(hash);
+        ReceivedSuffixBodies::Delivered(_) => {
+            if suffix_plan_holds_mining(Some(sync), header_dag) {
+                *clock = Some((sync.plan_id(), now));
             }
         }
         ReceivedSuffixBodies::Outdated(block, source) => {
@@ -6925,6 +6935,19 @@ fn settle_received_suffix_bodies(
             *highest_announced = committed.height.max(header_dag.best_tip().height);
         }
     }
+    if let Some(sync) = active
+        .as_ref()
+        .filter(|sync| sync.is_complete() && !suffix_plan_holds_mining(Some(sync), header_dag))
+    {
+        let target = sync.plan().target();
+        header_dag.release_withheld(&target.hash);
+        if !header_dag
+            .is_ancestor(target, header_dag.best_tip())
+            .unwrap_or(false)
+        {
+            *active = None;
+        }
+    }
     judgment
 }
 
@@ -6944,10 +6967,12 @@ type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, Instant)>;
 /// ([`HeaderDag::withhold`]): another peer relaying them, or their miner
 /// extending them, opens no plan that holds mining again, so the whole pause
 /// is one window whatever the number of identities or blocks. Nothing proved
-/// them invalid: a body brings them back. A complete plan only waits to be
-/// applied and is left alone. `clock` holds the plan and since when; a new
-/// plan, or a delivered body, restarts the window. Returns the quarantined
-/// sources.
+/// them invalid: their blocks, delivered, bring them back. A complete plan
+/// that holds mining only waits to be applied and is left alone. A plan on
+/// probation is let go when its window ends, complete or not: it holds
+/// nothing, so nothing it waits for may keep it in flight. `clock` holds the
+/// plan and since when; a new plan, or a body delivered to a plan that holds
+/// mining, restarts the window. Returns the quarantined sources.
 fn retire_withheld_suffix(
     active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
     clock: &mut ExactPlanReceiptClock,
@@ -6960,7 +6985,7 @@ fn retire_withheld_suffix(
     let sync = active.as_ref()?;
     match *clock {
         Some((plan, since)) if plan == sync.plan_id() => {
-            if sync.is_complete()
+            if (sync.is_complete() && suffix_plan_holds_mining(Some(sync), header_dag))
                 || now.saturating_duration_since(since) < EXACT_PLAN_WITHHELD_AFTER
             {
                 return None;
@@ -7001,7 +7026,8 @@ fn suffix_needs_snapshot(
 
 /// v1.7.4: whether the plan in flight holds mining. Every plan does, but one
 /// toward a withheld branch: it fetches that branch on probation
-/// ([`start_withheld_probation`]), mining going on, until a body releases it.
+/// ([`start_withheld_probation`]), mining going on, until every block of it
+/// is delivered and releases it.
 fn suffix_plan_holds_mining(
     active: Option<&jetsam_node::networking::suffix_sync::SuffixSync>,
     header_dag: &jetsam_node::networking::header_dag::HeaderDag,
@@ -7049,14 +7075,89 @@ fn yield_withheld_probation(
     true
 }
 
+/// v1.7.4: whether the selected chain waits for something: a height
+/// authenticated above the committed tip, or a selected header better than
+/// it. A plan on probation then gives way and none starts
+/// ([`step_withheld_probation`]): stale-gap recovery, the inventory probes
+/// of a better header and the range that completes its relation root all
+/// wait for no plan in flight, and none of them may wait on a withheld
+/// branch, whatever the number of peers relaying one.
+fn selected_chain_pending(
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    committed: jetsam_node::networking::ChainPoint,
+    committed_work: [u8; 32],
+    highest_announced: u64,
+) -> bool {
+    highest_announced > committed.height
+        || header_dag_has_unresolved_better_tip(header_dag, committed, committed_work)
+}
+
+/// What the heartbeat's probation step did ([`step_withheld_probation`]).
+#[derive(Debug, PartialEq, Eq)]
+enum ProbationStep {
+    Idle,
+    /// A plan on probation gave way to the selected chain.
+    GaveWay,
+    /// A plan on probation started toward this target.
+    Started(jetsam_node::networking::ChainPoint),
+}
+
+/// v1.7.4: the heartbeat's probation step. While the selected chain waits
+/// for something ([`selected_chain_pending`]), a plan on probation gives way
+/// ([`yield_withheld_probation`]) and none starts; otherwise, with no plan
+/// in flight and nothing else under way (`may_start`), one may start
+/// ([`start_withheld_probation`]).
+#[allow(clippy::too_many_arguments)]
+fn step_withheld_probation(
+    active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    committed: jetsam_node::networking::ChainPoint,
+    committed_work: [u8; 32],
+    highest_announced: u64,
+    may_start: bool,
+    failure_domain: impl Fn(libp2p::PeerId) -> jetsam_node::networking::FailureDomain,
+) -> ProbationStep {
+    if selected_chain_pending(header_dag, committed, committed_work, highest_announced) {
+        return if yield_withheld_probation(active, header_dag) {
+            ProbationStep::GaveWay
+        } else {
+            ProbationStep::Idle
+        };
+    }
+    if !may_start {
+        return ProbationStep::Idle;
+    }
+    match start_withheld_probation(active, header_dag, committed, failure_domain) {
+        Some(target) => ProbationStep::Started(target),
+        None => ProbationStep::Idle,
+    }
+}
+
+/// Whether no canonical transition holds the bounded general-header lanes,
+/// so that mining-authority probes may use them: no plan that holds mining
+/// in flight, and nothing else (`others_idle`). v1.7.4: a plan on probation
+/// does not count: it holds nothing, and the confirmations it would let
+/// lapse (`MINING_PEER_CONFIRMATION_TTL`) would stop mining for each
+/// withheld branch a new identity relays.
+fn canonical_sync_is_idle(
+    active: Option<&jetsam_node::networking::suffix_sync::SuffixSync>,
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    others_idle: bool,
+) -> bool {
+    !suffix_plan_holds_mining(active, header_dag) && others_idle
+}
+
 /// v1.7.4: when no plan is in flight, fetch the heaviest withheld branch
 /// that outweighs the selection on probation, from the providers it still
 /// has (the withholders were quarantined, their inventory dropped). Mining
-/// goes on: the plan holds it only once a body releases the branch
-/// ([`settle_received_suffix_bodies`]). That is how a branch that was merely
-/// slow comes back; a branch nobody delivers costs a probation that times
-/// out ([`retire_withheld_suffix`]) and quarantines its sources, and pauses
-/// nothing. Not a branch that would need a snapshot. Returns the target.
+/// goes on: the plan holds it only once every block of the branch is
+/// delivered and releases it ([`settle_received_suffix_bodies`]). That is
+/// how a branch that was merely slow comes back; a branch nobody delivers
+/// costs a probation that ends with its window
+/// ([`retire_withheld_suffix`]), quarantines its sources, and pauses
+/// nothing. Not a branch that would need a snapshot, and not while the
+/// selected chain waits for anything ([`selected_chain_pending`]). Returns
+/// the target.
 fn start_withheld_probation(
     active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
     header_dag: &jetsam_node::networking::header_dag::HeaderDag,
@@ -8124,6 +8225,23 @@ mod withheld_and_outdated_body_tests {
             Self::serving(self.headers.clone(), served)
         }
 
+        /// The same headers, `block` served as the body of the `index`-th,
+        /// and offered alone with the tip's terminal: a liar naming its own
+        /// digest for one body of an honest branch.
+        fn lying_about(&self, index: usize, block: jetsam_chain::Block) -> Self {
+            let mut liar = self.with_served(index, block);
+            let tip = liar.records.len() - 1;
+            for (at, record) in liar.records.iter_mut().enumerate() {
+                if at != index {
+                    record.body = None;
+                }
+                if at != tip {
+                    record.terminal = None;
+                }
+            }
+            liar
+        }
+
         /// Its offer, on the parent of its first block.
         fn offer(&self) -> SuffixOffer {
             let first = self.headers[0].header;
@@ -8240,20 +8358,12 @@ mod withheld_and_outdated_body_tests {
         /// unless the tip is dismissed (`record_authenticated_height`); a
         /// selected better tip takes the plan slot, a plan on probation
         /// giving way, and pauses mining (`set_sync_state(.., true)` on
-        /// admission).
+        /// admission); the offer of the plan in flight is merged into it.
         fn announce(&mut self, peer: PeerId, branch: &Branch) -> Vec<HeaderDagUpdate> {
             if self.rejected.contains(&peer) {
                 return Vec::new();
             }
             let tip = *branch.headers.last().expect("a branch has headers");
-            if self.holds_mining()
-                && self.active.as_ref().is_some_and(|sync| sync.plan().target() == tip.point())
-            {
-                // Its plan is in flight: headers, inventory and offer are
-                // duplicates (no change), and the admission closes the gate.
-                self.quorum.set_sync_state(true, true);
-                return Vec::new();
-            }
             let updates = branch
                 .headers
                 .iter()
@@ -8276,10 +8386,13 @@ mod withheld_and_outdated_body_tests {
         }
 
         /// The heartbeat, in the main loop's order: the withheld-plan check,
-        /// a probation when nothing is in flight, the pause decided from what
-        /// is in flight (`unresolved_canonical_work`), stale confirmations
-        /// dropped, and the up-to-date peer's answer confirming the tip when
-        /// that is allowed (`HeaderInventoryPlan::Confirmed`).
+        /// the probation step (`step_withheld_probation`), the pause decided
+        /// from what is in flight (`unresolved_canonical_work`), stale
+        /// confirmations dropped, and the up-to-date peer's answer to a
+        /// quorum probe, sent only while no canonical transition holds the
+        /// lanes (`canonical_sync_idle`, `mining_quorum_probe_due`),
+        /// confirming the tip when that is allowed
+        /// (`HeaderInventoryPlan::Confirmed`).
         fn heartbeat(&mut self, now: Instant) -> Option<Vec<PeerId>> {
             let tip = committed();
             let withheld = retire_withheld_suffix(
@@ -8291,18 +8404,44 @@ mod withheld_and_outdated_body_tests {
                 &mut self.highest_announced,
                 tip.point(),
             );
-            start_withheld_probation(&mut self.active, &self.dag, tip.point(), |_| FailureDomain(1));
+            self.step();
             self.quorum.set_sync_state(true, self.holds_mining());
             self.quorum.expire_stale(now);
-            if tip_confirmation_allowed(
-                self.active.as_ref(),
-                &self.dag,
-                tip.header.height,
-                self.highest_announced,
-            ) {
+            if canonical_sync_is_idle(self.active.as_ref(), &self.dag, true)
+                && tip_confirmation_allowed(
+                    self.active.as_ref(),
+                    &self.dag,
+                    tip.header.height,
+                    self.highest_announced,
+                )
+            {
                 self.quorum.confirm_tip_at(self.up_to_date, tip.header.height, tip.hash, now);
             }
             withheld
+        }
+
+        /// The heartbeat's probation step alone.
+        fn step(&mut self) -> ProbationStep {
+            let tip = committed();
+            step_withheld_probation(
+                &mut self.active,
+                &self.dag,
+                tip.point(),
+                tip.cumulative_work,
+                self.highest_announced,
+                true,
+                |_| FailureDomain(1),
+            )
+        }
+
+        /// Whether the plan in flight is complete and its target on the
+        /// selected chain: the main loop applies it then
+        /// (`try_start_exact_suffix_apply`), where liars have no say.
+        fn applicable(&self) -> bool {
+            self.active.as_ref().is_some_and(|sync| {
+                sync.is_complete()
+                    && self.dag.is_ancestor(sync.plan().target(), self.dag.best_tip()).unwrap_or(false)
+            })
         }
 
         /// One object response accepted at `now`, then judged on arrival
@@ -8531,6 +8670,9 @@ mod withheld_and_outdated_body_tests {
         /// `Busy`, but every so often one request for bodies in full, with
         /// the bytes it advertised (never the terminal).
         Trickle(Duration),
+        /// Every request in full, with the bytes it advertised, this long
+        /// after it was sent (within the transport's deadline).
+        Answers(Duration),
     }
 
     /// One peer of a run: from `from` on, it announces `branch` every
@@ -8560,14 +8702,21 @@ mod withheld_and_outdated_body_tests {
         resumed_at: Option<Duration>,
         extinct_at: Option<Duration>,
         withholders: Vec<PeerId>,
+        /// When a plan was first let go (`retire_withheld_suffix`).
+        let_go_at: Option<Duration>,
+        /// When the plan in flight became applicable (`Node::applicable`):
+        /// the run ends there.
+        applied_at: Option<Duration>,
     }
 
     /// Run `node` from `start` over `span` on the controlled clock: the
     /// relays announce and answer, every 500 ms the heartbeat runs. Measures
-    /// how long, and how many times, mining stays paused.
+    /// how long, and how many times, mining stays paused, until a plan
+    /// becomes applicable.
     fn run(node: &mut Node, relays: &[Relay], span: Duration) -> Run {
         let start = Instant::now();
         let mut pending: Vec<(ExactObjectRequest, u64)> = Vec::new();
+        let mut answering: Vec<(ExactObjectRequest, u64)> = Vec::new();
         let mut pending_plan = None;
         let mut next_trickle = std::collections::HashMap::new();
         let mut result = Run::default();
@@ -8585,6 +8734,7 @@ mod withheld_and_outdated_body_tests {
                 Some(sync) => {
                     if pending_plan != Some(sync.plan_id()) {
                         pending.clear();
+                        answering.clear();
                         pending_plan = Some(sync.plan_id());
                     }
                     for request in sync.schedule(ms) {
@@ -8595,6 +8745,9 @@ mod withheld_and_outdated_body_tests {
                             .any(|object| matches!(object, ObjectId::BlockBody(_)));
                         match relay.map_or(Withholding::Busy, |relay| relay.mode) {
                             Withholding::Silent => pending.push((request, ms)),
+                            Withholding::Answers(after) => {
+                                answering.push((request, ms + after.as_millis() as u64))
+                            }
                             Withholding::Trickle(every)
                                 if carries_body
                                     && at >= next_trickle.get(&request.peer).copied().unwrap_or(every) =>
@@ -8618,8 +8771,20 @@ mod withheld_and_outdated_body_tests {
                     if result.extinct_at.is_none() && sync.unfinished_transport_is_extinct() {
                         result.extinct_at = Some(at);
                     }
+                    answering.retain(|(request, due)| {
+                        if ms < *due {
+                            return true;
+                        }
+                        let relay = relays.iter().find(|relay| relay.peer == request.peer);
+                        let relay = relay.expect("an answering relay");
+                        deliveries.push((relay.branch.answer_all(request), request.clone()));
+                        false
+                    });
                 }
-                None => pending.clear(),
+                None => {
+                    pending.clear();
+                    answering.clear();
+                }
             }
             for (payloads, request) in deliveries {
                 if node.active.is_some() {
@@ -8627,6 +8792,7 @@ mod withheld_and_outdated_body_tests {
                 }
             }
             if let Some(withholders) = node.heartbeat(start + at) {
+                result.let_go_at.get_or_insert(at);
                 result.withholders.extend(withholders);
             }
             if node.mines() {
@@ -8640,6 +8806,10 @@ mod withheld_and_outdated_body_tests {
                 }
                 mining = false;
                 result.paused += HEARTBEAT;
+            }
+            if node.applicable() {
+                result.applied_at = Some(at);
+                break;
             }
             at += HEARTBEAT;
         }
@@ -8788,22 +8958,31 @@ mod withheld_and_outdated_body_tests {
         }
     }
 
+    /// The headers of `branch` withheld: a peer relayed them and answered
+    /// `Busy` for one window. Returns that peer.
+    fn withhold_through(node: &mut Node, branch: &Branch) -> PeerId {
+        let liar = Relay::new(branch, Duration::ZERO, Withholding::Busy);
+        let run = run(node, std::slice::from_ref(&liar), EXACT_PLAN_WITHHELD_AFTER);
+        assert_eq!(run.withholders, vec![liar.peer]);
+        assert!(node.dag.is_withheld(&branch.headers.last().unwrap().hash));
+        assert!(node.mines());
+        liar.peer
+    }
+
     /// (ii) A branch that is merely slow is not poisoned. Withheld, it is
     /// fetched on probation from the provider that relays it next, mining
-    /// going on; its first body releases it, and from then on its plan holds
-    /// mining like any other. A provider that delivers a body every 100 s
-    /// (each within the window, the whole far beyond it) is never let go,
-    /// nor is a plan that holds everything and waits to be applied.
+    /// going on; delivered whole within the probation's window, one
+    /// response every 30 s, it is released and its plan holds mining, to be
+    /// applied, and the provider is kept. A complete plan that holds mining
+    /// is never let go. (A provider that needs more than the window is let
+    /// go with it: see the next test.)
     #[test]
     fn a_slow_branch_comes_back_from_an_honest_provider() {
         let honest = branch(TAG, 3, 5);
         let provider = PeerId::random();
         let mut node = Node::new();
         let start = Instant::now();
-        let liar = Relay::new(&honest, Duration::ZERO, Withholding::Busy);
-        let run = run(&mut node, std::slice::from_ref(&liar), EXACT_PLAN_WITHHELD_AFTER);
-        assert_eq!(run.withholders, vec![liar.peer]);
-        assert!(node.mines());
+        withhold_through(&mut node, &honest);
 
         // Relayed again by an honest provider: kept withheld, mining goes on,
         // and the branch is fetched on probation.
@@ -8819,46 +8998,40 @@ mod withheld_and_outdated_body_tests {
         assert!(!node.holds_mining());
         assert!(node.mines(), "a plan on probation pauses nothing");
 
-        // One response every 100 s (at least two: a terminal travels in a
-        // request of its own), from the plan's own fresh window.
-        let limit = at + Duration::from_secs(3_600);
-        let mut next_delivery = at + Duration::from_secs(100);
+        // One response every 30 s (at least two: a terminal travels in a
+        // request of its own).
+        let limit = at + EXACT_PLAN_WITHHELD_AFTER;
+        let mut next_delivery = at + Duration::from_secs(30);
         let mut queue = std::collections::VecDeque::new();
         let mut responses = 0usize;
         while !node.active.as_ref().unwrap().is_complete() {
-            assert!(at < limit, "the honest provider completes the plan");
+            assert!(at < limit, "the honest provider completes the plan within its window");
             queue.extend(requests_for(&mut node, at.as_millis() as u64));
             if at >= next_delivery && !queue.is_empty() {
-                // Its bodies first: only a delivered body keeps the window
-                // open, a terminal is checked when the suffix is applied.
-                let index = queue
-                    .iter()
-                    .position(|request: &ExactObjectRequest| {
-                        request.objects.iter().any(|object| matches!(object, ObjectId::BlockBody(_)))
-                    })
-                    .unwrap_or(0);
-                if let Some(request) = queue.remove(index) {
-                    let judged = node.receive(&request, honest.answer_all(&request), start + at);
-                    assert!(
-                        matches!(judged, ReceivedSuffixBodies::Delivered(_) | ReceivedSuffixBodies::Unjudged),
-                        "{judged:?}"
-                    );
-                    responses += 1;
-                    next_delivery = at + Duration::from_secs(100);
-                }
+                let request: ExactObjectRequest = queue.pop_front().unwrap();
+                let judged = node.receive(&request, honest.answer_all(&request), start + at);
+                assert!(
+                    matches!(judged, ReceivedSuffixBodies::Delivered(_) | ReceivedSuffixBodies::Unjudged),
+                    "{judged:?}"
+                );
+                responses += 1;
+                next_delivery = at + Duration::from_secs(30);
+            }
+            if node.active.as_ref().unwrap().is_complete() {
+                break;
             }
             assert_eq!(node.heartbeat(start + at), None, "never let go at {at:?}");
-            assert!(node.active.is_some(), "at {at:?}");
-            // Before its first body the plan is on probation; after it, the
-            // branch is released and its plan holds mining.
-            let released = !node.dag.is_withheld(&honest.headers[0].hash);
-            assert_eq!(node.mines(), !released, "at {at:?}");
+            assert!(node.dag.is_withheld(&honest.headers[0].hash), "bodies alone release nothing");
+            assert!(node.mines(), "on probation until it is complete: at {at:?}");
             at += HEARTBEAT;
         }
-        assert!(responses >= 2, "{responses} responses, 100 s apart");
+        assert!(responses >= 2, "{responses} responses, 30 s apart");
+        // Complete: released at once, its plan holds mining to be applied.
+        assert!(node.holds_mining());
+        assert!(node.applicable());
         assert_eq!(node.dag.best_tip(), honest.headers[2].point(), "selected again");
-        // Complete, waiting to be applied (matrices, the selected tip moving):
-        // nothing is withheld any more.
+        // Waiting to be applied (matrices, say): nothing is withheld any
+        // more, and the plan is never let go.
         let waited_until = at + 10 * EXACT_PLAN_WITHHELD_AFTER;
         while at <= waited_until {
             assert_eq!(node.heartbeat(start + at), None, "a complete plan is never let go");
@@ -8872,59 +9045,228 @@ mod withheld_and_outdated_body_tests {
         }
     }
 
-    /// (1) A body releases a withheld branch once per header: a provider
-    /// serving the same body again releases nothing (its probation pauses
-    /// nothing and times out), and only a body not seen before brings the
-    /// branch back, each one for at most one window.
+    /// (1) A plan on probation is let go when its window ends, whatever its
+    /// source does: silent (each request fails at the transport's deadline),
+    /// `Busy`, or delivering bodies but never the whole branch. Bodies
+    /// neither release the branch nor extend the window; mining never
+    /// pauses; the source is let go and nothing else is in flight after.
     #[test]
-    fn a_body_releases_a_withheld_branch_once() {
-        let honest = branch(TAG, 3, 15);
-        let mut node = Node::new();
-        let start = Instant::now();
-        let liar = Relay::new(&honest, Duration::ZERO, Withholding::Busy);
-        run(&mut node, std::slice::from_ref(&liar), EXACT_PLAN_WITHHELD_AFTER);
-        assert!(node.dag.is_withheld(&honest.headers[0].hash));
-        let mut at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
-
-        // Each provider delivers the bodies of `heights` at once, then
-        // withholds the rest. Returns how long mining paused meanwhile.
-        let mut serve = |node: &mut Node, heights: &[u64]| {
-            let provider = PeerId::random();
-            node.announce(provider, &honest);
-            let mut paused = Duration::ZERO;
-            let mut served = false;
-            let until = at + 3 * EXACT_PLAN_WITHHELD_AFTER;
-            while at <= until {
-                let ms = at.as_millis() as u64;
-                for request in requests_for(node, ms) {
-                    if !served && request.objects.iter().any(|object| matches!(object, ObjectId::BlockBody(body) if heights.contains(&body.claim.height))) {
-                        served = true;
-                        node.receive(&request, honest.answer(&request, heights, false), start + at);
-                    } else if let Some(sync) = node.active.as_mut() {
-                        let _ = sync.request_busy(request.token, request.peer, &request.objects, ms + 250);
-                    }
-                }
-                let let_go = node.heartbeat(start + at);
-                if !node.mines() {
-                    paused += HEARTBEAT;
-                }
-                at += HEARTBEAT;
-                if let_go.is_some_and(|withholders| withholders.contains(&provider)) {
-                    break;
-                }
+    fn a_plan_on_probation_is_let_go_when_its_window_ends_whatever_its_source_does() {
+        let honest = branch(TAG, 3, 22);
+        for mode in [
+            Withholding::Silent,
+            Withholding::Busy,
+            Withholding::Trickle(Duration::from_secs(30)),
+        ] {
+            let mut node = Node::new();
+            withhold_through(&mut node, &honest);
+            let provider = Relay::new(&honest, Duration::ZERO, mode);
+            let run = run(&mut node, std::slice::from_ref(&provider), 3 * EXACT_PLAN_WITHHELD_AFTER);
+            eprintln!("probation, {mode:?}: {run:?}");
+            // Started at the first heartbeat, its window counted from the
+            // next one.
+            assert_eq!(run.let_go_at, Some(EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT), "{mode:?}: {run:?}");
+            assert_eq!(run.withholders, vec![provider.peer], "{mode:?}");
+            assert_eq!((run.paused, run.pauses), (Duration::ZERO, 0), "{mode:?}: {run:?}");
+            assert!(node.active.is_none(), "{mode:?}: nothing else in flight");
+            assert!(node.rejected.contains(&provider.peer));
+            for header in &honest.headers {
+                assert!(node.dag.is_withheld(&header.hash), "{mode:?}");
             }
-            assert!(served, "the provider's body was asked for");
-            assert!(node.rejected.contains(&provider), "it withheld the rest");
-            assert!(node.dag.is_withheld(&honest.headers[0].hash));
-            paused
+        }
+    }
+
+    /// (1) A plan on probation releases its branch only once it holds every
+    /// object: from then on it holds mining, to be applied, where its blocks
+    /// are checked in full. If the selection moved meanwhile to a heavier
+    /// chain, the plan goes, its branch released (it is a branch like any
+    /// other from then on).
+    #[test]
+    fn a_plan_on_probation_releases_its_branch_only_once_complete() {
+        let honest = branch(TAG, 3, 23);
+        let provider = PeerId::random();
+        let now = Instant::now();
+        let terminal = |request: &ExactObjectRequest| {
+            request.objects.iter().any(|object| matches!(object, ObjectId::Terminal(_)))
         };
 
-        let first = serve(&mut node, &[r()]);
-        assert_eq!(first, EXACT_PLAN_WITHHELD_AFTER, "released by its first body, then withheld anew");
-        let again = serve(&mut node, &[r()]);
-        assert_eq!(again, Duration::ZERO, "the same body releases nothing");
-        let next = serve(&mut node, &[r() + 1]);
-        assert_eq!(next, EXACT_PLAN_WITHHELD_AFTER, "a body not seen before releases it once more");
+        let mut node = Node::new();
+        withhold_through(&mut node, &honest);
+        node.announce(provider, &honest);
+        assert_eq!(node.step(), ProbationStep::Started(honest.headers[2].point()));
+        let (terminals, bodies): (Vec<_>, Vec<_>) =
+            requests_for(&mut node, 0).into_iter().partition(|request| terminal(request));
+        for request in &bodies {
+            assert!(matches!(
+                node.receive(request, honest.answer_all(request), now),
+                ReceivedSuffixBodies::Delivered(_)
+            ));
+        }
+        assert!(!node.holds_mining(), "every body, no terminal: nothing released");
+        assert!(node.dag.is_withheld(&honest.headers[0].hash));
+        assert_eq!(node.heartbeat(now), None);
+        assert!(node.mines());
+        for request in &terminals {
+            node.receive(request, honest.answer_all(request), now);
+        }
+        assert!(node.holds_mining(), "complete: released, held for its application");
+        assert!(node.applicable());
+        assert_eq!(node.dag.best_tip(), honest.headers[2].point());
+
+        // A heavier chain selected meanwhile (its headers known, its objects
+        // not yet): the complete plan goes instead of holding mining.
+        let mut node = Node::new();
+        withhold_through(&mut node, &honest);
+        node.announce(provider, &honest);
+        assert!(matches!(node.step(), ProbationStep::Started(_)));
+        let heavier = branch(TAG, 4, 24);
+        for header in &heavier.headers {
+            node.dag.insert(*header).unwrap();
+        }
+        assert_eq!(node.dag.best_tip(), heavier.headers[3].point());
+        for request in requests_for(&mut node, 0) {
+            node.receive(&request, honest.answer_all(&request), now);
+        }
+        assert!(node.active.is_none(), "complete, its target off the selected chain: let go");
+        assert!(!node.dag.is_withheld(&honest.headers[2].hash));
+        assert_eq!(node.dag.best_tip(), heavier.headers[3].point());
+    }
+
+    /// (1) A plan on probation gives way at the next heartbeat whenever the
+    /// selected chain waits for something, and none starts until that is
+    /// resolved: stale-gap recovery, the inventory probes of a better
+    /// header and the range that completes its relation root all wait for
+    /// no plan in flight (`active_suffix_sync.is_none()`), and none of them
+    /// may wait on a withheld branch.
+    #[test]
+    fn a_plan_on_probation_gives_way_while_the_selected_chain_waits() {
+        let withheld = branch(OUTDATED, 3, 25);
+        let mut node = Node::new();
+        withhold_through(&mut node, &withheld);
+        node.announce(PeerId::random(), &withheld);
+        assert_eq!(node.step(), ProbationStep::Started(withheld.headers[2].point()));
+
+        // A height authenticated above the committed tip (stale-gap
+        // recovery waits for it).
+        node.highest_announced = r() + 1;
+        assert_eq!(node.step(), ProbationStep::GaveWay);
+        assert!(node.active.is_none());
+        assert_eq!(node.step(), ProbationStep::Idle, "none starts while it waits");
+        node.highest_announced = r() - 1;
+        // Nor while anything else is under way (an application, a snapshot).
+        let tip = committed();
+        let step = step_withheld_probation(
+            &mut node.active,
+            &node.dag,
+            tip.point(),
+            tip.cumulative_work,
+            node.highest_announced,
+            false,
+            |_| FailureDomain(1),
+        );
+        assert_eq!(step, ProbationStep::Idle);
+        assert!(node.active.is_none());
+        assert_eq!(node.step(), ProbationStep::Started(withheld.headers[2].point()));
+
+        // A selected header better than the committed tip, lighter than the
+        // withheld branch, its objects not yet known (the inventory probes
+        // wait for it).
+        let honest = branch(TAG, 1, 26);
+        node.dag.insert(honest.headers[0]).unwrap();
+        assert!(node.better_tip_unresolved());
+        assert_eq!(node.step(), ProbationStep::GaveWay);
+        assert!(node.active.is_none());
+        assert_eq!(node.step(), ProbationStep::Idle);
+        assert!(selected_chain_pending(&node.dag, committed().point(), committed().cumulative_work, r() - 1));
+        assert!(!selected_chain_pending(&Node::new().dag, committed().point(), committed().cumulative_work, r() - 1));
+    }
+
+    /// (2) Liars name their own digest for one body each of an honest branch
+    /// and serve other bytes, at once or just within the transport's
+    /// deadline; a liar is asked first (a lower peer id). They end the plans
+    /// one after the other, each let go with the bytes it served: the branch
+    /// is withheld after the first one, then fetched on probation, pausing
+    /// nothing, until it is delivered whole, released and applied. Mining
+    /// pauses once, for at most the first liar's delay, whatever the number
+    /// of liars.
+    #[test]
+    fn liars_ending_an_honest_plan_one_after_the_other_pause_mining_once() {
+        let depth = jetsam_chain::consensus::params::RETAINED_BLOCK_SERVING_DEPTH as usize;
+        let honest = branch(TAG, depth, 27);
+        let other = branch(TAG, depth, 28);
+        // Every run measured first, then judged.
+        let mut runs = Vec::new();
+        for delay in [Duration::ZERO, OBJECT_REQUEST_TIMEOUT - Duration::from_secs(1)] {
+            for liars in [1usize, 20] {
+                let mut peers = (0..=liars).map(|_| PeerId::random()).collect::<Vec<_>>();
+                peers.sort_by_key(|peer| peer.to_bytes());
+                let provider = peers.pop().unwrap();
+                let mut relays = vec![Relay {
+                    peer: provider,
+                    branch: honest.clone(),
+                    from: Duration::ZERO,
+                    mode: Withholding::Answers(Duration::ZERO),
+                }];
+                relays.extend(peers.iter().enumerate().map(|(index, peer)| Relay {
+                    peer: *peer,
+                    branch: honest.lying_about(index, other.served[index].clone()),
+                    from: Duration::ZERO,
+                    mode: Withholding::Answers(delay),
+                }));
+                let mut node = Node::new();
+                let run = run(&mut node, &relays, (delay + Duration::from_secs(5)) * 25);
+                // A liar asked is let go (the HeaderDAG keeps 16 providers
+                // a header: the last liars may never be asked).
+                let let_go = peers.iter().filter(|liar| node.rejected.contains(liar)).count();
+                eprintln!(
+                    "{liars} liar(s) answering after {delay:?}: paused {:?} in {} pause(s), applicable at {:?}, \
+                     {let_go} let go",
+                    run.paused, run.pauses, run.applied_at
+                );
+                runs.push((delay, liars, peers, provider, node, run));
+            }
+        }
+        for (delay, liars, peers, provider, node, run) in &runs {
+            assert!(run.applied_at.is_some(), "the honest branch is applied: {run:?}");
+            assert!(node.holds_mining());
+            assert_eq!(node.dag.best_tip(), honest.headers[depth - 1].point());
+            assert!(node.rejected.contains(&peers[0]));
+            assert!(!node.rejected.contains(provider));
+            assert!(run.pauses <= 2, "{run:?}");
+            assert!(run.paused <= *delay + 2 * HEARTBEAT, "{liars} liars after {delay:?}: {run:?}");
+        }
+        for pair in runs.chunks(2) {
+            assert_eq!(pair[0].5.paused, pair[1].5.paused, "the same pause for 1 and 20 liars");
+        }
+    }
+
+    /// (3) The quorum probes go on while a plan is on probation
+    /// (`canonical_sync_idle`): a probation that outlasts the tip
+    /// confirmations (`MINING_PEER_CONFIRMATION_TTL`) lets them be renewed,
+    /// and mining goes on.
+    #[test]
+    fn a_plan_on_probation_lets_the_quorum_probes_renew_the_tip_confirmations() {
+        assert!(EXACT_PLAN_WITHHELD_AFTER > MINING_PEER_CONFIRMATION_TTL);
+        let withheld = branch(OUTDATED, 3, 29);
+        let mut node = Node::new();
+        withhold_through(&mut node, &withheld);
+        let provider = Relay::new(&withheld, Duration::ZERO, Withholding::Busy);
+        let run = run(&mut node, std::slice::from_ref(&provider), 2 * EXACT_PLAN_WITHHELD_AFTER);
+        assert_eq!(run.withholders, vec![provider.peer], "the probation ran its window: {run:?}");
+        assert_eq!((run.paused, run.pauses), (Duration::ZERO, 0), "{run:?}");
+
+        // Idle for the probes: no plan, or a plan on probation; never a plan
+        // that holds mining, nor while anything else is under way.
+        node.announce(PeerId::random(), &withheld);
+        node.step();
+        assert!(node.active.is_some() && !node.holds_mining());
+        assert!(canonical_sync_is_idle(node.active.as_ref(), &node.dag, true));
+        assert!(!canonical_sync_is_idle(node.active.as_ref(), &node.dag, false));
+        assert!(canonical_sync_is_idle(None, &node.dag, true));
+        let mut fresh = Node::new();
+        fresh.announce(PeerId::random(), &branch(TAG, 1, 30));
+        assert!(fresh.holds_mining());
+        assert!(!canonical_sync_is_idle(fresh.active.as_ref(), &fresh.dag, true));
     }
 
     /// (1) A plan on probation gives way to the selected chain: an honest
@@ -16301,24 +16643,25 @@ async fn handle_p2p_events(
                                         best_height = header_dag.best_tip().height,
                                         "exact suffix body is not the block its header promises: \
                                          its source is quarantined and the plan's headers withheld \
-                                         until a body brings them back"
+                                         until their blocks are delivered"
                                     );
                                     continue;
                                 }
                                 ReceivedSuffixBodies::Delivered(_)
+                                | ReceivedSuffixBodies::Unjudged => {
                                     if !held_before
                                         && suffix_plan_holds_mining(
                                             active_suffix_sync.as_ref(),
                                             &header_dag,
-                                        ) =>
-                                {
-                                    tracing::info!(
-                                        best_height = header_dag.best_tip().height,
-                                        "a withheld branch delivered a body: it is selectable again"
-                                    );
+                                        )
+                                    {
+                                        tracing::info!(
+                                            best_height = header_dag.best_tip().height,
+                                            "a withheld branch was delivered whole: it is released \
+                                             and applied"
+                                        );
+                                    }
                                 }
-                                ReceivedSuffixBodies::Delivered(_)
-                                | ReceivedSuffixBodies::Unjudged => {}
                             }
                         }
                         let Some(sync) = active_suffix_sync.as_mut() else {
@@ -21056,37 +21399,54 @@ async fn handle_p2p_events(
                     withholders = withholders.len(),
                     waited_s = EXACT_PLAN_WITHHELD_AFTER.as_secs(),
                     best_height = header_dag.best_tip().height,
-                    "exact suffix withheld: not one object arrived in time; its sources are \
-                     quarantined and the headers nobody else supplies are forgotten (an honest \
-                     provider can bring them back)"
+                    "exact suffix withheld: no body of it was delivered in time; its sources \
+                     are quarantined and its headers withheld, with every descendant, until \
+                     its blocks are delivered"
                 );
             }
-            // v1.7.4: with nothing else in flight, a withheld branch heavier
-            // than the selection is fetched on probation; mining goes on.
-            if exact_suffix_apply_inflight.is_none()
+            // v1.7.4: a plan on probation gives way while the selected chain
+            // waits for anything; with nothing else in flight, a withheld
+            // branch heavier than the selection is fetched on probation;
+            // mining goes on.
+            let may_start_probation = exact_suffix_apply_inflight.is_none()
                 && !snapshot_plan_active!()
                 && !header_dag_faulted
-                && *initial_sync_ready.borrow()
-            {
-                if let Some(target) = start_withheld_probation(
-                    &mut active_suffix_sync,
-                    &header_dag,
-                    jetsam_node::networking::ChainPoint::new(our_height, our_hash),
-                    |peer| {
-                        peer_failure_domains
-                            .get(&peer)
-                            .copied()
-                            .unwrap_or(jetsam_node::networking::FailureDomain(u64::MAX))
-                    },
-                ) {
+                && *initial_sync_ready.borrow();
+            match step_withheld_probation(
+                &mut active_suffix_sync,
+                &header_dag,
+                jetsam_node::networking::ChainPoint::new(our_height, our_hash),
+                our_work,
+                highest_announced,
+                may_start_probation,
+                |peer| {
+                    peer_failure_domains
+                        .get(&peer)
+                        .copied()
+                        .unwrap_or(jetsam_node::networking::FailureDomain(u64::MAX))
+                },
+            ) {
+                ProbationStep::Idle => {}
+                ProbationStep::GaveWay => {
+                    suffix_plan_receipt_clock = None;
+                    suffix_plan_last_progress = None;
+                    suffix_provider_discovery_rounds = 0;
+                    suffix_inventory_probe_peers.clear();
+                    tracing::info!(
+                        best_height = header_dag.best_tip().height,
+                        highest_announced,
+                        "a plan on probation gave way: the selected chain waits for something"
+                    );
+                }
+                ProbationStep::Started(target) => {
                     suffix_plan_last_progress = Some(now);
                     suffix_provider_discovery_rounds = 0;
                     suffix_inventory_probe_peers.clear();
                     tracing::info!(
                         target_height = target.height,
                         target_hash = %hex::encode(&target.hash[..8]),
-                        "fetching a withheld branch on probation; mining goes on until a body \
-                         of it arrives"
+                        "fetching a withheld branch on probation; mining goes on until every \
+                         block of it is delivered"
                     );
                     if let Some(sync) = active_suffix_sync.as_mut() {
                         dispatch_exact_suffix_requests(sync, &p2p_cmd);
@@ -21704,10 +22064,10 @@ async fn handle_p2p_events(
             // v1.7.4: a plan on probation is no such transition: it holds
             // nothing, and the confirmations it would let lapse (45 s) would
             // stop mining for each withheld branch a new identity relays.
-            let canonical_sync_idle = !suffix_plan_holds_mining(
+            let canonical_sync_idle = canonical_sync_is_idle(
                 active_suffix_sync.as_ref(),
                 &header_dag,
-            ) && exact_suffix_apply_inflight.is_none()
+                exact_suffix_apply_inflight.is_none()
                 && pending_manifest.is_none()
                 && pending_snapshot_header_sync.is_none()
                 && snapshot_header_pipeline.is_none()
@@ -21720,7 +22080,8 @@ async fn handle_p2p_events(
                 && active_snapshot_sync
                     .as_ref()
                     .is_none_or(|sync| sync.all_segments_verified())
-                && manifest_requested_peers.is_empty();
+                && manifest_requested_peers.is_empty(),
+            );
 
             // A node that caught up through one recursive tip terminal may
             // have compact markers at intermediate heights. Fetch exactly the
