@@ -3202,8 +3202,9 @@ const _: () = {
     );
 };
 
-/// v1.7.4 (security review F2): the second bridge the binary reads from R on, as `--bench` reports it; the
-/// release's `gate_v174_bridge` refuses the fork-v174 rehearsal's values and compares the rest with G0's record.
+/// v1.7.4 (security review F2): the second bridge the binary reads from R on, as `--bench` reports it; a public
+/// build refuses the fork-v174 rehearsal's values (the assertion above), and `scripts/build_release.sh` compares
+/// them with G0's record (`jetsam_chain/tests/v174_deployment_record.rs`).
 #[cfg_attr(feature = "testnet", allow(dead_code))]
 fn v1_7_4_bridge_line(
     bridge: &jetsam_chain::consensus::destination::l1_read::L1BridgeParams,

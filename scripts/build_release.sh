@@ -167,6 +167,12 @@ fi
 V174_REHEARSAL_SOURCE="$RELEASE_ROOT_DIR/jetsam_chain/src/consensus/destination/state.rs"
 grep -qxF 'pub const BASE_RETURN_V174_IS_REHEARSAL: bool = false;' "$V174_REHEARSAL_SOURCE" || \
   release_die "BASE_RETURN_V174_IS_REHEARSAL is not false in $V174_REHEARSAL_SOURCE: the v1.7.4 bridge values are still the rehearsal's (fill them from G0 first)"
+# v1.7.4 (audit F-06): the four values filled in by hand after G0 (address, code
+# hash, genesis id, minter) and R must match G0's deployment record
+# (jetsam_bridge_program/xtest/tests/fixtures/bridge_deployment_mainnet_v174.json
+# and its .genesis-id); the test fails closed when the record is missing.
+(cd "$RELEASE_ROOT_DIR" && cargo test --locked -p jetsam_chain --test v174_deployment_record) || \
+  release_die "the v1.7.4 bridge constants do not match G0's deployment record (jetsam_chain/tests/v174_deployment_record.rs)"
 
 RELEASE_PARENT=$(dirname -- "$RELEASE_DIR")
 mkdir -p -- "$RELEASE_PARENT"
