@@ -7375,8 +7375,8 @@ enum ProbationStep {
     Started(jetsam_node::networking::ChainPoint),
 }
 
-/// v1.7.4: whether this node's view lets a plan on probation start: a
-/// withheld branch outweighs the committed tip by the work of its headers in
+/// v1.7.4: while this node's tip is not confirmed (`initial_sync_ready`),
+/// whether its view lets a plan on probation start: a withheld branch outweighs the committed tip by the work of its headers in
 /// the HeaderDAG (each one natively validated, its proof of work included,
 /// before it entered), and a provider of it is not quarantined. A node
 /// behind whose first source served bytes that are not the block has its
@@ -8659,6 +8659,10 @@ mod withheld_and_outdated_body_tests {
         /// tip whenever the main loop lets them (`tip_confirmation_allowed`).
         /// None for a node that starts behind: no peer holds its tip.
         up_to_date: Option<PeerId>,
+        /// Whether a peer has confirmed the committed tip: the main loop's
+        /// `initial_sync_ready`, set where the tip is confirmed
+        /// (`HeaderInventoryPlan::Confirmed`), never cleared.
+        tip_confirmed: bool,
         proof_rx: tokio::sync::watch::Receiver<bool>,
         nonce_rx: tokio::sync::watch::Receiver<bool>,
         /// The healthy failure domains, which the RPC server reads as
@@ -8691,6 +8695,7 @@ mod withheld_and_outdated_body_tests {
                 tips_withheld: 0,
                 quorum,
                 up_to_date: Some(up_to_date),
+                tip_confirmed: true,
                 proof_rx,
                 nonce_rx,
                 count_rx,
@@ -8721,6 +8726,7 @@ mod withheld_and_outdated_body_tests {
                 tips_withheld: 0,
                 quorum,
                 up_to_date: None,
+                tip_confirmed: false,
                 proof_rx,
                 nonce_rx,
                 count_rx,
@@ -8870,6 +8876,7 @@ mod withheld_and_outdated_body_tests {
                     )
             }) {
                 self.quorum.confirm_tip_at(up_to_date, tip.header.height, tip.hash, now);
+                self.tip_confirmed = true;
             }
             withheld
         }
@@ -8878,12 +8885,13 @@ mod withheld_and_outdated_body_tests {
         /// (`may_start_probation`: no apply, no snapshot plan, no fault).
         fn step(&mut self) -> ProbationStep {
             let tip = committed();
-            let may_start = withheld_branch_has_a_provider(
-                &self.dag,
-                tip.point(),
-                &tip.cumulative_work,
-                |peer| self.rejected.contains(peer),
-            );
+            let may_start = self.tip_confirmed
+                || withheld_branch_has_a_provider(
+                    &self.dag,
+                    tip.point(),
+                    &tip.cumulative_work,
+                    |peer| self.rejected.contains(peer),
+                );
             step_withheld_probation(
                 &mut self.active,
                 &self.dag,
@@ -10864,6 +10872,53 @@ mod withheld_and_outdated_body_tests {
         assert_eq!(node.step(), ProbationStep::Idle);
         assert!(node.dag.is_withheld(&honest.headers[1].hash));
         assert!(!node.mines());
+    }
+
+    /// (F-01e) A synced node (its tip confirmed: `initial_sync_ready`)
+    /// holds withheld a sibling of its tip: the same work, and it wins the
+    /// tie-break (`choose_chain_by_work`: the lower hash). One provider
+    /// offers it: it is fetched on probation, mining going on, as before
+    /// F-01d.
+    #[test]
+    fn a_synced_node_fetches_on_probation_a_withheld_sibling_of_equal_work_that_wins_the_tie() {
+        let tip = committed();
+        let mut node = Node::new();
+        // The HeaderDAG from the tip's parent, the tip selected in it.
+        let parent = ChainPoint::new(tip.header.height - 1, tip.header.prev_block_hash);
+        node.dag = HeaderDag::new(parent, [0u8; 32], 64);
+        node.dag.insert(tip).unwrap();
+        assert_eq!(node.dag.best_tip(), tip.point());
+        let sibling = (1u128..)
+            .map(|step| {
+                let mut header = tip.header;
+                header.nonce = tip.header.nonce.wrapping_add(step);
+                ValidatedHeader::new_after_consensus_checks(header, tip.cumulative_work)
+            })
+            .find(|sibling| sibling.hash < tip.hash)
+            .expect("a sibling with a lower hash");
+        assert_eq!(
+            jetsam_chain::choose_chain_by_work(
+                &sibling.cumulative_work,
+                &sibling.hash,
+                &tip.cumulative_work,
+                &tip.hash
+            ),
+            jetsam_chain::consensus::ChainChoice::A,
+            "the same work, the sibling wins the tie"
+        );
+        node.dag.insert(sibling).unwrap();
+        node.dag.withhold([sibling.hash]);
+        assert_eq!(node.dag.best_tip(), tip.point(), "withheld, it is never selected");
+        let block = jetsam_chain::Block {
+            header: sibling.header,
+            transactions: Vec::new(),
+            client_objects: Vec::new(),
+            destination: None,
+        };
+        node.announce(PeerId::random(), &Branch::serving(vec![sibling], vec![block]));
+        assert_eq!(node.step(), ProbationStep::Started(sibling.point()));
+        assert!(!node.holds_mining());
+        assert!(node.mines(), "a plan on probation pauses nothing");
     }
 }
 
@@ -22907,18 +22962,20 @@ async fn handle_p2p_events(
             }
             // v1.7.4: a plan on probation gives way while the selected chain
             // waits for anything; with nothing else in flight, a withheld
-            // branch heavier than the selection is fetched on probation,
-            // whether this node's tip was ever confirmed or not
+            // branch heavier than the selection is fetched on probation once
+            // this node's tip was confirmed, and before that only one that
+            // outweighs the tip with a provider outside quarantine
             // (`withheld_branch_has_a_provider`); mining goes on.
             let may_start_probation = exact_suffix_apply_inflight.is_none()
                 && !snapshot_plan_active!()
                 && !header_dag_faulted
-                && withheld_branch_has_a_provider(
-                    &header_dag,
-                    jetsam_node::networking::ChainPoint::new(our_height, our_hash),
-                    &our_work,
-                    |peer| rejected_suffix_object_peers.contains(peer),
-                );
+                && (*initial_sync_ready.borrow()
+                    || withheld_branch_has_a_provider(
+                        &header_dag,
+                        jetsam_node::networking::ChainPoint::new(our_height, our_hash),
+                        &our_work,
+                        |peer| rejected_suffix_object_peers.contains(peer),
+                    ));
             match step_withheld_probation(
                 &mut active_suffix_sync,
                 &header_dag,
