@@ -136,11 +136,20 @@ pub enum FetchError {
 #[derive(Default)]
 pub struct ObjectFetcher {
     jobs: HashMap<ObjectClaimId, FetchJob>,
+    /// v1.7.4: the sources asked before the others at equal failures
+    /// ([`Self::prefer`]).
+    preferred: HashSet<PeerId>,
 }
 
 impl ObjectFetcher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// v1.7.4: ask `peers` before the other sources of an object, at equal
+    /// failures.
+    pub fn prefer(&mut self, peers: impl IntoIterator<Item = PeerId>) {
+        self.preferred.extend(peers);
     }
 
     pub fn want(&mut self, claim: ObjectClaimId) -> bool {
@@ -212,11 +221,12 @@ impl ObjectFetcher {
         // can (busy, backing off), another source's bytes for the same claim
         // may be fetched: otherwise one source naming bytes of its own and
         // answering `Busy` would keep every other provider from being asked.
-        let selected = choose_source(job, None, now_ms)
+        let preferred = &self.preferred;
+        let selected = choose_source(job, None, now_ms, preferred)
             .or_else(|| {
                 job.late_responses
                     .is_empty()
-                    .then(|| choose_source_of(job, None, now_ms, None))
+                    .then(|| choose_source_of(job, None, now_ms, None, preferred))
                     .flatten()
             })
             .ok_or(FetchError::NoSource)?;
@@ -257,8 +267,13 @@ impl ObjectFetcher {
             return Err(FetchError::InvalidState);
         }
         let primary_source = job.sources.get(&primary).ok_or(FetchError::NoSource)?;
-        let selected = choose_source(job, Some((primary, primary_source.failure_domain)), now_ms)
-            .ok_or(FetchError::NoSource)?;
+        let selected = choose_source(
+            job,
+            Some((primary, primary_source.failure_domain)),
+            now_ms,
+            &self.preferred,
+        )
+        .ok_or(FetchError::NoSource)?;
         let source = job.sources[&selected];
         job.state = FetchState::InFlight {
             primary,
@@ -308,7 +323,7 @@ impl ObjectFetcher {
                     && source.retry_after_ms <= now_ms
                     && source.object == selected_object
             })
-            .min_by_key(|(peer, source)| (source.failures, source_order::rank(peer)))
+            .min_by_key(|(peer, source)| source_key(peer, source, &self.preferred))
             .map(|(peer, _)| *peer)
             .ok_or(FetchError::NoSource)?;
 
@@ -863,17 +878,30 @@ fn choose_source(
     job: &FetchJob,
     exclude: Option<(PeerId, FailureDomain)>,
     now_ms: u64,
+    preferred: &HashSet<PeerId>,
 ) -> Option<PeerId> {
-    choose_source_of(job, exclude, now_ms, job.selected_object)
+    choose_source_of(job, exclude, now_ms, job.selected_object, preferred)
 }
 
-/// The source to ask for `object` (any bytes for the claim when `None`):
-/// fewest failures first, then by [`source_order::rank`], never by peer id.
+/// The order of the sources ([`choose_source_of`]): fewest failures first,
+/// then the `preferred` ones ([`ObjectFetcher::prefer`]), then by
+/// [`source_order::rank`], never by peer id.
+fn source_key(
+    peer: &PeerId,
+    source: &Source,
+    preferred: &HashSet<PeerId>,
+) -> (u32, bool, [u8; 32]) {
+    (source.failures, !preferred.contains(peer), source_order::rank(peer))
+}
+
+/// The source to ask for `object` (any bytes for the claim when `None`),
+/// in the order of [`source_key`].
 fn choose_source_of(
     job: &FetchJob,
     exclude: Option<(PeerId, FailureDomain)>,
     now_ms: u64,
     object: Option<ObjectId>,
+    preferred: &HashSet<PeerId>,
 ) -> Option<PeerId> {
     job.sources
         .iter()
@@ -884,7 +912,7 @@ fn choose_source_of(
                 })
                 && object.is_none_or(|selected| source.object == selected)
         })
-        .min_by_key(|(peer, source)| (source.failures, source_order::rank(peer)))
+        .min_by_key(|(peer, source)| source_key(peer, source, preferred))
         .map(|(peer, _)| *peer)
 }
 

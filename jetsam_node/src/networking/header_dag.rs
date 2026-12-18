@@ -105,6 +105,12 @@ pub struct HeaderDag {
     withheld: HashSet<Hash32>,
     /// v1.7.4: the tips whose delivered branch released it, once each.
     released: HashSet<Hash32>,
+    /// v1.7.4: the providers that delivered a block to this node: they keep
+    /// their slots ([`Self::advertise_inventory`]).
+    delivered: HashSet<PeerId>,
+    /// v1.7.4: the connected providers this node dialed: they keep their
+    /// slots too ([`Self::note_dialed`]).
+    dialed: HashSet<PeerId>,
     /// Availability hints are deliberately subordinate to the validated DAG.
     /// They can select a byte source, never a branch or a cumulative-work view.
     inventories: HashMap<Hash32, HashMap<PeerId, HeaderInventoryRecord>>,
@@ -123,6 +129,8 @@ impl HeaderDag {
             invalid: HashSet::new(),
             withheld: HashSet::new(),
             released: HashSet::new(),
+            delivered: HashSet::new(),
+            dialed: HashSet::new(),
             inventories: HashMap::new(),
             max_nodes,
         }
@@ -412,9 +420,49 @@ impl HeaderDag {
         self.nodes.get(hash)
     }
 
+    /// v1.7.4: `peer` delivered a block to this node: it keeps its provider
+    /// slots ([`Self::advertise_inventory`]).
+    pub fn note_delivered(&mut self, peer: PeerId) {
+        self.delivered.insert(peer);
+    }
+
+    /// v1.7.4: whether this node dialed `peer` (`locally_selected`), noted
+    /// as it connects, cleared as it disconnects. A provider it dialed keeps
+    /// its slots ([`Self::advertise_inventory`]): identities that connect to
+    /// this node cost nothing, a peer it chose does.
+    pub fn note_dialed(&mut self, peer: PeerId, dialed: bool) {
+        if dialed {
+            self.dialed.insert(peer);
+        } else {
+            self.dialed.remove(&peer);
+        }
+    }
+
+    /// v1.7.4: become `rebuilt` (the DAG rebuilt from the store), still
+    /// knowing the peers this node dialed ([`Self::note_dialed`]): the
+    /// connections outlive the rebuild.
+    pub fn replace_keeping_dialed(&mut self, rebuilt: HeaderDag) {
+        let dialed = std::mem::take(&mut self.dialed);
+        *self = rebuilt;
+        self.dialed = dialed;
+    }
+
+    /// Whether `provider` keeps its slots: it delivered a block to this node
+    /// or this node dialed it.
+    fn keeps_its_slots(&self, provider: &PeerId) -> bool {
+        self.delivered.contains(provider) || self.dialed.contains(provider)
+    }
+
     /// Attach exact-object availability to headers which already passed the
     /// native consensus path. A peer can never introduce a header through this
-    /// API and at most a bounded provider set is retained per header.
+    /// API and at most a bounded provider set is retained per header. v1.7.4:
+    /// the slots of a header are not kept by whoever came first. Full, they
+    /// take a new provider in place of one that never delivered a block to
+    /// this node ([`Self::note_delivered`]) and that it did not dial
+    /// ([`Self::note_dialed`]), drawn under the process key
+    /// ([`source_order::draw`]): identities that never deliver cannot hold
+    /// them against the peers that announce the header after them, nor take
+    /// them from a peer this node dialed.
     pub fn advertise_inventory(
         &mut self,
         peer: PeerId,
@@ -430,7 +478,9 @@ impl HeaderDag {
                 return Err(HeaderDagError::InventoryHeaderMismatch);
             }
             if self.inventories.get(&hash).is_some_and(|providers| {
-                !providers.contains_key(&peer) && providers.len() >= MAX_PROVIDERS_PER_HEADER
+                !providers.contains_key(&peer)
+                    && providers.len() >= MAX_PROVIDERS_PER_HEADER
+                    && providers.keys().all(|provider| self.keeps_its_slots(provider))
             }) {
                 return Err(HeaderDagError::InventoryProviderCapacity);
             }
@@ -439,6 +489,18 @@ impl HeaderDag {
         for record in records {
             let hash = block_id(&record.header);
             let providers = self.inventories.entry(hash).or_default();
+            if !providers.contains_key(&peer) && providers.len() >= MAX_PROVIDERS_PER_HEADER {
+                let replaced = providers
+                    .keys()
+                    .filter(|provider| {
+                        !self.delivered.contains(provider) && !self.dialed.contains(provider)
+                    })
+                    .min_by_key(|provider| source_order::draw(&peer, provider))
+                    .copied();
+                if let Some(replaced) = replaced {
+                    providers.remove(&replaced);
+                }
+            }
             if providers.insert(peer, *record) != Some(*record) {
                 inserted = inserted.saturating_add(1);
             }
@@ -537,6 +599,15 @@ impl HeaderDag {
                     .values()
                     .any(|record| record.body.is_some_and(|offered| offered != *body))
             })
+    }
+
+    /// v1.7.4: `peer` was quarantined: its inventory goes
+    /// ([`Self::remove_inventory_provider`]), and with it the slots it kept
+    /// for having delivered a block ([`Self::note_delivered`]): one block
+    /// relayed once does not let a provider hold slots it never serves.
+    pub fn drop_provider(&mut self, peer: PeerId) {
+        self.delivered.remove(&peer);
+        self.remove_inventory_provider(peer);
     }
 
     pub fn remove_inventory_provider(&mut self, peer: PeerId) {
@@ -1182,6 +1253,105 @@ mod tests {
         assert!(dag
             .withheld_path_from(honest_2.point())
             .is_none_or(|(_, path)| !path.contains(&held_3) && !path.contains(&held_4)));
+    }
+
+    /// v1.7.4: the provider slots of a header are not kept by whoever came
+    /// first. Full, they take a new provider in place of one that never
+    /// delivered anything to this node, drawn under the process key
+    /// (`source_order`), not always the same; one that delivered keeps its
+    /// slot, and when every provider delivered the new one is not taken.
+    #[test]
+    fn a_new_provider_takes_the_slot_of_one_that_never_delivered() {
+        let genesis = genesis_header();
+        let finalized = ChainPoint::new(0, block_id(&genesis));
+        let header = child(genesis, [1; 32], 1);
+        let record = inventory(header, 7, true);
+        let full = |providers: &[PeerId]| {
+            let mut dag = HeaderDag::new(finalized, [1; 32], 16);
+            dag.insert(header).unwrap();
+            for provider in providers {
+                dag.advertise_inventory(*provider, &[record]).unwrap();
+            }
+            dag
+        };
+        let first = (0..16).map(|_| PeerId::random()).collect::<Vec<_>>();
+        let mut dag = full(&first);
+        for provider in &first[1..] {
+            dag.note_delivered(*provider);
+        }
+        let newcomer = PeerId::random();
+        assert_eq!(dag.advertise_inventory(newcomer, &[record]), Ok(1));
+        let providers = dag.inventory_providers(&[header]);
+        assert_eq!(providers.len(), 16);
+        assert!(providers.contains(&newcomer));
+        assert!(!providers.contains(&first[0]), "the one that never delivered");
+        dag.note_delivered(newcomer);
+        assert_eq!(
+            dag.advertise_inventory(PeerId::random(), &[record]),
+            Err(HeaderDagError::InventoryProviderCapacity),
+            "every provider delivered"
+        );
+
+        let mut replaced = HashSet::new();
+        for key in 0..8u8 {
+            source_order::set_key_for_this_thread(Some([key; 32]));
+            let mut dag = full(&first);
+            dag.advertise_inventory(newcomer, &[record]).unwrap();
+            let providers = dag.inventory_providers(&[header]);
+            replaced.extend(first.iter().filter(|provider| !providers.contains(provider)).copied());
+        }
+        source_order::set_key_for_this_thread(None);
+        assert!(replaced.len() > 1, "drawn, not always the same: {replaced:?}");
+    }
+
+    /// v1.7.4: a provider this node dialed keeps its slot whatever the
+    /// number of providers that come after it; once it is no longer dialed
+    /// (disconnected), it can be replaced like any other.
+    #[test]
+    fn a_provider_this_node_dialed_keeps_its_slot() {
+        let genesis = genesis_header();
+        let finalized = ChainPoint::new(0, block_id(&genesis));
+        let header = child(genesis, [1; 32], 1);
+        let record = inventory(header, 7, true);
+        let mut dag = HeaderDag::new(finalized, [1; 32], 16);
+        dag.insert(header).unwrap();
+        let dialed = PeerId::random();
+        dag.note_dialed(dialed, true);
+        dag.advertise_inventory(dialed, &[record]).unwrap();
+        for _ in 0..200 {
+            dag.advertise_inventory(PeerId::random(), &[record]).unwrap();
+        }
+        let providers = dag.inventory_providers(&[header]);
+        assert_eq!(providers.len(), 16);
+        assert!(providers.contains(&dialed), "dialed, never replaced");
+
+        dag.note_dialed(dialed, false);
+        for _ in 0..200 {
+            dag.advertise_inventory(PeerId::random(), &[record]).unwrap();
+        }
+        assert!(!dag.inventory_providers(&[header]).contains(&dialed), "no longer dialed");
+    }
+
+    /// v1.7.4: the DAG rebuilt from the store (a finality jump) still knows
+    /// the peers this node dialed: still connected, they keep their slots.
+    #[test]
+    fn a_rebuilt_dag_still_knows_the_providers_this_node_dialed() {
+        let genesis = genesis_header();
+        let finalized = ChainPoint::new(0, block_id(&genesis));
+        let header = child(genesis, [1; 32], 1);
+        let record = inventory(header, 7, true);
+        let mut dag = HeaderDag::new(finalized, [1; 32], 16);
+        let dialed = PeerId::random();
+        dag.note_dialed(dialed, true);
+
+        let mut rebuilt = HeaderDag::new(finalized, [1; 32], 16);
+        rebuilt.insert(header).unwrap();
+        dag.replace_keeping_dialed(rebuilt);
+        dag.advertise_inventory(dialed, &[record]).unwrap();
+        for _ in 0..200 {
+            dag.advertise_inventory(PeerId::random(), &[record]).unwrap();
+        }
+        assert!(dag.inventory_providers(&[header]).contains(&dialed), "dialed, kept across the rebuild");
     }
 
     /// v1.7 gate 1: the bytes a body provider advertises are told apart. The

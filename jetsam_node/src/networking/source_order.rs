@@ -24,6 +24,16 @@ pub fn rank(peer: &PeerId) -> [u8; 32] {
     *blake3::keyed_hash(&key(), &peer.to_bytes()).as_bytes()
 }
 
+/// A draw among peers for `event` (the peer whose arrival calls for it):
+/// like [`rank`], but a new order for each event, so that no peer is always
+/// the one drawn.
+pub fn draw(event: &PeerId, peer: &PeerId) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(&key());
+    hasher.update(&event.to_bytes());
+    hasher.update(&peer.to_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 /// Pin the key on the calling thread (`None`: the process key again), so
 /// that a test can replay the order of a given process.
 #[doc(hidden)]

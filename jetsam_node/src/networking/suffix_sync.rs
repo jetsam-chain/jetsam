@@ -643,6 +643,12 @@ impl SuffixSync {
         self.fetcher.quarantine_source(peer);
     }
 
+    /// v1.7.4: ask `peers` for this plan's objects before its other
+    /// providers, at equal failures ([`ObjectFetcher::prefer`]).
+    pub fn prefer_sources(&mut self, peers: impl IntoIterator<Item = PeerId>) {
+        self.fetcher.prefer(peers);
+    }
+
     /// v1.7.4: `peer` served bytes for this plan that match the digest it
     /// named but are no block of it. Everything it served is dropped and it
     /// is no source of this plan any more ([`Self::quarantine_provider`]):

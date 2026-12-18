@@ -47,6 +47,19 @@ use libp2p::PeerId;
 /// refused again at its first pinned header or refused header.
 pub(crate) const PEER_CHAIN_EVIDENCE_TTL: Duration = Duration::from_secs(3_600);
 
+/// v1.7.4: why a provider is in the object quarantine; saved with it, so
+/// that a restart keeps each one out as long as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuarantineReason {
+    /// Its object bytes failed this node's checks: out for the life of the
+    /// process.
+    Invalid,
+    /// It was asked for an object and did not deliver it in time: out for
+    /// an hour. A record saved without a reason (by an earlier release)
+    /// counts as this one: never out for the life of the process.
+    Undelivered,
+}
+
 /// Bound on the verdicts kept. Past it, the expired ones and then those
 /// closest to expiry go, down to three quarters of it.
 pub(crate) const PEER_CHAIN_EVIDENCE_CAPACITY: usize = 4_096;
@@ -142,8 +155,9 @@ pub(crate) struct PeerChainEvidence<H = ()> {
     /// H-2 (audit 2026-11-10): the providers in the node's object quarantine
     /// (their exact object bytes failed its checks), with the expiry of the
     /// record from the first time it was noted: saved with the verdicts so
-    /// that a restart keeps them out of the object inventory.
-    object_quarantine: HashMap<PeerId, Instant>,
+    /// that a restart keeps them out of the object inventory. v1.7.4: and
+    /// why ([`QuarantineReason`]).
+    object_quarantine: HashMap<PeerId, (Instant, QuarantineReason)>,
     /// A divergence verdict was taken or ended, or a body refused, since
     /// [`Self::take_changed`].
     changed: bool,
@@ -220,18 +234,31 @@ impl<H> PeerChainEvidence<H> {
             .min()
     }
 
-    /// H-2: the providers of the node's object quarantine, noted: a new one is
-    /// kept for [`PEER_CHAIN_EVIDENCE_TTL`] from now and marks the verdicts to
-    /// be saved; one already noted keeps its expiry.
-    pub(crate) fn note_object_quarantine<'a>(&mut self, peers: impl IntoIterator<Item = &'a PeerId>, now: Instant) {
-        for peer in peers {
-            if !self.object_quarantine.contains_key(peer) {
-                self.object_quarantine.insert(*peer, now + PEER_CHAIN_EVIDENCE_TTL);
-                self.changed = true;
+    /// H-2: the providers of the node's object quarantine, noted with their
+    /// reason: a new one is kept for [`PEER_CHAIN_EVIDENCE_TTL`] from now and
+    /// marks the verdicts to be saved; one already noted keeps its expiry,
+    /// its reason becoming [`QuarantineReason::Invalid`] if it is now.
+    pub(crate) fn note_object_quarantine<'a>(
+        &mut self,
+        peers: impl IntoIterator<Item = (&'a PeerId, QuarantineReason)>,
+        now: Instant,
+    ) {
+        for (peer, reason) in peers {
+            match self.object_quarantine.get_mut(peer) {
+                None => {
+                    self.object_quarantine
+                        .insert(*peer, (now + PEER_CHAIN_EVIDENCE_TTL, reason));
+                    self.changed = true;
+                }
+                Some((_, noted)) if *noted != reason && reason == QuarantineReason::Invalid => {
+                    *noted = reason;
+                    self.changed = true;
+                }
+                Some(_) => {}
             }
         }
         if self.object_quarantine.len() > PEER_CHAIN_EVIDENCE_CAPACITY {
-            self.object_quarantine.retain(|_, expires| *expires > now);
+            self.object_quarantine.retain(|_, (expires, _)| *expires > now);
         }
     }
 
@@ -240,9 +267,14 @@ impl<H> PeerChainEvidence<H> {
     pub(crate) fn object_quarantined_peers(&self, now: Instant) -> HashSet<PeerId> {
         self.object_quarantine
             .iter()
-            .filter(|(_, expires)| **expires > now)
+            .filter(|(_, (expires, _))| *expires > now)
             .map(|(peer, _)| *peer)
             .collect()
+    }
+
+    /// v1.7.4: the quarantine record of `peer`: its expiry and its reason.
+    pub(crate) fn object_quarantine_record(&self, peer: &PeerId) -> Option<(Instant, QuarantineReason)> {
+        self.object_quarantine.get(peer).copied()
     }
 
     /// Whether a divergence verdict was taken or ended since the last call.
@@ -289,8 +321,9 @@ impl<H> PeerChainEvidence<H> {
                 body.encoded_len,
             ));
         }
-        // H-2: `objects <peer id> <expiry>`; the reader of a release before it skips these lines (no peer id first).
-        for (peer, expires) in &self.object_quarantine {
+        // H-2: `objects <peer id> <expiry> <reason>`; the reader of a release before it skips these lines (no peer
+        // id first), that of 1.7.4 before the reason reads the first two fields.
+        for (peer, (expires, reason)) in &self.object_quarantine {
             let left = expires.saturating_duration_since(now);
             if left.is_zero() {
                 continue;
@@ -299,7 +332,11 @@ impl<H> PeerChainEvidence<H> {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            lines.push_str(&format!("objects {peer} {expires}\n"));
+            let reason = match reason {
+                QuarantineReason::Invalid => "invalid",
+                QuarantineReason::Undelivered => "undelivered",
+            };
+            lines.push_str(&format!("objects {peer} {expires} {reason}\n"));
         }
         let written = path.with_extension("new");
         std::fs::write(&written, lines)?;
@@ -333,13 +370,18 @@ impl<H> PeerChainEvidence<H> {
                 else {
                     continue;
                 };
+                let reason = match fields.next() {
+                    Some("invalid") => QuarantineReason::Invalid,
+                    _ => QuarantineReason::Undelivered,
+                };
                 let left = expires
                     .saturating_sub(wall_now)
                     .min(PEER_CHAIN_EVIDENCE_TTL.as_secs());
                 if left == 0 {
                     continue;
                 }
-                self.object_quarantine.insert(peer, now + Duration::from_secs(left));
+                self.object_quarantine
+                    .insert(peer, (now + Duration::from_secs(left), reason));
                 loaded += 1;
                 continue;
             }
@@ -1014,9 +1056,9 @@ mod tests {
         let (bad, divergent) = (PeerId::random(), PeerId::random());
         before.mark_divergent(divergent, 96, now);
         assert!(before.take_changed());
-        before.note_object_quarantine([&bad], now);
+        before.note_object_quarantine([(&bad, QuarantineReason::Invalid)], now);
         assert!(before.take_changed(), "a new provider in quarantine is saved");
-        before.note_object_quarantine([&bad], now + Duration::from_secs(300));
+        before.note_object_quarantine([(&bad, QuarantineReason::Invalid)], now + Duration::from_secs(300));
         assert!(!before.take_changed(), "noted again: nothing new");
         before.save_verdicts(&path, now, wall).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1036,7 +1078,7 @@ mod tests {
         assert!(after.object_quarantined_peers(restarted + left - Duration::from_secs(2)).contains(&bad));
         assert!(after.object_quarantined_peers(restarted + left + Duration::from_secs(1)).is_empty());
         // saved again after the restart: what is left, never a fresh TTL
-        after.note_object_quarantine([&bad], restarted);
+        after.note_object_quarantine([(&bad, QuarantineReason::Invalid)], restarted);
         after.save_verdicts(&path, restarted, wall + ten_minutes).unwrap();
         let mut again = PeerChainEvidence::<()>::default();
         assert_eq!(again.load_verdicts(&path, restarted, wall + ten_minutes).unwrap(), 2);
@@ -1045,6 +1087,38 @@ mod tests {
         let mut late = PeerChainEvidence::<()>::default();
         late.load_verdicts(&path, restarted, wall + Duration::from_secs(7_200)).unwrap();
         assert!(late.object_quarantined_peers(restarted).is_empty());
+    }
+
+    /// v1.7.4: the reason of each quarantine record is saved with it, and a
+    /// record saved without one (by an earlier release) comes back as a
+    /// provider that did not deliver in time, never one whose bytes failed
+    /// a check.
+    #[test]
+    fn the_reason_of_a_quarantine_outlives_a_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("peer-verdicts");
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let (invalid, slow, earlier) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let mut before = PeerChainEvidence::<()>::default();
+        before.note_object_quarantine(
+            [(&invalid, QuarantineReason::Invalid), (&slow, QuarantineReason::Undelivered)],
+            now,
+        );
+        before.save_verdicts(&path, now, wall).unwrap();
+        let expires = (wall + Duration::from_secs(600))
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("objects {earlier} {expires}\n"));
+        std::fs::write(&path, text).unwrap();
+
+        let mut after = PeerChainEvidence::<()>::default();
+        assert_eq!(after.load_verdicts(&path, now, wall).unwrap(), 3);
+        let reason = |peer| after.object_quarantine_record(peer).map(|(_, reason)| reason);
+        assert_eq!(reason(&invalid), Some(QuarantineReason::Invalid));
+        assert_eq!(reason(&slow), Some(QuarantineReason::Undelivered));
+        assert_eq!(reason(&earlier), Some(QuarantineReason::Undelivered));
     }
 
     /// The verdicts lived in memory only. A
