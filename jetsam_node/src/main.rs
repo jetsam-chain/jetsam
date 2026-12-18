@@ -8050,7 +8050,7 @@ fn reconcile_canonical_header_dag(
 
     const MAX_INCREMENTAL_FINALITY_ADVANCE: u64 = 64;
     if finalized.height.saturating_sub(dag.finalized().height) > MAX_INCREMENTAL_FINALITY_ADVANCE {
-        dag.replace_keeping_dialed(canonical_header_dag(context)?);
+        dag.replace_keeping_peers(canonical_header_dag(context)?);
         return Ok(());
     }
 
@@ -8299,7 +8299,7 @@ mod withheld_and_outdated_body_tests {
     use jetsam_chain::consensus::params::{V1_7_2_COINBASE_TAG_MICRO as OUTDATED, V1_7_4_COINBASE_TAG_MICRO as TAG};
     use jetsam_node::networking::{
         header_dag::{HeaderDag, HeaderDagUpdate, ValidatedHeader},
-        suffix_sync::{ExactObjectRequest, SuffixOffer, SuffixSync},
+        suffix_sync::{ExactObjectRequest, SuffixOffer, SuffixSync, SuffixSyncError},
         ChainPoint, FailureDomain,
     };
     use jetsam_p2p::{
@@ -10622,6 +10622,95 @@ mod withheld_and_outdated_body_tests {
             node.receive(&request, block.answer_all(&request), start);
         }
         assert!(node.applicable(), "applied in the first round");
+    }
+
+    /// (F-01c) A plan let go still has requests in flight; the next plan
+    /// toward the same header (the same plan id) asks another provider. What
+    /// the first plan hears late, a failure or an answer, goes to nobody
+    /// (`UnknownToken`): the provider of the next plan is not charged with
+    /// it, and its own answer is taken.
+    #[test]
+    fn what_a_plan_let_go_hears_late_is_not_taken_for_the_next_plan() {
+        let block = branch(TAG, 1, 93);
+        let mut node = Node::new();
+        let start = Instant::now();
+        withhold_through(&mut node, &block);
+        let silent = PeerId::random();
+        node.announce(silent, &block);
+        let mut at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
+        assert_eq!(node.heartbeat(start + at), None);
+        let first = node.active.as_ref().expect("on probation").plan_id();
+        let ms = |at: Duration| at.as_millis() as u64;
+        let timeout = OBJECT_REQUEST_TIMEOUT.as_millis() as u64;
+        // `served` announces the block once the first plan is under way.
+        let served = PeerId::random();
+        node.announce(served, &block);
+
+        // The first plan: `silent` never answers; what it was asked times
+        // out after a minute and is asked again, still in flight when the
+        // plan is let go.
+        let mut in_flight = Vec::new();
+        let mut issued = 0usize;
+        let late = loop {
+            if let Some(withholders) = node.heartbeat(start + at) {
+                assert_eq!(withholders, vec![silent]);
+                break in_flight;
+            }
+            let sync = node.active.as_mut().expect("the first plan");
+            let now = ms(at);
+            in_flight.retain(|(request, asked): &(ExactObjectRequest, u64)| {
+                if now < asked + timeout {
+                    return true;
+                }
+                sync.request_failed(request.token, request.peer, &request.objects, now).unwrap();
+                false
+            });
+            for request in sync.schedule(now) {
+                assert_eq!(request.peer, silent);
+                issued += 1;
+                in_flight.push((request, now));
+            }
+            at += HEARTBEAT;
+        };
+        assert!(!late.is_empty(), "requests of the first plan still in flight");
+
+        // The next plan, started in the same heartbeat, asks `served`, busy
+        // until it was asked as many times as `silent` was.
+        assert_eq!(node.active.as_ref().expect("the next plan").plan_id(), first, "the same plan id");
+        let mut own = Vec::new();
+        let mut asked = 0usize;
+        while own.is_empty() || asked < issued {
+            at += HEARTBEAT;
+            assert_eq!(node.heartbeat(start + at), None);
+            let sync = node.active.as_mut().expect("the next plan");
+            for request in sync.schedule(ms(at)) {
+                assert_eq!(request.peer, served);
+                asked += 1;
+                if asked <= issued.saturating_sub(late.len()) {
+                    sync.request_busy(request.token, request.peer, &request.objects, ms(at) + 250).unwrap();
+                } else {
+                    own.push(request);
+                }
+            }
+        }
+
+        // What the first plan hears late: one request times out, `silent`
+        // answers another.
+        let sync = node.active.as_mut().expect("the next plan");
+        for (index, (request, _)) in late.iter().enumerate() {
+            let heard = if index % 2 == 0 {
+                sync.request_failed(request.token, request.peer, &request.objects, ms(at))
+            } else {
+                sync.accept_response(request.token, request.peer, block.answer_all(request), None).map(|_| ())
+            };
+            assert_eq!(heard, Err(SuffixSyncError::UnknownToken), "taken for the next plan");
+        }
+        // `served` answers what it was asked: taken, and the block applied.
+        for request in &own {
+            node.receive(request, block.answer_all(request), start + at);
+        }
+        assert!(node.applicable(), "delivered by the provider the next plan asked");
+        assert!(!node.rejected.contains(&served));
     }
 
     /// (F-01b, D6) The object quarantine outlives a restart (H-2) with its

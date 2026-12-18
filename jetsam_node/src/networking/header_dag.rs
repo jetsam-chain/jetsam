@@ -439,12 +439,15 @@ impl HeaderDag {
     }
 
     /// v1.7.4: become `rebuilt` (the DAG rebuilt from the store), still
-    /// knowing the peers this node dialed ([`Self::note_dialed`]): the
-    /// connections outlive the rebuild.
-    pub fn replace_keeping_dialed(&mut self, rebuilt: HeaderDag) {
+    /// knowing the peers this node dialed ([`Self::note_dialed`]) and the
+    /// ones that delivered a block to it ([`Self::note_delivered`]): the
+    /// connections, and what the peers did, outlive the rebuild.
+    pub fn replace_keeping_peers(&mut self, rebuilt: HeaderDag) {
         let dialed = std::mem::take(&mut self.dialed);
+        let delivered = std::mem::take(&mut self.delivered);
         *self = rebuilt;
         self.dialed = dialed;
+        self.delivered = delivered;
     }
 
     /// Whether `provider` keeps its slots: it delivered a block to this node
@@ -1346,12 +1349,37 @@ mod tests {
 
         let mut rebuilt = HeaderDag::new(finalized, [1; 32], 16);
         rebuilt.insert(header).unwrap();
-        dag.replace_keeping_dialed(rebuilt);
+        dag.replace_keeping_peers(rebuilt);
         dag.advertise_inventory(dialed, &[record]).unwrap();
         for _ in 0..200 {
             dag.advertise_inventory(PeerId::random(), &[record]).unwrap();
         }
         assert!(dag.inventory_providers(&[header]).contains(&dialed), "dialed, kept across the rebuild");
+    }
+
+    /// v1.7.4: the DAG rebuilt from the store still knows the providers that
+    /// delivered a block to this node: they keep their slots.
+    #[test]
+    fn a_rebuilt_dag_still_knows_the_providers_that_delivered() {
+        let genesis = genesis_header();
+        let finalized = ChainPoint::new(0, block_id(&genesis));
+        let header = child(genesis, [1; 32], 1);
+        let record = inventory(header, 7, true);
+        let mut dag = HeaderDag::new(finalized, [1; 32], 16);
+        let delivered = PeerId::random();
+        dag.note_delivered(delivered);
+
+        let mut rebuilt = HeaderDag::new(finalized, [1; 32], 16);
+        rebuilt.insert(header).unwrap();
+        dag.replace_keeping_peers(rebuilt);
+        dag.advertise_inventory(delivered, &[record]).unwrap();
+        for _ in 0..200 {
+            dag.advertise_inventory(PeerId::random(), &[record]).unwrap();
+        }
+        assert!(
+            dag.inventory_providers(&[header]).contains(&delivered),
+            "delivered, kept across the rebuild"
+        );
     }
 
     /// v1.7 gate 1: the bytes a body provider advertises are told apart. The

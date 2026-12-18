@@ -316,7 +316,8 @@ impl SuffixSync {
         failure_domain: FailureDomain,
         offer: SuffixOffer,
     ) -> Result<Self, SuffixSyncError> {
-        let token_seed = u64::from_le_bytes(offer.plan.id().0[..8].try_into().unwrap()).max(1);
+        // v1.7.4: not the plan id alone (`source_order::token_seed`).
+        let token_seed = crate::networking::source_order::token_seed(&offer.plan.id().0);
         let mut runtime = Self {
             plan: offer.plan.clone(),
             fetcher: ObjectFetcher::new(),
@@ -1071,6 +1072,29 @@ mod tests {
             .unwrap_err(),
             SuffixSyncError::MissingTipTerminal
         );
+    }
+
+    /// v1.7.4: two plans for one suffix (one let go, the next toward the same
+    /// header: the same plan id) share no request token, so that what the
+    /// first hears late is answered to nobody in the second. Tokens are
+    /// never zero.
+    #[test]
+    fn two_plans_with_one_id_share_no_request_token() {
+        let peer = PeerId::random();
+        let suffix = offer(&[1, 2], 1);
+        let object = suffix.objects()[0];
+        let mut first = SuffixSync::from_offer(peer, FailureDomain(1), suffix.clone()).unwrap();
+        let mut second = SuffixSync::from_offer(peer, FailureDomain(1), suffix).unwrap();
+        assert_eq!(first.plan_id(), second.plan_id());
+        let tokens = |sync: &mut SuffixSync| {
+            (0..64)
+                .map(|_| sync.allocate_request(peer, vec![object], 0).token)
+                .collect::<HashSet<_>>()
+        };
+        let (first, second) = (tokens(&mut first), tokens(&mut second));
+        assert_eq!((first.len(), second.len()), (64, 64));
+        assert!(!first.contains(&0) && !second.contains(&0));
+        assert!(first.is_disjoint(&second), "a token shared by two plans");
     }
 
     #[test]
