@@ -7017,6 +7017,75 @@ fn retire_withheld_suffix(
     Some(withholders)
 }
 
+/// v1.7.4: since when the selected tip has waited with nothing fetched for
+/// it; see [`withhold_unsupplied_selected_tip`].
+type UnsuppliedTipClock = Option<Instant>;
+
+/// v1.7.4: withhold the selected tip once it has waited
+/// [`EXACT_PLAN_WITHHELD_AFTER`] with no plan in flight, no body of it
+/// received (checked every heartbeat). A header relayed alone is fork-choice
+/// authority: heavier than the committed tip, it raises the height the
+/// network is held to have reached, and the committed tip is no longer
+/// confirmed for mining ([`tip_confirmation_allowed`]). With no provider, or
+/// an inventory from which no exact plan can be formed, no plan window
+/// ([`retire_withheld_suffix`]) ends that wait, and mining stayed paused
+/// until a heavier block came. Here the selected tip is withheld, with every
+/// descendant ([`HeaderDag::withhold`]), whatever inventory it was given, and
+/// so on while the tip selected next has no provider at all: relayed again
+/// or extended they raise nothing, and the height is read again from what
+/// can still be selected. Their blocks, delivered, bring them back like any
+/// withheld branch ([`start_withheld_probation`]).
+///
+/// The clock runs only while nothing else is under way (`idle`: a plan that
+/// holds mining has its own window, a snapshot its own course), and keeps
+/// running while the selected tip changes: a header extending it, or a
+/// sibling replacing it, does not restart the window. A header selected
+/// after the window ended, or after anything else was under way, gets a
+/// window of its own. Returns whether headers were withheld.
+fn withhold_unsupplied_selected_tip(
+    clock: &mut UnsuppliedTipClock,
+    now: Instant,
+    idle: bool,
+    header_dag: &mut jetsam_node::networking::header_dag::HeaderDag,
+    highest_announced: &mut u64,
+    committed: jetsam_node::networking::ChainPoint,
+) -> bool {
+    let Some(tip) = idle
+        .then(|| selected_tip_within_reach(header_dag, committed))
+        .flatten()
+    else {
+        *clock = None;
+        return false;
+    };
+    let since = *clock.get_or_insert(now);
+    if now.saturating_duration_since(since) < EXACT_PLAN_WITHHELD_AFTER {
+        return false;
+    }
+    *clock = None;
+    // Each pass withholds the selected tip, so the selection moves: it ends.
+    let mut next = Some(tip);
+    while let Some(tip) = next {
+        header_dag.withhold([tip]);
+        next = selected_tip_within_reach(header_dag, committed)
+            .filter(|tip| !header_dag.has_inventory(tip));
+    }
+    *highest_announced = committed.height.max(header_dag.best_tip().height);
+    true
+}
+
+/// v1.7.4: the selected tip, when it is not the committed tip and within
+/// exact reach of it ([`withhold_unsupplied_selected_tip`]). Beyond exact
+/// reach a tip is left to snapshot sync: withheld, it would never be fetched
+/// on probation ([`start_withheld_probation`]).
+fn selected_tip_within_reach(
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    committed: jetsam_node::networking::ChainPoint,
+) -> Option<[u8; 32]> {
+    let (base, headers) = header_dag.selected_path_from(committed).ok()?;
+    let tip = headers.last()?;
+    (!suffix_needs_snapshot(committed, base, tip.point(), headers.len())).then_some(tip.hash)
+}
+
 /// Whether the HeaderDAG path from `base` to `target` (`len` headers) is
 /// beyond exact reach from the committed tip `old_tip`: a live gap past the
 /// retained serving depth, or a reorg below finality or longer than twice
@@ -8180,12 +8249,11 @@ mod withheld_and_outdated_body_tests {
         )
     }
 
-    /// `len` headers on `parent` whose bodies nobody has: blocks built, never
-    /// served.
-    fn headers_on(parent: &ValidatedHeader, len: usize, salt: u128) -> Vec<ValidatedHeader> {
+    /// `len` coinbase-only 1.7.4 blocks on `parent`: what their miner holds.
+    fn branch_on(parent: &ValidatedHeader, len: usize, salt: u128) -> Branch {
         let mut block_parent = parent.header;
         let mut work = parent.cumulative_work;
-        (0..len)
+        let (headers, served) = (0..len)
             .map(|_| {
                 let block = block_on(&block_parent, TAG, false, block_parent.active_slot_count, salt);
                 block_parent = block.header;
@@ -8193,9 +8261,16 @@ mod withheld_and_outdated_body_tests {
                     &work,
                     &jetsam_chain::block_work(&block.header.difficulty_target),
                 );
-                ValidatedHeader::new_after_consensus_checks(block.header, work)
+                (ValidatedHeader::new_after_consensus_checks(block.header, work), block)
             })
-            .collect()
+            .unzip();
+        Branch::serving(headers, served)
+    }
+
+    /// `len` headers on `parent` whose bodies nobody has: blocks built, never
+    /// served.
+    fn headers_on(parent: &ValidatedHeader, len: usize, salt: u128) -> Vec<ValidatedHeader> {
+        branch_on(parent, len, salt).headers
     }
 
     /// Two paying blocks: the first on the full committed state, its own
@@ -8331,12 +8406,20 @@ mod withheld_and_outdated_body_tests {
         clock: ExactPlanReceiptClock,
         rejected: std::collections::HashSet<PeerId>,
         highest_announced: u64,
+        /// Since when the selected tip waits with nothing fetched for it
+        /// (`withhold_unsupplied_selected_tip`), and how many times one was
+        /// withheld.
+        tip_clock: UnsuppliedTipClock,
+        tips_withheld: usize,
         quorum: MiningPeerQuorum,
         /// An up-to-date peer: its answers to the quorum probes confirm the
         /// tip whenever the main loop lets them (`tip_confirmation_allowed`).
         up_to_date: PeerId,
         proof_rx: tokio::sync::watch::Receiver<bool>,
         nonce_rx: tokio::sync::watch::Receiver<bool>,
+        /// The healthy failure domains, which the RPC server reads as
+        /// `mining_confirmed_peers`.
+        count_rx: tokio::sync::watch::Receiver<usize>,
     }
 
     impl Node {
@@ -8345,7 +8428,7 @@ mod withheld_and_outdated_body_tests {
             let tip = committed();
             let (proof_tx, proof_rx) = tokio::sync::watch::channel(false);
             let (nonce_tx, nonce_rx) = tokio::sync::watch::channel(false);
-            let (count_tx, _) = tokio::sync::watch::channel(0usize);
+            let (count_tx, count_rx) = tokio::sync::watch::channel(0usize);
             let mut quorum = MiningPeerQuorum::new(false, proof_tx, nonce_tx, count_tx);
             let up_to_date = PeerId::random();
             quorum.connect(up_to_date, FailureDomain(9));
@@ -8358,10 +8441,13 @@ mod withheld_and_outdated_body_tests {
                 clock: None,
                 rejected: std::collections::HashSet::new(),
                 highest_announced: tip.header.height,
+                tip_clock: None,
+                tips_withheld: 0,
                 quorum,
                 up_to_date,
                 proof_rx,
                 nonce_rx,
+                count_rx,
             };
             assert!(node.mines(), "the node mines before anything is announced");
             node
@@ -8369,6 +8455,13 @@ mod withheld_and_outdated_body_tests {
 
         fn mines(&self) -> bool {
             *self.proof_rx.borrow() && *self.nonce_rx.borrow()
+        }
+
+        /// Whether `getBlockTemplate` serves external miners, by its default
+        /// gate (`require_template_gate`): the initial sync is done (it is
+        /// here) and at least one healthy failure domain remains.
+        fn serves_templates(&self) -> bool {
+            *self.count_rx.borrow() > 0
         }
 
         fn better_tip_unresolved(&self) -> bool {
@@ -8431,9 +8524,10 @@ mod withheld_and_outdated_body_tests {
         /// The heartbeat, in the main loop's order: the withheld-plan check,
         /// the probation step (`step_withheld_probation`), the pause decided
         /// from what is in flight (`unresolved_canonical_work`), stale
-        /// confirmations dropped, and the up-to-date peer's answer to a
-        /// quorum probe, sent only while no canonical transition holds the
-        /// lanes (`canonical_sync_idle`, `mining_quorum_probe_due`),
+        /// confirmations dropped, the unsupplied-tip check
+        /// (`withhold_unsupplied_selected_tip`), and the up-to-date peer's
+        /// answer to a quorum probe, sent only while no canonical transition
+        /// holds the lanes (`canonical_sync_idle`, `mining_quorum_probe_due`),
         /// confirming the tip when that is allowed
         /// (`HeaderInventoryPlan::Confirmed`).
         fn heartbeat(&mut self, now: Instant) -> Option<Vec<PeerId>> {
@@ -8450,6 +8544,16 @@ mod withheld_and_outdated_body_tests {
             self.step();
             self.quorum.set_sync_state(true, self.holds_mining());
             self.quorum.expire_stale(now);
+            if withhold_unsupplied_selected_tip(
+                &mut self.tip_clock,
+                now,
+                canonical_sync_is_idle(self.active.as_ref(), &self.dag, true),
+                &mut self.dag,
+                &mut self.highest_announced,
+                tip.point(),
+            ) {
+                self.tips_withheld += 1;
+            }
             if canonical_sync_is_idle(self.active.as_ref(), &self.dag, true)
                 && tip_confirmation_allowed(
                     self.active.as_ref(),
@@ -8716,11 +8820,15 @@ mod withheld_and_outdated_body_tests {
         /// Every request in full, with the bytes it advertised, this long
         /// after it was sent (within the transport's deadline).
         Answers(Duration),
+        /// It relays the headers alone, no inventory (gossip forwarded with
+        /// no provider): nothing is ever asked of it (`Node::hear`).
+        HeadersOnly,
     }
 
     /// One peer of a run: from `from` on, it announces `branch` every
     /// `ANNOUNCE_EVERY` (its gossip, its answers to probes) and answers the
-    /// object requests addressed to it as `mode` says.
+    /// object requests addressed to it as `mode` says (`HeadersOnly`: its
+    /// headers, heard alone).
     struct Relay {
         peer: PeerId,
         branch: Branch,
@@ -8750,6 +8858,12 @@ mod withheld_and_outdated_body_tests {
         /// When the plan in flight became applicable (`Node::applicable`):
         /// the run ends there.
         applied_at: Option<Duration>,
+        /// When a selected tip nobody supplies was first withheld
+        /// (`withhold_unsupplied_selected_tip`).
+        tip_withheld_at: Option<Duration>,
+        /// How long `getBlockTemplate` refused external miners, in all
+        /// (`Node::serves_templates`).
+        templates_refused: Duration,
     }
 
     /// Run `node` from `start` over `span` on the controlled clock: the
@@ -8769,7 +8883,11 @@ mod withheld_and_outdated_body_tests {
             let ms = at.as_millis() as u64;
             for relay in relays {
                 if at >= relay.from && (at - relay.from).as_millis() % ANNOUNCE_EVERY.as_millis() == 0 {
-                    node.announce(relay.peer, &relay.branch);
+                    if matches!(relay.mode, Withholding::HeadersOnly) {
+                        node.hear(&relay.branch.headers);
+                    } else {
+                        node.announce(relay.peer, &relay.branch);
+                    }
                 }
             }
             let mut deliveries = Vec::new();
@@ -8834,9 +8952,16 @@ mod withheld_and_outdated_body_tests {
                     node.receive(&request, payloads, start + at);
                 }
             }
+            let tips_withheld = node.tips_withheld;
             if let Some(withholders) = node.heartbeat(start + at) {
                 result.let_go_at.get_or_insert(at);
                 result.withholders.extend(withholders);
+            }
+            if node.tips_withheld != tips_withheld {
+                result.tip_withheld_at.get_or_insert(at);
+            }
+            if !node.serves_templates() {
+                result.templates_refused += HEARTBEAT;
             }
             if node.mines() {
                 if !mining && result.resumed_at.is_none() {
@@ -9555,6 +9680,315 @@ mod withheld_and_outdated_body_tests {
         assert_eq!(node.dag.best_tip(), honest.headers[0].point());
         assert!(run.pauses <= 2, "{run:?}");
         assert!(run.paused <= EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT, "{run:?}");
+    }
+
+    /// The longest a header nobody supplies may pause mining: the tip's last
+    /// confirmation lapses (`MINING_PEER_CONFIRMATION_TTL`), then the rest of
+    /// the window, and one heartbeat.
+    const ALONE_PAUSE: Duration = Duration::from_secs(
+        EXACT_PLAN_WITHHELD_AFTER.as_secs() - MINING_PEER_CONFIRMATION_TTL.as_secs(),
+    );
+
+    /// (i) One heavier header on the committed tip, relayed alone: no
+    /// provider ever offers its block. It is selected and holds the tip's
+    /// confirmations back for its window, counted from when it was heard
+    /// (here a minute into the run), then it is withheld: the height is read
+    /// again, the tip is confirmed at once and mining resumes. Nothing proved
+    /// it invalid. Over six hours mining pauses once.
+    #[test]
+    fn a_header_alone_on_the_tip_is_withheld_when_its_window_ends() {
+        const SPAN: Duration = Duration::from_secs(6 * 3_600);
+        let alone = branch_on(&committed(), 1, 50);
+        let heard_at = Duration::from_secs(60);
+        let relay = Relay::new(&alone, heard_at, Withholding::HeadersOnly);
+        let mut node = Node::new();
+        let run = run(&mut node, std::slice::from_ref(&relay), SPAN);
+        eprintln!("a header alone on the tip, heard at {heard_at:?}: {run:?}");
+        let let_go = heard_at + EXACT_PLAN_WITHHELD_AFTER;
+        assert_eq!(run.tip_withheld_at, Some(let_go), "{run:?}");
+        assert_eq!((run.pauses, run.resumed_at), (1, Some(let_go)), "{run:?}");
+        assert!(run.paused <= ALONE_PAUSE + HEARTBEAT, "{run:?}");
+        assert!(node.mines());
+        assert!(node.dag.is_withheld(&alone.headers[0].hash));
+        assert!(!node.dag.is_invalid(&alone.headers[0].hash), "nothing proved it invalid");
+        assert_eq!(node.dag.best_tip(), committed().point());
+        assert_eq!(node.highest_announced, r() - 1);
+        assert!(!node.better_tip_unresolved());
+        assert!(run.withholders.is_empty() && node.rejected.is_empty(), "nobody was asked anything");
+    }
+
+    /// (ii) Twenty headers, each on the previous, relayed alone one after
+    /// the other: every minute (inside one window), every 180 s (one block
+    /// time, past the window), and all at once. A header extending the
+    /// selected one does not restart the window, and once it ends the whole
+    /// unsupplied top of the path is withheld; later headers are withheld
+    /// as they enter, a child of a withheld header. Mining pauses once.
+    #[test]
+    fn twenty_headers_alone_each_on_the_previous_pause_mining_once() {
+        let grown = branch_on(&committed(), 20, 51);
+        for every in [Duration::from_secs(60), Duration::from_secs(180), Duration::ZERO] {
+            let relays = (0..20)
+                .map(|k| Relay::new(&grown.prefix(k + 1), every * k as u32, Withholding::HeadersOnly))
+                .collect::<Vec<_>>();
+            let mut node = Node::new();
+            let run = run(&mut node, &relays, every * 20 + 4 * EXACT_PLAN_WITHHELD_AFTER);
+            eprintln!("twenty headers alone, one every {every:?}: {run:?}");
+            assert_eq!(run.tip_withheld_at, Some(EXACT_PLAN_WITHHELD_AFTER), "every {every:?}: {run:?}");
+            assert_eq!(run.pauses, 1, "every {every:?}: {run:?}");
+            assert!(run.paused <= ALONE_PAUSE + HEARTBEAT, "every {every:?}: {run:?}");
+            assert!(node.mines());
+            for header in &grown.headers {
+                assert!(node.dag.is_withheld(&header.hash), "every {every:?}: height {}", header.header.height);
+            }
+            assert_eq!(node.dag.best_tip(), committed().point());
+            assert_eq!(node.highest_announced, r() - 1);
+        }
+    }
+
+    /// (ii) A sibling heard later that takes the selection (it wins the tie
+    /// of work) does not restart the window, and when it ends every tip
+    /// nobody supplies goes at once, the one it replaced too. A third,
+    /// heard right after they are withheld, gets a window of its own.
+    #[test]
+    fn a_sibling_alone_does_not_restart_the_window() {
+        let mut siblings = [branch_on(&committed(), 1, 52), branch_on(&committed(), 1, 53)];
+        // Heard second, the lower hash takes the selection.
+        siblings.sort_by_key(|sibling| std::cmp::Reverse(sibling.headers[0].hash));
+        let third = branch_on(&committed(), 1, 62);
+        // Heard at the very next heartbeat.
+        let third_at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
+        let relays = [
+            Relay::new(&siblings[0], Duration::ZERO, Withholding::HeadersOnly),
+            Relay::new(&siblings[1], Duration::from_secs(60), Withholding::HeadersOnly),
+            Relay::new(&third, third_at, Withholding::HeadersOnly),
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 6 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("a sibling alone heard a minute later, a third after the window: {run:?}");
+        assert_eq!(run.tip_withheld_at, Some(EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
+        assert_eq!(node.tips_withheld, 2, "the siblings at once, the third later: {run:?}");
+        assert_eq!(run.pauses, 2, "{run:?}");
+        assert!(run.paused <= 2 * (ALONE_PAUSE + HEARTBEAT), "{run:?}");
+        for sibling in &siblings {
+            assert!(node.dag.is_withheld(&sibling.headers[0].hash));
+        }
+        assert!(node.dag.is_withheld(&third.headers[0].hash));
+        assert!(node.mines());
+    }
+
+    /// (iii) A 1.7.4 block whose header is relayed alone at first, its body
+    /// offered by its provider only at 150 s, past the window. Withheld at
+    /// 105 s (mining resumes), it is fetched on probation as soon as the
+    /// provider shows, mining going on, then released and applied: the node
+    /// follows it, nothing is left withheld, the provider is kept.
+    #[test]
+    fn a_block_whose_body_comes_after_the_window_is_released_and_applied() {
+        let honest = branch(TAG, 1, 54);
+        let offered_at = Duration::from_secs(150);
+        let relays = [
+            Relay::new(&honest, Duration::ZERO, Withholding::HeadersOnly),
+            Relay::new(&honest, offered_at, Withholding::Answers(Duration::ZERO)),
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 6 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("a block whose body is offered at {offered_at:?}: {run:?}");
+        assert_eq!(run.tip_withheld_at, Some(EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
+        assert_eq!(run.resumed_at, Some(EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
+        let applied_at = run.applied_at.expect("released, then applicable");
+        assert!(applied_at >= offered_at && applied_at <= offered_at + 2 * HEARTBEAT, "{run:?}");
+        assert!(node.applicable());
+        assert_eq!(node.dag.best_tip(), honest.headers[0].point(), "the node follows the block");
+        assert!(!node.dag.is_withheld(&honest.headers[0].hash), "released");
+        assert!(node.rejected.is_empty(), "the provider is kept");
+        // Paused for the window, then again only while it is applied.
+        assert!(run.paused <= ALONE_PAUSE + 2 * HEARTBEAT, "{run:?}");
+    }
+
+    /// A plan that holds mining has its own window (`retire_withheld_suffix`):
+    /// a header alone on top of the branch it fetches does not start the
+    /// clock while the plan is in flight. Its provider delivers the bodies
+    /// after 30 s, never the terminal: the plan is let go a window after the
+    /// last body, the header alone with it.
+    #[test]
+    fn a_header_alone_on_a_branch_in_flight_waits_on_that_plan() {
+        let honest = branch(TAG, 2, 55);
+        let alone = branch_on(&honest.headers[1], 1, 56);
+        let relays = [
+            Relay::new(&honest, Duration::ZERO, Withholding::Trickle(Duration::from_secs(30))),
+            Relay::new(&alone, Duration::ZERO, Withholding::HeadersOnly),
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("a header alone on a branch in flight: {run:?}");
+        assert_eq!(run.tip_withheld_at, None, "the plan's window governs: {run:?}");
+        let let_go = run.let_go_at.expect("the plan is let go");
+        assert!(let_go > EXACT_PLAN_WITHHELD_AFTER, "{run:?}");
+        assert!(node.dag.is_withheld(&alone.headers[0].hash), "with the plan's branch");
+        assert!(node.mines());
+    }
+
+    /// Only the top of the selected path that nobody supplies is withheld:
+    /// a block below it that a provider offers stays selectable, becomes
+    /// the selected tip, and is fetched and applied; mining waits for it
+    /// like for any block, without resuming in between.
+    #[test]
+    fn a_supplied_block_under_a_header_alone_is_kept() {
+        let honest = branch(TAG, 1, 57);
+        let alone = branch_on(&honest.headers[0], 2, 58);
+        let relays = [
+            Relay::new(&alone, Duration::ZERO, Withholding::HeadersOnly),
+            Relay::new(&honest, Duration::from_secs(1), Withholding::Answers(Duration::ZERO)),
+        ];
+        // The headers alone heard first (the honest header with them), the
+        // provider's offer a second later: the selected tip is unsupplied,
+        // so no plan is formed until the window ends.
+        let mut node = Node::new();
+        node.hear(&honest.headers);
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("a supplied block under headers alone: {run:?}");
+        assert_eq!(run.tip_withheld_at, Some(EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
+        assert!(run.applied_at.is_some(), "{run:?}");
+        assert_eq!((run.pauses, run.resumed_at), (1, None), "{run:?}");
+        assert!(!node.dag.is_withheld(&honest.headers[0].hash), "it has a provider");
+        for header in &alone.headers {
+            assert!(node.dag.is_withheld(&header.hash));
+        }
+        assert_eq!(node.dag.best_tip(), honest.headers[0].point());
+    }
+
+    /// Beyond exact reach a selected tip is left to snapshot sync, which
+    /// alone reaches it: withheld, it would never be fetched on probation
+    /// (`start_withheld_probation`). Within reach it is withheld.
+    #[test]
+    fn a_header_alone_beyond_exact_reach_is_left_to_snapshot_sync() {
+        let depth = jetsam_chain::consensus::params::RETAINED_BLOCK_SERVING_DEPTH as usize;
+        for (len, withheld) in [(depth, true), (depth + 1, false)] {
+            let far = branch_on(&committed(), len, 59 + len as u128);
+            let relay = Relay::new(&far, Duration::ZERO, Withholding::HeadersOnly);
+            let mut node = Node::new();
+            let run = run(&mut node, std::slice::from_ref(&relay), 3 * EXACT_PLAN_WITHHELD_AFTER);
+            eprintln!("{len} headers alone: {run:?}");
+            assert_eq!(run.tip_withheld_at.is_some(), withheld, "{len} headers: {run:?}");
+            assert_eq!(node.dag.is_withheld(&far.headers[len - 1].hash), withheld, "{len} headers");
+        }
+    }
+
+    /// (v) The header offered WITH its objects (exact inventory), which its
+    /// source then holds back: `Busy`, silent, or delivering the body after
+    /// 30 s but never the terminal. Its plan pauses mining for one window
+    /// (from the body it delivered), the source is quarantined, the header
+    /// withheld, and over six hours mining never pauses again.
+    #[test]
+    fn a_header_offered_with_its_objects_then_held_back_pauses_mining_once() {
+        const SPAN: Duration = Duration::from_secs(6 * 3_600);
+        let one = branch(TAG, 1, 60);
+        let every = Duration::from_secs(30);
+        for mode in [Withholding::Busy, Withholding::Silent, Withholding::Trickle(every)] {
+            let relay = Relay::new(&one, Duration::ZERO, mode);
+            let mut node = Node::new();
+            let run = run(&mut node, std::slice::from_ref(&relay), SPAN);
+            eprintln!("a header offered with its objects, then {mode:?}: {run:?}");
+            let let_go = run.let_go_at.expect("its plan is let go");
+            // The body comes with the first retry past `every`: a busy
+            // source is asked again at most 4 s later
+            // (`SOURCE_BUSY_BACKOFF_MAX_MS`).
+            let (earliest, latest) = match mode {
+                Withholding::Trickle(every) => (
+                    every + EXACT_PLAN_WITHHELD_AFTER,
+                    every + EXACT_PLAN_WITHHELD_AFTER + Duration::from_secs(4),
+                ),
+                _ => (EXACT_PLAN_WITHHELD_AFTER, EXACT_PLAN_WITHHELD_AFTER),
+            };
+            assert!(let_go >= earliest && let_go <= latest, "{mode:?}: {run:?}");
+            assert_eq!((run.resumed_at, run.paused, run.pauses), (Some(let_go), let_go, 1), "{mode:?}: {run:?}");
+            assert_eq!(run.withholders, vec![relay.peer], "{mode:?}");
+            assert!(node.dag.is_withheld(&one.headers[0].hash), "{mode:?}");
+            assert_eq!(node.highest_announced, r() - 1, "{mode:?}");
+            assert!(node.mines(), "{mode:?}");
+        }
+    }
+
+    /// (vi) What a header alone does to external miners and pools:
+    /// `getBlockTemplate` (default gate, `require_template_gate`) serves
+    /// work while one healthy failure domain remains, and the health of a
+    /// peer is renewed by its confirmation of the tip, which the header
+    /// holds back. Heard once, it stops templates when the last
+    /// confirmation lapses, and only until its window ends.
+    #[test]
+    fn a_header_alone_stops_templates_for_external_miners_only_for_its_window() {
+        let alone = branch_on(&committed(), 1, 61);
+        let mut node = Node::new();
+        assert!(node.serves_templates());
+        let start = Instant::now();
+        node.hear(&alone.headers);
+        let mut refused = Duration::ZERO;
+        let mut at = Duration::ZERO;
+        while at <= 6 * EXACT_PLAN_WITHHELD_AFTER {
+            node.heartbeat(start + at);
+            if !node.serves_templates() {
+                refused += HEARTBEAT;
+            }
+            at += HEARTBEAT;
+        }
+        eprintln!("a header alone, heard once: templates refused for {refused:?} of {at:?}");
+        assert!(refused > Duration::ZERO, "the gate reads the same health");
+        assert!(refused <= ALONE_PAUSE + HEARTBEAT, "refused for {refused:?}");
+        assert!(node.serves_templates());
+    }
+
+    /// A header alone whose relay attaches an inventory naming none of its
+    /// objects: no exact plan can be formed from it, nothing is ever in
+    /// flight, and it is withheld when its window ends like a header with no
+    /// provider at all.
+    #[test]
+    fn a_header_whose_inventory_names_no_object_is_withheld_too() {
+        let alone = branch_on(&committed(), 1, 63);
+        let empty = alone
+            .records
+            .iter()
+            .map(|record| HeaderInventoryRecord::header_only(record.header))
+            .collect::<Vec<_>>();
+        let mut node = Node::new();
+        node.hear(&alone.headers);
+        node.dag.advertise_inventory(PeerId::random(), &empty).unwrap();
+        assert!(node.dag.has_inventory(&alone.headers[0].hash), "it does have an inventory");
+        let start = Instant::now();
+        let mut at = Duration::ZERO;
+        let mut withheld_at = None;
+        while at <= 3 * EXACT_PLAN_WITHHELD_AFTER {
+            node.heartbeat(start + at);
+            if node.tips_withheld > 0 {
+                withheld_at.get_or_insert(at);
+            }
+            at += HEARTBEAT;
+        }
+        eprintln!("a header whose inventory names no object: withheld at {withheld_at:?}");
+        assert_eq!(withheld_at, Some(EXACT_PLAN_WITHHELD_AFTER));
+        assert!(node.dag.is_withheld(&alone.headers[0].hash));
+        assert!(node.mines());
+    }
+
+    /// A plan that holds mining stops the clock of a header alone selected
+    /// before it: once the plan is let go, the header gets a window of its
+    /// own. A heavier branch is offered at 50 s by a source that answers
+    /// `Busy`: let go at 155 s, then the header alone at 260 s.
+    #[test]
+    fn a_plan_in_flight_stops_the_clock_and_the_tip_gets_a_window_after_it() {
+        let alone = branch_on(&committed(), 1, 64);
+        let heavier = branch(TAG, 2, 65);
+        let offered_at = Duration::from_secs(50);
+        let relays = [
+            Relay::new(&alone, Duration::ZERO, Withholding::HeadersOnly),
+            Relay::new(&heavier, offered_at, Withholding::Busy),
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("a header alone, then a plan in flight from {offered_at:?}: {run:?}");
+        let plan_let_go = offered_at + EXACT_PLAN_WITHHELD_AFTER;
+        assert_eq!(run.let_go_at, Some(plan_let_go), "{run:?}");
+        assert_eq!(run.tip_withheld_at, Some(plan_let_go + EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
+        assert!(node.dag.is_withheld(&alone.headers[0].hash));
+        assert!(node.mines());
     }
 }
 
@@ -14577,6 +15011,9 @@ async fn handle_p2p_events(
     let mut suffix_plan_last_progress: Option<Instant> = None;
     // v1.7.4: what the withheld-plan check last saw (`retire_withheld_suffix`).
     let mut suffix_plan_receipt_clock: ExactPlanReceiptClock = None;
+    // v1.7.4: since when the selected tip waits with nothing fetched for it
+    // (`withhold_unsupplied_selected_tip`).
+    let mut unsupplied_tip_clock: UnsuppliedTipClock = None;
     let mut suffix_provider_discovery_rounds = 0u8;
     let mut suffix_inventory_probe_peers = std::collections::HashSet::<libp2p::PeerId>::new();
     let mut exact_suffix_apply_inflight: Option<jetsam_node::networking::PlanId> = None;
@@ -22238,6 +22675,30 @@ async fn handle_p2p_events(
                     .is_none_or(|sync| sync.all_segments_verified())
                 && manifest_requested_peers.is_empty(),
             );
+
+            // v1.7.4: a selected tip nothing was fetched for within its
+            // window is withheld, and the height the network is held to have
+            // reached is read again without it, so that the committed tip is
+            // confirmed for mining again (`withhold_unsupplied_selected_tip`).
+            if withhold_unsupplied_selected_tip(
+                &mut unsupplied_tip_clock,
+                now,
+                canonical_sync_idle
+                    && !snapshot_plan_active!()
+                    && !header_dag_faulted
+                    && *initial_sync_ready.borrow(),
+                &mut header_dag,
+                &mut highest_announced,
+                jetsam_node::networking::ChainPoint::new(our_height, our_hash),
+            ) {
+                tracing::warn!(
+                    waited_s = EXACT_PLAN_WITHHELD_AFTER.as_secs(),
+                    best_height = header_dag.best_tip().height,
+                    highest_announced,
+                    "selected tip let go: none of its blocks was fetched in time; its header is \
+                     withheld, with every descendant, until its block is delivered"
+                );
+            }
 
             // A node that caught up through one recursive tip terminal may
             // have compact markers at intermediate heights. Fetch exactly the
