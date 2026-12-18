@@ -7375,6 +7375,30 @@ enum ProbationStep {
     Started(jetsam_node::networking::ChainPoint),
 }
 
+/// v1.7.4: whether this node's view lets a plan on probation start: a
+/// withheld branch outweighs the committed tip by the work of its headers in
+/// the HeaderDAG (each one natively validated, its proof of work included,
+/// before it entered), and a provider of it is not quarantined. A node
+/// behind whose first source served bytes that are not the block has its
+/// tip confirmed by nobody (`initial_sync_ready`), and withheld headers are
+/// never selected: waiting for a confirmed tip, it would never fetch the
+/// branch.
+fn withheld_branch_has_a_provider(
+    header_dag: &jetsam_node::networking::header_dag::HeaderDag,
+    committed: jetsam_node::networking::ChainPoint,
+    committed_work: &[u8; 32],
+    quarantined: impl Fn(&libp2p::PeerId) -> bool,
+) -> bool {
+    header_dag.withheld_paths_from(committed).any(|(_, path)| {
+        path.last()
+            .is_some_and(|tip| jetsam_chain::work_gt(&tip.cumulative_work, committed_work))
+            && header_dag
+                .inventory_providers(&path)
+                .iter()
+                .any(|peer| !quarantined(peer))
+    })
+}
+
 /// v1.7.4: the heartbeat's probation step. While the selected chain waits
 /// for something ([`selected_chain_pending`]), a plan on probation gives way
 /// ([`yield_withheld_probation`]) and none starts; otherwise, with no plan
@@ -8633,7 +8657,8 @@ mod withheld_and_outdated_body_tests {
         quorum: MiningPeerQuorum,
         /// An up-to-date peer: its answers to the quorum probes confirm the
         /// tip whenever the main loop lets them (`tip_confirmation_allowed`).
-        up_to_date: PeerId,
+        /// None for a node that starts behind: no peer holds its tip.
+        up_to_date: Option<PeerId>,
         proof_rx: tokio::sync::watch::Receiver<bool>,
         nonce_rx: tokio::sync::watch::Receiver<bool>,
         /// The healthy failure domains, which the RPC server reads as
@@ -8665,13 +8690,43 @@ mod withheld_and_outdated_body_tests {
                 tip_clock: None,
                 tips_withheld: 0,
                 quorum,
-                up_to_date,
+                up_to_date: Some(up_to_date),
                 proof_rx,
                 nonce_rx,
                 count_rx,
                 outbound: std::collections::HashSet::new(),
             };
             assert!(node.mines(), "the node mines before anything is announced");
+            node
+        }
+
+        /// At R - 1 but behind the network: no peer holds its tip, so none
+        /// confirms it, and it does not mine (a node started late, or
+        /// restarted after the others moved on).
+        fn late() -> Self {
+            let tip = committed();
+            let (proof_tx, proof_rx) = tokio::sync::watch::channel(false);
+            let (nonce_tx, nonce_rx) = tokio::sync::watch::channel(false);
+            let (count_tx, count_rx) = tokio::sync::watch::channel(0usize);
+            let mut quorum = MiningPeerQuorum::new(false, proof_tx, nonce_tx, count_tx);
+            quorum.set_canonical_tip(tip.header.height, tip.hash, false);
+            quorum.set_sync_state(true, false);
+            let node = Self {
+                dag: HeaderDag::new(tip.point(), tip.cumulative_work, 64),
+                active: None,
+                clock: None,
+                rejected: ObjectQuarantine::default(),
+                highest_announced: tip.header.height,
+                tip_clock: None,
+                tips_withheld: 0,
+                quorum,
+                up_to_date: None,
+                proof_rx,
+                nonce_rx,
+                count_rx,
+                outbound: std::collections::HashSet::new(),
+            };
+            assert!(!node.mines(), "a node behind does not mine");
             node
         }
 
@@ -8805,29 +8860,37 @@ mod withheld_and_outdated_body_tests {
             ) {
                 self.tips_withheld += 1;
             }
-            if canonical_sync_is_idle(self.active.as_ref(), &self.dag, true)
-                && tip_confirmation_allowed(
-                    self.active.as_ref(),
-                    &self.dag,
-                    tip.header.height,
-                    self.highest_announced,
-                )
-            {
-                self.quorum.confirm_tip_at(self.up_to_date, tip.header.height, tip.hash, now);
+            if let Some(up_to_date) = self.up_to_date.filter(|_| {
+                canonical_sync_is_idle(self.active.as_ref(), &self.dag, true)
+                    && tip_confirmation_allowed(
+                        self.active.as_ref(),
+                        &self.dag,
+                        tip.header.height,
+                        self.highest_announced,
+                    )
+            }) {
+                self.quorum.confirm_tip_at(up_to_date, tip.header.height, tip.hash, now);
             }
             withheld
         }
 
-        /// The heartbeat's probation step alone.
+        /// The heartbeat's probation step alone, nothing else in flight
+        /// (`may_start_probation`: no apply, no snapshot plan, no fault).
         fn step(&mut self) -> ProbationStep {
             let tip = committed();
+            let may_start = withheld_branch_has_a_provider(
+                &self.dag,
+                tip.point(),
+                &tip.cumulative_work,
+                |peer| self.rejected.contains(peer),
+            );
             step_withheld_probation(
                 &mut self.active,
                 &self.dag,
                 tip.point(),
                 tip.cumulative_work,
                 self.highest_announced,
-                true,
+                may_start,
                 |_| FailureDomain(1),
                 |peer| self.outbound.contains(peer),
             )
@@ -10739,6 +10802,68 @@ mod withheld_and_outdated_body_tests {
         after.expire(restarted + UNDELIVERED_OBJECT_QUARANTINE + Duration::from_secs(1));
         assert!(!after.contains(&slow), "it did not deliver: back after its hour");
         assert!(after.contains(&invalid), "its bytes failed a check");
+    }
+
+    /// (F-01d) A node that starts behind (no peer holds its tip, so none
+    /// confirms it, and it does not mine) hears a branch two blocks ahead
+    /// from one source first, which serves for the first block bytes that
+    /// are not that block: the source is quarantined and, nobody else
+    /// offering the branch yet, the branch is withheld. Two providers then
+    /// offer it. It is fetched from them on probation and applied.
+    #[test]
+    fn a_late_node_whose_first_source_lies_gets_the_branch_from_two_honest_providers() {
+        let honest = branch(TAG, 2, 84);
+        let other = branch(TAG, 2, 85);
+        let relays = [
+            Relay::new(
+                &honest.with_served(0, other.served[0].clone()),
+                Duration::ZERO,
+                Withholding::Answers(Duration::ZERO),
+            ),
+            Relay::new(&honest, Duration::from_secs(5), Withholding::Answers(Duration::ZERO)),
+            Relay::new(&honest, Duration::from_secs(5), Withholding::Answers(Duration::ZERO)),
+        ];
+        let mut node = Node::late();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("late node, first source lies, then two providers: {run:?}");
+        assert!(
+            run.withheld_at.is_some_and(|at| at < Duration::from_secs(5)),
+            "withheld on the first source's bytes, before the providers come: {run:?}"
+        );
+        assert!(node.rejected.contains(&relays[0].peer));
+        assert!(run.applied_at.is_some(), "the branch comes from the two providers: {run:?}");
+        assert_eq!(node.dag.best_tip(), honest.headers[1].point());
+        assert!(!node.rejected.contains(&relays[1].peer) && !node.rejected.contains(&relays[2].peer));
+    }
+
+    /// (F-01d) The same late node and lying first source, and nobody else
+    /// offering the branch: other peers relay its headers alone (validated
+    /// work, no provider). No plan starts on probation: the node keeps
+    /// waiting, the branch withheld.
+    #[test]
+    fn a_late_node_with_no_provider_but_the_lying_source_starts_no_probation() {
+        let honest = branch(TAG, 2, 86);
+        let other = branch(TAG, 2, 87);
+        let relays = [
+            Relay::new(
+                &honest.with_served(0, other.served[0].clone()),
+                Duration::ZERO,
+                Withholding::Answers(Duration::ZERO),
+            ),
+            Relay::new(&honest, Duration::from_secs(5), Withholding::HeadersOnly),
+            Relay::new(&honest, Duration::from_secs(5), Withholding::HeadersOnly),
+        ];
+        let mut node = Node::late();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("late node, first source lies, headers alone after: {run:?}");
+        assert!(run.withheld_at.is_some_and(|at| at < Duration::from_secs(5)), "{run:?}");
+        assert!(node.rejected.contains(&relays[0].peer));
+        assert_eq!(run.applied_at, None, "{run:?}");
+        assert_eq!(run.plans_let_go, 0, "no plan on probation was started: {run:?}");
+        assert!(node.active.is_none());
+        assert_eq!(node.step(), ProbationStep::Idle);
+        assert!(node.dag.is_withheld(&honest.headers[1].hash));
+        assert!(!node.mines());
     }
 }
 
@@ -22782,12 +22907,18 @@ async fn handle_p2p_events(
             }
             // v1.7.4: a plan on probation gives way while the selected chain
             // waits for anything; with nothing else in flight, a withheld
-            // branch heavier than the selection is fetched on probation;
-            // mining goes on.
+            // branch heavier than the selection is fetched on probation,
+            // whether this node's tip was ever confirmed or not
+            // (`withheld_branch_has_a_provider`); mining goes on.
             let may_start_probation = exact_suffix_apply_inflight.is_none()
                 && !snapshot_plan_active!()
                 && !header_dag_faulted
-                && *initial_sync_ready.borrow();
+                && withheld_branch_has_a_provider(
+                    &header_dag,
+                    jetsam_node::networking::ChainPoint::new(our_height, our_hash),
+                    &our_work,
+                    |peer| rejected_suffix_object_peers.contains(peer),
+                );
             match step_withheld_probation(
                 &mut active_suffix_sync,
                 &header_dag,
