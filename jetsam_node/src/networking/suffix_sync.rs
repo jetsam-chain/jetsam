@@ -643,6 +643,31 @@ impl SuffixSync {
         self.fetcher.quarantine_source(peer);
     }
 
+    /// v1.7.4: `peer` served bytes for this plan that match the digest it
+    /// named but are no block of it. Everything it served is dropped and it
+    /// is no source of this plan any more ([`Self::quarantine_provider`]):
+    /// each object it served is wanted again from the other providers, and
+    /// what they served is kept. Returns whether every object still missing
+    /// has a provider left.
+    pub fn reject_served_by(&mut self, peer: PeerId) -> bool {
+        self.fetcher.quarantine_source(peer);
+        let served = self
+            .received
+            .iter()
+            .filter(|(_, received)| received.source == peer)
+            .map(|(claim, _)| *claim)
+            .collect::<Vec<_>>();
+        for claim in served {
+            self.received.remove(&claim);
+            let _ = self.fetcher.reopen(claim);
+        }
+        self.asked.retain(|(_, asked), _| *asked != peer);
+        self.plan
+            .required_objects()
+            .iter()
+            .all(|claim| self.received.contains_key(claim) || self.fetcher.has_source(*claim))
+    }
+
     pub fn request_unavailable(
         &mut self,
         token: u64,
@@ -1166,12 +1191,12 @@ mod tests {
 
     /// v1.7.4: only a source asked for an object still missing withheld it.
     /// Three sources offer the same objects; the one asked (fewest failures,
-    /// then lowest peer id) never answers: it alone is named. A request that
-    /// never left this node (`defer_request`) asked nobody.
+    /// then lowest rank, `source_order`) never answers: it alone is named. A
+    /// request that never left this node (`defer_request`) asked nobody.
     #[test]
     fn only_a_source_asked_for_a_missing_object_withheld_it() {
         let mut peers = [PeerId::random(), PeerId::random(), PeerId::random()];
-        peers.sort_by_key(|peer| peer.to_bytes());
+        peers.sort_by_key(crate::networking::source_order::rank);
         let offer = offer(&[1, 2], 1);
         let mut sync = SuffixSync::from_offer(peers[2], FailureDomain(1), offer.clone()).unwrap();
         sync.add_offer(peers[1], FailureDomain(1), offer.clone())

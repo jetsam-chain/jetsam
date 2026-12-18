@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use libp2p::PeerId;
 use thiserror::Error;
 
+use super::source_order;
 use super::types::{FailureDomain, ObjectClaimId, ObjectId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,8 +207,23 @@ impl ObjectFetcher {
             return Err(FetchError::InvalidState);
         }
 
-        let selected = choose_source(job, None, now_ms).ok_or(FetchError::NoSource)?;
+        // v1.7.4: the selected bytes hold only while one of their sources can
+        // be asked (or a late response for them may still arrive). When none
+        // can (busy, backing off), another source's bytes for the same claim
+        // may be fetched: otherwise one source naming bytes of its own and
+        // answering `Busy` would keep every other provider from being asked.
+        let selected = choose_source(job, None, now_ms)
+            .or_else(|| {
+                job.late_responses
+                    .is_empty()
+                    .then(|| choose_source_of(job, None, now_ms, None))
+                    .flatten()
+            })
+            .ok_or(FetchError::NoSource)?;
         let source = job.sources[&selected];
+        if job.selected_object != Some(source.object) {
+            job.partial_bytes = 0;
+        }
         job.selected_object = Some(source.object);
         job.state = FetchState::InFlight {
             primary: selected,
@@ -292,7 +308,7 @@ impl ObjectFetcher {
                     && source.retry_after_ms <= now_ms
                     && source.object == selected_object
             })
-            .min_by_key(|(peer, source)| (source.failures, peer.to_bytes()))
+            .min_by_key(|(peer, source)| (source.failures, source_order::rank(peer)))
             .map(|(peer, _)| *peer)
             .ok_or(FetchError::NoSource)?;
 
@@ -746,6 +762,28 @@ impl ObjectFetcher {
         Ok(true)
     }
 
+    /// v1.7.4: bytes authenticated against their digest for `claim` turned
+    /// out not to be the object the plan needs: the claim is wanted again,
+    /// from the sources it has left (the caller dropped the one that served
+    /// them), and their selection goes if none of those offers it.
+    pub fn reopen(&mut self, claim: ObjectClaimId) -> Result<(), FetchError> {
+        let job = self.jobs.get_mut(&claim).ok_or(FetchError::UnknownClaim)?;
+        job.state = FetchState::Wanted;
+        if job.selected_object.is_some_and(|selected| {
+            !job.sources.values().any(|source| source.object == selected)
+        }) {
+            job.selected_object = None;
+            job.partial_bytes = 0;
+            job.last_progress_ms = None;
+        }
+        Ok(())
+    }
+
+    /// Whether some source still offers `claim`.
+    pub fn has_source(&self, claim: ObjectClaimId) -> bool {
+        self.jobs.get(&claim).is_some_and(|job| !job.sources.is_empty())
+    }
+
     pub fn state(&self, claim: ObjectClaimId) -> Option<FetchState> {
         self.jobs.get(&claim).map(|job| job.state)
     }
@@ -826,6 +864,17 @@ fn choose_source(
     exclude: Option<(PeerId, FailureDomain)>,
     now_ms: u64,
 ) -> Option<PeerId> {
+    choose_source_of(job, exclude, now_ms, job.selected_object)
+}
+
+/// The source to ask for `object` (any bytes for the claim when `None`):
+/// fewest failures first, then by [`source_order::rank`], never by peer id.
+fn choose_source_of(
+    job: &FetchJob,
+    exclude: Option<(PeerId, FailureDomain)>,
+    now_ms: u64,
+    object: Option<ObjectId>,
+) -> Option<PeerId> {
     job.sources
         .iter()
         .filter(|(peer, source)| {
@@ -833,11 +882,9 @@ fn choose_source(
                 && exclude.is_none_or(|(excluded_peer, excluded_domain)| {
                     **peer != excluded_peer && source.failure_domain != excluded_domain
                 })
-                && job
-                    .selected_object
-                    .is_none_or(|selected| source.object == selected)
+                && object.is_none_or(|selected| source.object == selected)
         })
-        .min_by_key(|(peer, source)| (source.failures, peer.to_bytes()))
+        .min_by_key(|(peer, source)| (source.failures, source_order::rank(peer)))
         .map(|(peer, _)| *peer)
 }
 

@@ -17,6 +17,7 @@ use jetsam_p2p::header_protocol::HeaderInventoryRecord;
 use jetsam_p2p::object_protocol::BlockBodyObjectId;
 use thiserror::Error;
 
+use super::source_order;
 use super::types::{ChainPoint, Hash32};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,24 +281,56 @@ impl HeaderDag {
         &self,
         committed: ChainPoint,
     ) -> Option<(ChainPoint, Vec<ValidatedHeader>)> {
-        let (mut tip, mut tip_work) = (self.best, self.best_work);
-        for node in self.nodes.values().filter(|node| {
-            self.withheld.contains(&node.hash) && !self.released.contains(&node.hash)
-        }) {
-            if matches!(
-                choose_chain_by_work(&node.cumulative_work, &node.hash, &tip_work, &tip.hash),
-                ChainChoice::A
-            ) {
-                tip = node.point();
-                tip_work = node.cumulative_work;
+        self.withheld_paths_from(committed).next()
+    }
+
+    /// v1.7.4: every withheld tip not released before that outweighs the
+    /// selected one, heaviest first, each with its path
+    /// ([`Self::withheld_path_from`]): a tip that cannot be fetched on
+    /// probation (no provider of its terminal, say) does not keep a lighter
+    /// one from being fetched. A tip here is a header that no other such
+    /// header extends: a branch is fetched toward its tip or not at all.
+    pub fn withheld_paths_from(
+        &self,
+        committed: ChainPoint,
+    ) -> impl Iterator<Item = (ChainPoint, Vec<ValidatedHeader>)> + '_ {
+        let candidates = self
+            .nodes
+            .values()
+            .filter(|node| {
+                self.withheld.contains(&node.hash)
+                    && !self.released.contains(&node.hash)
+                    && matches!(
+                        choose_chain_by_work(
+                            &node.cumulative_work,
+                            &node.hash,
+                            &self.best_work,
+                            &self.best.hash
+                        ),
+                        ChainChoice::A
+                    )
+            })
+            .collect::<Vec<_>>();
+        let extended = candidates
+            .iter()
+            .map(|node| node.header.prev_block_hash)
+            .collect::<HashSet<_>>();
+        let mut tips = candidates
+            .into_iter()
+            .filter(|node| !extended.contains(&node.hash))
+            .collect::<Vec<_>>();
+        tips.sort_by(|a, b| {
+            match choose_chain_by_work(&a.cumulative_work, &a.hash, &b.cumulative_work, &b.hash) {
+                ChainChoice::A => std::cmp::Ordering::Less,
+                ChainChoice::B => std::cmp::Ordering::Greater,
+                ChainChoice::Equal => std::cmp::Ordering::Equal,
             }
-        }
-        if tip == self.best {
-            return None;
-        }
-        let ancestor = self.common_ancestor(committed, tip).ok()?;
-        let path = self.path_from(ancestor, tip).ok()?;
-        Some((ancestor, path))
+        });
+        tips.into_iter().filter_map(move |node| {
+            let ancestor = self.common_ancestor(committed, node.point()).ok()?;
+            let path = self.path_from(ancestor, node.point()).ok()?;
+            Some((ancestor, path))
+        })
     }
 
     /// `roots` and every descendant of them the DAG holds.
@@ -470,8 +503,9 @@ impl HeaderDag {
         if let Some(preferred) = preferred.and_then(terminal) {
             return Some(preferred);
         }
+        // v1.7.4: by rank, never by peer id ([`source_order`]).
         let mut peers = providers.keys().copied().collect::<Vec<_>>();
-        peers.sort_by_key(|peer| peer.to_bytes());
+        peers.sort_by_key(source_order::rank);
         peers.into_iter().find_map(terminal)
     }
 

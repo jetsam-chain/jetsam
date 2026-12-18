@@ -6771,15 +6771,84 @@ fn decode_exact_suffix_bodies(
         .collect()
 }
 
+/// v1.7.4: how long a provider that did not deliver in time stays out of
+/// the object quarantine ([`ObjectQuarantine`]): the hour a quarantine
+/// outlives a restart.
+const UNDELIVERED_OBJECT_QUARANTINE: std::time::Duration =
+    peer_chain_evidence::PEER_CHAIN_EVIDENCE_TTL;
+
+/// The providers whose exact objects this node no longer asks for, and whose
+/// headers it no longer takes (`rejected_suffix_object_peers`). One whose
+/// bytes failed a check (an invalid block, terminal or response) stays out
+/// for the life of the process. v1.7.4: one that was asked for an object and
+/// did not deliver it in time ([`retire_withheld_suffix`]) stays out for
+/// [`UNDELIVERED_OBJECT_QUARANTINE`] only: a node that was merely slow or
+/// loaded is asked again.
+#[derive(Debug, Default)]
+struct ObjectQuarantine {
+    peers: std::collections::HashSet<libp2p::PeerId>,
+    /// The providers out only until then.
+    until: std::collections::HashMap<libp2p::PeerId, Instant>,
+}
+
+impl std::ops::Deref for ObjectQuarantine {
+    type Target = std::collections::HashSet<libp2p::PeerId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.peers
+    }
+}
+
+impl ObjectQuarantine {
+    /// `peer` served bytes that failed a check: out for the life of the
+    /// process. Returns whether it was not out yet.
+    fn invalid(&mut self, peer: libp2p::PeerId) -> bool {
+        self.until.remove(&peer);
+        self.peers.insert(peer)
+    }
+
+    /// `peer` did not deliver in time: out for
+    /// [`UNDELIVERED_OBJECT_QUARANTINE`] from `now`, unless it is out
+    /// already. Returns whether it was not out yet.
+    fn undelivered(&mut self, peer: libp2p::PeerId, now: Instant) -> bool {
+        if !self.peers.insert(peer) {
+            return false;
+        }
+        self.until.insert(peer, now + UNDELIVERED_OBJECT_QUARANTINE);
+        true
+    }
+
+    /// Lift the quarantines that ended by `now`.
+    fn expire(&mut self, now: Instant) {
+        let peers = &mut self.peers;
+        self.until.retain(|peer, until| {
+            let holds = *until > now;
+            if !holds {
+                peers.remove(peer);
+            }
+            holds
+        });
+    }
+}
+
+/// Restored from the last run (H-2): out for the life of this process.
+impl Extend<libp2p::PeerId> for ObjectQuarantine {
+    fn extend<T: IntoIterator<Item = libp2p::PeerId>>(&mut self, peers: T) {
+        for peer in peers {
+            self.invalid(peer);
+        }
+    }
+}
+
 fn quarantine_exact_suffix_sources(
     header_dag: &mut jetsam_node::networking::header_dag::HeaderDag,
-    rejected: &mut std::collections::HashSet<libp2p::PeerId>,
+    rejected: &mut ObjectQuarantine,
     sources: &[libp2p::PeerId],
 ) -> usize {
     let mut newly_rejected = 0usize;
     for source in sources {
         header_dag.remove_inventory_provider(*source);
-        if rejected.insert(*source) {
+        if rejected.invalid(*source) {
             newly_rejected = newly_rejected.saturating_add(1);
         }
     }
@@ -6877,10 +6946,13 @@ fn judge_received_suffix_bodies(
 ///   never re-admitted ([`condemn_invalid_block`]), its source is quarantined
 ///   like any provider of invalid bytes, and the plan goes: mining waits on
 ///   nothing more of that branch.
-/// - `Unusable`: the source is quarantined and the plan goes, its headers
-///   withheld as if nothing had arrived ([`retire_withheld_suffix`]): served
-///   at once, bytes of no block would otherwise end each plan early, one
-///   short pause per identity, without ever withholding the branch.
+/// - `Unusable`: the source is quarantined, and what it served for the plan
+///   is dropped and asked of the plan's other providers
+///   ([`SuffixSync::reject_served_by`]), within the plan's window, which bytes
+///   of no block do not restart: the digest was the source's own choice, so
+///   they prove nothing about the header. Only when no provider is left for
+///   an object still missing does the plan go, its headers withheld as if
+///   nothing had arrived ([`retire_withheld_suffix`]).
 /// - `Delivered`: the window of a plan that holds mining restarts (`clock`).
 ///   A plan on probation keeps the time it was given: it holds nothing, and
 ///   bodies that bring its branch nowhere must not keep it alive.
@@ -6889,9 +6961,10 @@ fn judge_received_suffix_bodies(
 /// ([`HeaderDag::release_withheld`]): it holds mining only from there, for
 /// its application, where its blocks are checked in full. If its target is
 /// then off the selected chain (a heavier one was selected meanwhile), it
-/// goes. A liar, then, can make an honest plan let go of its branch, never
-/// pause mining again for it: only every block of it, delivered, brings it
-/// back, and then nothing a peer serves is waited on any more.
+/// goes. A source serving bytes that do not match the header, then, makes a
+/// plan let go of its branch only when nobody else offers what it served,
+/// and never pauses mining again for it: only every block of it, delivered,
+/// brings it back, and then nothing a peer serves is waited on any more.
 ///
 /// Returns the judgment.
 #[allow(clippy::too_many_arguments)]
@@ -6902,7 +6975,7 @@ fn settle_received_suffix_bodies(
     objects: &[jetsam_p2p::object_protocol::ObjectId],
     base: Option<&jetsam_chain::BlockHeader>,
     header_dag: &mut jetsam_node::networking::header_dag::HeaderDag,
-    rejected: &mut std::collections::HashSet<libp2p::PeerId>,
+    rejected: &mut ObjectQuarantine,
     highest_announced: &mut u64,
     committed: jetsam_node::networking::ChainPoint,
 ) -> ReceivedSuffixBodies {
@@ -6914,7 +6987,7 @@ fn settle_received_suffix_bodies(
         ReceivedSuffixBodies::Unjudged => {}
         ReceivedSuffixBodies::Delivered(_) => {
             if suffix_plan_holds_mining(Some(sync), header_dag) {
-                *clock = Some((sync.plan_id(), now));
+                *clock = Some((sync.plan().target().hash, now));
             }
         }
         ReceivedSuffixBodies::Outdated(block, source) => {
@@ -6923,17 +6996,20 @@ fn settle_received_suffix_bodies(
             quarantine_exact_suffix_sources(header_dag, rejected, &[*source]);
         }
         ReceivedSuffixBodies::Unusable(_, source) => {
-            let headers = sync
-                .plan()
-                .headers()
-                .iter()
-                .map(|header| header.hash)
-                .collect::<Vec<_>>();
-            *active = None;
-            *clock = None;
             quarantine_exact_suffix_sources(header_dag, rejected, &[*source]);
-            header_dag.withhold(headers);
-            *highest_announced = committed.height.max(header_dag.best_tip().height);
+            let sync = active.as_mut().expect("judged on the plan in flight");
+            if !sync.reject_served_by(*source) {
+                let headers = sync
+                    .plan()
+                    .headers()
+                    .iter()
+                    .map(|header| header.hash)
+                    .collect::<Vec<_>>();
+                *active = None;
+                *clock = None;
+                header_dag.withhold(headers);
+                *highest_announced = committed.height.max(header_dag.best_tip().height);
+            }
         }
     }
     if let Some(sync) = active
@@ -6952,9 +7028,11 @@ fn settle_received_suffix_bodies(
     judgment
 }
 
-/// v1.7.4: the active plan, and since when it has waited for a delivered
-/// body ([`ReceivedSuffixBodies::Delivered`]); see [`retire_withheld_suffix`].
-type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, Instant)>;
+/// v1.7.4: the target of the active plan, and since when it has waited for a
+/// delivered body ([`ReceivedSuffixBodies::Delivered`]): the window is the
+/// header's, whatever the number of plans or sources tried for it; see
+/// [`retire_withheld_suffix`].
+type ExactPlanReceiptClock = Option<([u8; 32], Instant)>;
 
 /// v1.7.4: retire the active plan when no body was delivered for
 /// [`EXACT_PLAN_WITHHELD_AFTER`] (checked every heartbeat). A peer announcing
@@ -6963,8 +7041,9 @@ type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, Instant)>;
 /// nothing, it does, but the retired plan leaves the selected header in the
 /// HeaderDAG and the same peer admits it again. Either way mining stayed
 /// paused for good. Here every peer asked for an object still missing is
-/// quarantined (it brings no headers and no objects any more), and the
-/// plan's headers are withheld, with every descendant
+/// quarantined for [`UNDELIVERED_OBJECT_QUARANTINE`] (it brings no headers
+/// and no objects meanwhile), and the plan's headers are withheld, with
+/// every descendant
 /// ([`HeaderDag::withhold`]): another peer relaying them, or their miner
 /// extending them, opens no plan that holds mining again, so the whole pause
 /// is one window whatever the number of identities or blocks. Nothing proved
@@ -6975,29 +7054,34 @@ type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, Instant)>;
 ///
 /// A complete plan that holds mining only waits to be applied, and is left
 /// alone, while its target is on the selected chain. Once headers alone
-/// (heavier, their bodies nowhere) move the selection away, it can never be
+/// (heavier, their bodies nowhere) move the selection away, it cannot be
 /// applied, and kept it would hold mining, and the probes of the selected
-/// tip, for good: it is let go when its window ends like any other. A plan
-/// on probation is let go when its window ends, complete or not: it holds
-/// nothing, so nothing it waits for may keep it in flight. `clock` holds the
-/// plan and since when; a new plan, or a body delivered to a plan that holds
-/// mining, restarts the window. Returns the quarantined sources.
+/// tip, for good. When its window ends its headers are not withheld (its
+/// bodies were delivered): the selected tips nobody offers anything for are
+/// ([`withhold_unsupplied_tips`]). If that selects its target again it is
+/// applied; otherwise it goes, nobody quarantined. A plan on probation is
+/// let go when its window ends, complete or not: it holds nothing, so
+/// nothing it waits for may keep it in flight. `clock` holds the plan's
+/// target and since when: a plan toward another target, or a body delivered
+/// to a plan that holds mining, restarts the window; another plan toward the
+/// same target does not. Returns the quarantined sources.
 fn retire_withheld_suffix(
     active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
     clock: &mut ExactPlanReceiptClock,
     now: Instant,
     header_dag: &mut jetsam_node::networking::header_dag::HeaderDag,
-    rejected: &mut std::collections::HashSet<libp2p::PeerId>,
+    rejected: &mut ObjectQuarantine,
     highest_announced: &mut u64,
     committed: jetsam_node::networking::ChainPoint,
 ) -> Option<Vec<libp2p::PeerId>> {
     let sync = active.as_ref()?;
+    let target = sync.plan().target();
     match *clock {
-        Some((plan, since)) if plan == sync.plan_id() => {
+        Some((held, since)) if held == target.hash => {
             if (sync.is_complete()
                 && suffix_plan_holds_mining(Some(sync), header_dag)
                 && header_dag
-                    .is_ancestor(sync.plan().target(), header_dag.best_tip())
+                    .is_ancestor(target, header_dag.best_tip())
                     .unwrap_or(false))
                 || now.saturating_duration_since(since) < EXACT_PLAN_WITHHELD_AFTER
             {
@@ -7005,22 +7089,38 @@ fn retire_withheld_suffix(
             }
         }
         _ => {
-            *clock = Some((sync.plan_id(), now));
+            *clock = Some((target.hash, now));
             return None;
         }
+    }
+    if sync.is_complete() && suffix_plan_holds_mining(Some(sync), header_dag) {
+        withhold_unsupplied_tips(header_dag, committed);
+        *highest_announced = committed.height.max(header_dag.best_tip().height);
+        if header_dag
+            .is_ancestor(target, header_dag.best_tip())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        *active = None;
+        *clock = None;
+        return Some(Vec::new());
     }
     let withheld = active.take()?;
     *clock = None;
     let withholders = withheld.missing_object_sources();
-    quarantine_exact_suffix_sources(header_dag, rejected, &withholders);
+    for withholder in &withholders {
+        header_dag.remove_inventory_provider(*withholder);
+        rejected.undelivered(*withholder, now);
+    }
     header_dag.withhold(withheld.plan().headers().iter().map(|header| header.hash));
     *highest_announced = committed.height.max(header_dag.best_tip().height);
     Some(withholders)
 }
 
-/// v1.7.4: since when the selected tip has waited with nothing fetched for
-/// it; see [`withhold_unsupplied_selected_tip`].
-type UnsuppliedTipClock = Option<Instant>;
+/// v1.7.4: the selected tip the node waits for with nothing fetched for it,
+/// and since when; see [`withhold_unsupplied_selected_tip`].
+type UnsuppliedTipClock = Option<(jetsam_node::networking::ChainPoint, Instant)>;
 
 /// v1.7.4: withhold the selected tip once it has waited
 /// [`EXACT_PLAN_WITHHELD_AFTER`] with no plan in flight, no body of it
@@ -7038,11 +7138,14 @@ type UnsuppliedTipClock = Option<Instant>;
 /// withheld branch ([`start_withheld_probation`]).
 ///
 /// The clock runs only while nothing else is under way (`idle`: a plan that
-/// holds mining has its own window, a snapshot its own course), and keeps
-/// running while the selected tip changes: a header extending it, or a
-/// sibling replacing it, does not restart the window. A header selected
-/// after the window ended, or after anything else was under way, gets a
-/// window of its own. Returns whether headers were withheld.
+/// holds mining has its own window, a snapshot its own course). It keeps
+/// running while the selected tip stays on the branch it waits for: a header
+/// extending it does not restart the window. Another branch selected (a
+/// sibling replacing it, a heavier branch elsewhere, whose provider may be
+/// about to offer it) gets a window of its own, and is not withheld with
+/// the tip it replaced; so does a header selected after the window ended,
+/// or after anything else was under way. Returns whether headers were
+/// withheld.
 fn withhold_unsupplied_selected_tip(
     clock: &mut UnsuppliedTipClock,
     now: Instant,
@@ -7058,20 +7161,37 @@ fn withhold_unsupplied_selected_tip(
         *clock = None;
         return false;
     };
-    let since = *clock.get_or_insert(now);
+    let (_, since) = *clock.insert(match *clock {
+        Some((waited, since))
+            if header_dag.is_ancestor(waited, tip).unwrap_or(false)
+                || header_dag.is_ancestor(tip, waited).unwrap_or(false) =>
+        {
+            (waited, since)
+        }
+        _ => (tip, now),
+    });
     if now.saturating_duration_since(since) < EXACT_PLAN_WITHHELD_AFTER {
         return false;
     }
     *clock = None;
-    // Each pass withholds the selected tip, so the selection moves: it ends.
-    let mut next = Some(tip);
-    while let Some(tip) = next {
-        header_dag.withhold([tip]);
-        next = selected_tip_within_reach(header_dag, committed)
-            .filter(|tip| !header_dag.has_inventory(tip));
-    }
+    header_dag.withhold([tip.hash]);
+    withhold_unsupplied_tips(header_dag, committed);
     *highest_announced = committed.height.max(header_dag.best_tip().height);
     true
+}
+
+/// v1.7.4: withhold the selected tip while nobody offers anything for it
+/// ([`HeaderDag::has_inventory`]), then the tip selected next, and so on.
+/// Each pass withholds the selected tip, so the selection moves: it ends.
+fn withhold_unsupplied_tips(
+    header_dag: &mut jetsam_node::networking::header_dag::HeaderDag,
+    committed: jetsam_node::networking::ChainPoint,
+) {
+    while let Some(tip) = selected_tip_within_reach(header_dag, committed)
+        .filter(|tip| !header_dag.has_inventory(&tip.hash))
+    {
+        header_dag.withhold([tip.hash]);
+    }
 }
 
 /// v1.7.4: the selected tip, when it is not the committed tip and within
@@ -7081,10 +7201,10 @@ fn withhold_unsupplied_selected_tip(
 fn selected_tip_within_reach(
     header_dag: &jetsam_node::networking::header_dag::HeaderDag,
     committed: jetsam_node::networking::ChainPoint,
-) -> Option<[u8; 32]> {
+) -> Option<jetsam_node::networking::ChainPoint> {
     let (base, headers) = header_dag.selected_path_from(committed).ok()?;
     let tip = headers.last()?;
-    (!suffix_needs_snapshot(committed, base, tip.point(), headers.len())).then_some(tip.hash)
+    (!suffix_needs_snapshot(committed, base, tip.point(), headers.len())).then_some(tip.point())
 }
 
 /// Whether the HeaderDAG path from `base` to `target` (`len` headers) is
@@ -7238,8 +7358,11 @@ fn canonical_sync_is_idle(
 /// costs a probation that ends with its window
 /// ([`retire_withheld_suffix`]), quarantines its sources, and pauses
 /// nothing. Not a branch that would need a snapshot, and not while the
-/// selected chain waits for anything ([`selected_chain_pending`]). Returns
-/// the target.
+/// selected chain waits for anything ([`selected_chain_pending`]). The
+/// withheld tips are tried by decreasing weight
+/// ([`HeaderDag::withheld_paths_from`]): one that cannot be fetched (beyond
+/// exact reach, nobody offering its terminal or one of its bodies) does not
+/// keep a lighter one from being fetched. Returns the target.
 fn start_withheld_probation(
     active: &mut Option<jetsam_node::networking::suffix_sync::SuffixSync>,
     header_dag: &jetsam_node::networking::header_dag::HeaderDag,
@@ -7249,21 +7372,33 @@ fn start_withheld_probation(
     if active.is_some() {
         return None;
     }
-    let (base, headers) = header_dag.withheld_path_from(committed)?;
-    let target = headers.last()?.point();
-    if suffix_needs_snapshot(committed, base, target, headers.len()) {
-        return None;
+    for (base, headers) in header_dag.withheld_paths_from(committed) {
+        let Some(target) = headers.last().map(|header| header.point()) else {
+            continue;
+        };
+        if suffix_needs_snapshot(committed, base, target, headers.len()) {
+            continue;
+        }
+        let Some((preferred, _)) = header_dag.terminal_provider(target, None) else {
+            continue;
+        };
+        let Ok((terminal_peer, offer, inventories)) =
+            source_independent_suffix_offer(header_dag, preferred, committed, base, headers.clone())
+        else {
+            continue;
+        };
+        if admit_exact_suffix_offer(active, terminal_peer, failure_domain(terminal_peer), offer)
+            .is_err()
+        {
+            continue;
+        }
+        let sync = active.as_mut()?;
+        for (provider, inventory) in inventories {
+            let _ = sync.add_inventory(provider, failure_domain(provider), &headers, &inventory);
+        }
+        return Some(target);
     }
-    let (preferred, _) = header_dag.terminal_provider(target, None)?;
-    let (terminal_peer, offer, inventories) =
-        source_independent_suffix_offer(header_dag, preferred, committed, base, headers.clone())
-            .ok()?;
-    admit_exact_suffix_offer(active, terminal_peer, failure_domain(terminal_peer), offer).ok()?;
-    let sync = active.as_mut()?;
-    for (provider, inventory) in inventories {
-        let _ = sync.add_inventory(provider, failure_domain(provider), &headers, &inventory);
-    }
-    Some(target)
+    None
 }
 
 /// Local time admission is checked at the last fixed-width
@@ -8405,7 +8540,7 @@ mod withheld_and_outdated_body_tests {
         dag: HeaderDag,
         active: Option<SuffixSync>,
         clock: ExactPlanReceiptClock,
-        rejected: std::collections::HashSet<PeerId>,
+        rejected: ObjectQuarantine,
         highest_announced: u64,
         /// Since when the selected tip waits with nothing fetched for it
         /// (`withhold_unsupplied_selected_tip`), and how many times one was
@@ -8440,7 +8575,7 @@ mod withheld_and_outdated_body_tests {
                 dag: HeaderDag::new(tip.point(), tip.cumulative_work, 64),
                 active: None,
                 clock: None,
-                rejected: std::collections::HashSet::new(),
+                rejected: ObjectQuarantine::default(),
                 highest_announced: tip.header.height,
                 tip_clock: None,
                 tips_withheld: 0,
@@ -8522,7 +8657,8 @@ mod withheld_and_outdated_body_tests {
             }
         }
 
-        /// The heartbeat, in the main loop's order: the withheld-plan check,
+        /// The heartbeat, in the main loop's order: the object quarantines
+        /// that ended lifted (`ObjectQuarantine::expire`), the withheld-plan check,
         /// the probation step (`step_withheld_probation`), the pause decided
         /// from what is in flight (`unresolved_canonical_work`), stale
         /// confirmations dropped, the unsupplied-tip check
@@ -8533,6 +8669,7 @@ mod withheld_and_outdated_body_tests {
         /// (`HeaderInventoryPlan::Confirmed`).
         fn heartbeat(&mut self, now: Instant) -> Option<Vec<PeerId>> {
             let tip = committed();
+            self.rejected.expire(now);
             let withheld = retire_withheld_suffix(
                 &mut self.active,
                 &mut self.clock,
@@ -8865,6 +9002,8 @@ mod withheld_and_outdated_body_tests {
         /// How long `getBlockTemplate` refused external miners, in all
         /// (`Node::serves_templates`).
         templates_refused: Duration,
+        /// When the tip of a relayed branch was first seen withheld.
+        withheld_at: Option<Duration>,
     }
 
     /// Run `node` from `start` over `span` on the controlled clock: the
@@ -8949,7 +9088,9 @@ mod withheld_and_outdated_body_tests {
                 }
             }
             for (payloads, request) in deliveries {
-                if node.active.is_some() {
+                // A source quarantined meanwhile: the main loop's
+                // `accept_response` refuses what it still answers.
+                if node.active.is_some() && !node.rejected.contains(&request.peer) {
                     node.receive(&request, payloads, start + at);
                 }
             }
@@ -8960,6 +9101,13 @@ mod withheld_and_outdated_body_tests {
             }
             if node.tips_withheld != tips_withheld {
                 result.tip_withheld_at.get_or_insert(at);
+            }
+            if result.withheld_at.is_none()
+                && relays.iter().any(|relay| {
+                    node.dag.is_withheld(&relay.branch.headers.last().expect("a branch has headers").hash)
+                })
+            {
+                result.withheld_at = Some(at);
             }
             if !node.serves_templates() {
                 result.templates_refused += HEARTBEAT;
@@ -8989,7 +9137,10 @@ mod withheld_and_outdated_body_tests {
     /// withholds every body, answering `Busy` or nothing at all. Mining
     /// pauses for exactly `EXACT_PLAN_WITHHELD_AFTER`, the withholder is
     /// quarantined, the branch is withheld (kept, not selected), and over
-    /// six hours mining never pauses again for that branch.
+    /// six hours mining never pauses again for that branch. Its quarantine
+    /// lasts an hour (`UNDELIVERED_OBJECT_QUARANTINE`): back, it is asked on
+    /// probation, which pauses nothing, and let go again, at most once an
+    /// hour.
     #[test]
     fn a_withheld_outdated_branch_pauses_mining_once_and_for_a_bounded_time() {
         const SPAN: Duration = Duration::from_secs(6 * 3_600);
@@ -9016,7 +9167,12 @@ mod withheld_and_outdated_body_tests {
                 (EXACT_PLAN_WITHHELD_AFTER, 1, Some(EXACT_PLAN_WITHHELD_AFTER)),
                 "{report:#?}"
             );
-            assert_eq!(run.withholders, vec![*liar], "{mode:?}");
+            assert!(!run.withholders.is_empty(), "{mode:?}");
+            assert!(run.withholders.iter().all(|peer| peer == liar), "{mode:?}");
+            assert!(
+                run.withholders.len() as u64 <= SPAN.as_secs() / UNDELIVERED_OBJECT_QUARANTINE.as_secs() + 1,
+                "at most once an hour: {mode:?}"
+            );
             assert!(node.rejected.contains(liar), "{mode:?}");
             assert_eq!(node.dag.best_tip(), committed().point(), "{mode:?}");
             assert!(!node.better_tip_unresolved(), "{mode:?}");
@@ -9087,8 +9243,9 @@ mod withheld_and_outdated_body_tests {
 
     /// (2) Bodies are requested all at once and a source answers any request
     /// in full, with bytes of its own choosing (it names their digest). Bytes
-    /// that are no block of the plan end it on arrival, its headers withheld;
-    /// they do not restart its window, one response every 100 s.
+    /// that are no block of the plan, from its only provider, end it on
+    /// arrival, its headers withheld; they do not restart its window, one
+    /// response every 100 s.
     #[test]
     fn bytes_that_are_no_block_of_the_plan_end_it_instead_of_holding_it() {
         let outdated = branch(OUTDATED, 24, 13);
@@ -9352,12 +9509,11 @@ mod withheld_and_outdated_body_tests {
 
     /// (2) Liars name their own digest for one body each of an honest branch
     /// and serve other bytes, at once or just within the transport's
-    /// deadline; a liar is asked first (a lower peer id). They end the plans
-    /// one after the other, each let go with the bytes it served: the branch
-    /// is withheld after the first one, then fetched on probation, pausing
-    /// nothing, until it is delivered whole, released and applied. Mining
-    /// pauses once, for at most the first liar's delay, whatever the number
-    /// of liars.
+    /// deadline; a liar is asked first (a lower rank, `source_order`). Each
+    /// is let go with the bytes it served, which are asked of the honest
+    /// provider within the plan: the branch is delivered whole and applied,
+    /// never withheld. Mining pauses once, for at most the first liar's
+    /// delay, whatever the number of liars.
     #[test]
     fn liars_ending_an_honest_plan_one_after_the_other_pause_mining_once() {
         let depth = jetsam_chain::consensus::params::RETAINED_BLOCK_SERVING_DEPTH as usize;
@@ -9368,7 +9524,7 @@ mod withheld_and_outdated_body_tests {
         for delay in [Duration::ZERO, OBJECT_REQUEST_TIMEOUT - Duration::from_secs(1)] {
             for liars in [1usize, 20] {
                 let mut peers = (0..=liars).map(|_| PeerId::random()).collect::<Vec<_>>();
-                peers.sort_by_key(|peer| peer.to_bytes());
+                peers.sort_by_key(jetsam_node::networking::source_order::rank);
                 let provider = peers.pop().unwrap();
                 let mut relays = vec![Relay {
                     peer: provider,
@@ -9574,15 +9730,16 @@ mod withheld_and_outdated_body_tests {
 
     /// (1) A complete plan holds mining only while its target is on the
     /// selected chain. Headers alone (no body anywhere), heavier, on the
-    /// plan's second block move the selection away: the plan, which can no
-    /// longer be applied, is let go when its window ends, counted from its
-    /// last body, and mining resumes; the headers alone, descendants of its
-    /// branch, are withheld with it, and nobody is quarantined (nothing was
+    /// plan's second block move the selection away: the plan cannot be
+    /// applied meanwhile. When its window ends, counted from its last body,
+    /// its headers are not withheld (its bodies were delivered): the headers
+    /// alone, which nobody supplies, are, the selection comes back to its
+    /// target and it is applied; nobody is quarantined (nothing was
     /// missing). Twice: the headers arrive once the plan is complete and
     /// waits to be applied, then before its last body (the plan completes
     /// with its target already off the selected chain).
     #[test]
-    fn a_complete_plan_whose_target_leaves_the_selected_chain_is_let_go_in_its_window() {
+    fn a_complete_plan_whose_target_leaves_the_selected_chain_is_applied_when_its_window_ends() {
         let honest = branch(TAG, 3, 34);
         let alone = headers_on(&honest.headers[1], 2, 35);
         let start = Instant::now();
@@ -9614,9 +9771,9 @@ mod withheld_and_outdated_body_tests {
             assert_eq!(node.dag.best_tip(), alone[1].point(), "the selection moved away");
             assert!(!node.applicable());
             let mut at = last_body;
-            let let_go_at = loop {
-                if let Some(withholders) = node.heartbeat(start + at) {
-                    assert!(withholders.is_empty(), "nothing was missing: {withholders:?}");
+            let applicable_at = loop {
+                assert_eq!(node.heartbeat(start + at), None, "never let go");
+                if node.applicable() {
                     break Some(at);
                 }
                 if at >= last_body + 3 * EXACT_PLAN_WITHHELD_AFTER {
@@ -9625,33 +9782,31 @@ mod withheld_and_outdated_body_tests {
                 at += HEARTBEAT;
             };
             eprintln!(
-                "headers alone {}: let go at {let_go_at:?} (last body at {last_body:?}), mining: {}",
+                "headers alone {}: applicable at {applicable_at:?} (last body at {last_body:?})",
                 if alone_first { "before the last body" } else { "once complete" },
-                node.mines()
             );
-            assert_eq!(let_go_at, Some(last_body + EXACT_PLAN_WITHHELD_AFTER), "alone first: {alone_first}");
-            assert!(node.active.is_none());
-            assert!(node.mines(), "mining resumes as the plan is let go");
-            assert!(node.dag.is_withheld(&honest.headers[2].hash));
-            assert!(node.dag.is_withheld(&alone[1].hash), "the headers alone are withheld with it");
+            assert_eq!(applicable_at, Some(last_body + EXACT_PLAN_WITHHELD_AFTER), "alone first: {alone_first}");
+            assert!(node.holds_mining(), "held while it is applied");
+            assert_eq!(node.dag.best_tip(), honest.headers[2].point());
+            for header in &honest.headers {
+                assert!(!node.dag.is_withheld(&header.hash), "its bodies were delivered");
+            }
+            assert!(node.dag.is_withheld(&alone[1].hash), "the headers alone nobody supplies are withheld");
             assert!(node.rejected.is_empty());
         }
     }
 
-    /// (2) Only a source asked for an object still missing is quarantined.
-    /// Three sources offer one branch; the first asked (fewest failures,
-    /// then lowest peer id) names bytes of its own for the body and answers
-    /// `Busy` to every request, so the others are never asked for it. When
-    /// the window ends it alone is quarantined; the two honest sources, never
-    /// asked, keep serving, and the withheld branch comes back from them on
-    /// probation. Mining pauses for the window, then while the branch that
-    /// came back is applied.
+    /// (2) Three sources offer one branch; the first asked (fewest failures,
+    /// then lowest rank, `source_order`) names bytes of its own for the body
+    /// and answers `Busy` to every request. Busy, it is not waited on: the
+    /// body is asked of the two others meanwhile, and the branch applied at
+    /// once. Nothing was withheld: nobody is quarantined.
     #[test]
-    fn only_the_source_asked_for_a_missing_body_is_quarantined() {
+    fn a_busy_source_asked_first_is_not_waited_on_and_nobody_is_quarantined() {
         let honest = branch(TAG, 1, 36);
         let other = branch(TAG, 1, 37);
         let mut peers = (0..3).map(|_| PeerId::random()).collect::<Vec<_>>();
-        peers.sort_by_key(|peer| peer.to_bytes());
+        peers.sort_by_key(jetsam_node::networking::source_order::rank);
         let relays = [
             Relay {
                 peer: peers[0],
@@ -9674,13 +9829,16 @@ mod withheld_and_outdated_body_tests {
         ];
         let mut node = Node::new();
         let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
-        eprintln!("three sources, one asked and withholding: {run:?}");
-        assert_eq!(run.withholders, vec![peers[0]], "only the source asked: {run:?}");
-        assert!(!node.rejected.contains(&peers[1]) && !node.rejected.contains(&peers[2]));
-        assert!(run.applied_at.is_some(), "the branch comes back from the sources never asked: {run:?}");
+        eprintln!("three sources, the one asked first busy with bytes of its own: {run:?}");
+        assert!(run.withholders.is_empty(), "{run:?}");
+        assert!(peers.iter().all(|peer| !node.rejected.contains(peer)), "busy is no fault");
+        assert!(run.applied_at.is_some(), "{run:?}");
+        assert_eq!(run.withheld_at, None, "{run:?}");
         assert_eq!(node.dag.best_tip(), honest.headers[0].point());
-        assert!(run.pauses <= 2, "{run:?}");
-        assert!(run.paused <= EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT, "{run:?}");
+        assert_eq!(run.pauses, 1, "{run:?}");
+        // A busy source is asked again at most 4 s later
+        // (`SOURCE_BUSY_BACKOFF_MAX_MS`): the others are asked meanwhile.
+        assert!(run.paused <= Duration::from_secs(4) + HEARTBEAT, "{run:?}");
     }
 
     /// The longest a header nobody supplies may pause mining: the tip's last
@@ -9747,33 +9905,30 @@ mod withheld_and_outdated_body_tests {
     }
 
     /// (ii) A sibling heard later that takes the selection (it wins the tie
-    /// of work) does not restart the window, and when it ends every tip
-    /// nobody supplies goes at once, the one it replaced too. A third,
-    /// heard right after they are withheld, gets a window of its own.
+    /// of work) is another branch, whose provider may be about to offer it:
+    /// it gets a window of its own, and the one it replaced is not withheld
+    /// before. When that window ends every tip nobody supplies goes at once,
+    /// the one it replaced too.
     #[test]
-    fn a_sibling_alone_does_not_restart_the_window() {
+    fn a_sibling_alone_gets_a_window_of_its_own() {
         let mut siblings = [branch_on(&committed(), 1, 52), branch_on(&committed(), 1, 53)];
         // Heard second, the lower hash takes the selection.
         siblings.sort_by_key(|sibling| std::cmp::Reverse(sibling.headers[0].hash));
-        let third = branch_on(&committed(), 1, 62);
-        // Heard at the very next heartbeat.
-        let third_at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
+        let sibling_at = Duration::from_secs(60);
         let relays = [
             Relay::new(&siblings[0], Duration::ZERO, Withholding::HeadersOnly),
-            Relay::new(&siblings[1], Duration::from_secs(60), Withholding::HeadersOnly),
-            Relay::new(&third, third_at, Withholding::HeadersOnly),
+            Relay::new(&siblings[1], sibling_at, Withholding::HeadersOnly),
         ];
         let mut node = Node::new();
         let run = run(&mut node, &relays, 6 * EXACT_PLAN_WITHHELD_AFTER);
-        eprintln!("a sibling alone heard a minute later, a third after the window: {run:?}");
-        assert_eq!(run.tip_withheld_at, Some(EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
-        assert_eq!(node.tips_withheld, 2, "the siblings at once, the third later: {run:?}");
-        assert_eq!(run.pauses, 2, "{run:?}");
-        assert!(run.paused <= 2 * (ALONE_PAUSE + HEARTBEAT), "{run:?}");
+        eprintln!("a sibling alone heard a minute later: {run:?}");
+        assert_eq!(run.tip_withheld_at, Some(sibling_at + EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
+        assert_eq!(node.tips_withheld, 1, "the siblings at once: {run:?}");
+        assert_eq!(run.pauses, 1, "{run:?}");
+        assert!(run.paused <= sibling_at + ALONE_PAUSE + HEARTBEAT, "{run:?}");
         for sibling in &siblings {
             assert!(node.dag.is_withheld(&sibling.headers[0].hash));
         }
-        assert!(node.dag.is_withheld(&third.headers[0].hash));
         assert!(node.mines());
     }
 
@@ -9877,7 +10032,8 @@ mod withheld_and_outdated_body_tests {
     /// (v) The header offered WITH its objects (exact inventory), which its
     /// source then holds back: `Busy`, silent, or delivering the body after
     /// 30 s but never the terminal. Its plan pauses mining for one window
-    /// (from the body it delivered), the source is quarantined, the header
+    /// (from the body it delivered), the source is quarantined (an hour at a
+    /// time, let go again on probation each time it is back), the header
     /// withheld, and over six hours mining never pauses again.
     #[test]
     fn a_header_offered_with_its_objects_then_held_back_pauses_mining_once() {
@@ -9902,7 +10058,12 @@ mod withheld_and_outdated_body_tests {
             };
             assert!(let_go >= earliest && let_go <= latest, "{mode:?}: {run:?}");
             assert_eq!((run.resumed_at, run.paused, run.pauses), (Some(let_go), let_go, 1), "{mode:?}: {run:?}");
-            assert_eq!(run.withholders, vec![relay.peer], "{mode:?}");
+            assert!(!run.withholders.is_empty(), "{mode:?}");
+            assert!(run.withholders.iter().all(|peer| *peer == relay.peer), "{mode:?}");
+            assert!(
+                run.withholders.len() as u64 <= SPAN.as_secs() / UNDELIVERED_OBJECT_QUARANTINE.as_secs() + 1,
+                "at most once an hour: {mode:?}"
+            );
             assert!(node.dag.is_withheld(&one.headers[0].hash), "{mode:?}");
             assert_eq!(node.highest_announced, r() - 1, "{mode:?}");
             assert!(node.mines(), "{mode:?}");
@@ -9990,6 +10151,252 @@ mod withheld_and_outdated_body_tests {
         assert_eq!(run.tip_withheld_at, Some(plan_let_go + EXACT_PLAN_WITHHELD_AFTER), "{run:?}");
         assert!(node.dag.is_withheld(&alone.headers[0].hash));
         assert!(node.mines());
+    }
+
+    /// F-01 (i). One source announces a block naming a digest of its own for
+    /// its body, and serves those bytes, which are not the block; two
+    /// providers serve the block. The source is quarantined and the block is
+    /// asked of the two others: it is applied, never withheld, and mining
+    /// pauses for less than a window.
+    #[test]
+    fn a_source_whose_bytes_are_not_the_block_is_let_go_and_the_block_comes_from_the_others() {
+        let honest = branch(TAG, 1, 70);
+        let other = branch(TAG, 1, 71);
+        let relays = [
+            // Alone when the plan starts, so asked first; it answers 2 s
+            // later, once the two providers have offered the block too.
+            Relay::new(
+                &honest.with_served(0, other.served[0].clone()),
+                Duration::ZERO,
+                Withholding::Answers(Duration::from_secs(2)),
+            ),
+            Relay::new(&honest, Duration::from_secs(1), Withholding::Answers(Duration::ZERO)),
+            Relay::new(&honest, Duration::from_secs(1), Withholding::Answers(Duration::ZERO)),
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("bytes that are not the block, then two providers of it: {run:?}");
+        assert!(run.applied_at.is_some(), "{run:?}");
+        assert_eq!(run.withheld_at, None, "the block is never withheld: {run:?}");
+        assert_eq!(node.dag.best_tip(), honest.headers[0].point());
+        assert!(node.rejected.contains(&relays[0].peer));
+        assert!(!node.rejected.contains(&relays[1].peer) && !node.rejected.contains(&relays[2].peer));
+        assert!(run.paused <= EXACT_PLAN_WITHHELD_AFTER, "{run:?}");
+    }
+
+    /// F-01 (ii). The same source answers `Busy` to every request instead.
+    /// The selection of its digest gives way while it cannot be asked, and
+    /// the block comes from the two providers: applied, never withheld.
+    /// `Busy` is no fault (nothing it served failed a check): that source is
+    /// not quarantined.
+    #[test]
+    fn a_busy_source_naming_its_own_digest_does_not_keep_the_others_from_being_asked() {
+        let honest = branch(TAG, 1, 72);
+        let other = branch(TAG, 1, 73);
+        let relays = [
+            Relay::new(&honest.with_served(0, other.served[0].clone()), Duration::ZERO, Withholding::Busy),
+            Relay::new(&honest, Duration::from_secs(1), Withholding::Answers(Duration::ZERO)),
+            Relay::new(&honest, Duration::from_secs(1), Withholding::Answers(Duration::ZERO)),
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("a busy source naming its own digest, then two providers: {run:?}");
+        assert!(run.applied_at.is_some(), "{run:?}");
+        assert_eq!(run.withheld_at, None, "the block is never withheld: {run:?}");
+        assert_eq!(node.dag.best_tip(), honest.headers[0].point());
+        assert!(!node.rejected.contains(&relays[1].peer) && !node.rejected.contains(&relays[2].peer));
+        assert!(!node.rejected.contains(&relays[0].peer), "Busy is no fault: {run:?}");
+        assert!(run.paused <= EXACT_PLAN_WITHHELD_AFTER, "{run:?}");
+    }
+
+    /// F-01 (iii). On probation, the provider asked first is not the one with
+    /// the lowest peer id: the order follows a key drawn once per process
+    /// (here pinned, one per simulated process), so a provider that never
+    /// serves does not come first on every node, and the same key gives the
+    /// same order.
+    #[test]
+    fn the_provider_asked_first_on_probation_follows_the_process_key_not_the_peer_id() {
+        use jetsam_node::networking::source_order;
+        let withheld = branch(TAG, 1, 74);
+        let mut providers = (0..3).map(|_| PeerId::random()).collect::<Vec<_>>();
+        providers.sort_by_key(|peer| peer.to_bytes());
+        let asked_first = |key: [u8; 32]| {
+            source_order::set_key_for_this_thread(Some(key));
+            let mut node = Node::new();
+            withhold_through(&mut node, &withheld);
+            for provider in &providers {
+                node.announce(*provider, &withheld);
+            }
+            assert_eq!(node.step(), ProbationStep::Started(withheld.headers[0].point()));
+            let first = requests_for(&mut node, 0)
+                .into_iter()
+                .find(|request| carries_body_at(request, r()))
+                .expect("the body is asked")
+                .peer;
+            source_order::set_key_for_this_thread(None);
+            first
+        };
+        let asked = (0..16u8).map(|seed| asked_first([seed; 32])).collect::<Vec<_>>();
+        eprintln!("asked first, 16 keys: {asked:?} (lowest peer id {})", providers[0]);
+        assert!(asked.iter().any(|peer| *peer != providers[0]), "the lowest peer id every time: {asked:?}");
+        assert!(asked.iter().any(|peer| *peer != asked[0]), "one provider for every key: {asked:?}");
+        assert_eq!(asked_first([0; 32]), asked[0], "the same key, the same order");
+    }
+
+    /// F-01 (iv). Five sources each name a digest of their own for the
+    /// block's body and serve bytes that are not the block; one provider
+    /// serves it. Whether they answer at once or just within the transport's
+    /// deadline, mining pauses for that block at most one window in all (the
+    /// hold is counted per header, not per plan or source; the heartbeat at
+    /// which the delivered block is applied is the run's last), and the
+    /// block is applied; answered at once, it is never withheld.
+    #[test]
+    fn five_sources_each_naming_its_own_digest_pause_mining_at_most_one_window_for_the_block() {
+        let honest = branch(TAG, 1, 75);
+        for delay in [Duration::ZERO, OBJECT_REQUEST_TIMEOUT - Duration::from_secs(1)] {
+            let mut relays = (0..5u128)
+                .map(|k| {
+                    Relay::new(
+                        &honest.with_served(0, branch(TAG, 1, 76 + k).served[0].clone()),
+                        Duration::ZERO,
+                        Withholding::Answers(delay),
+                    )
+                })
+                .collect::<Vec<_>>();
+            relays.push(Relay::new(&honest, Duration::from_secs(1), Withholding::Answers(Duration::ZERO)));
+            let mut node = Node::new();
+            let run = run(&mut node, &relays, 12 * EXACT_PLAN_WITHHELD_AFTER);
+            let let_go = relays[..5].iter().filter(|relay| node.rejected.contains(&relay.peer)).count();
+            eprintln!("five sources answering after {delay:?}, one provider: {run:?}, {let_go} let go");
+            assert!(run.applied_at.is_some(), "after {delay:?}: {run:?}");
+            assert_eq!(node.dag.best_tip(), honest.headers[0].point());
+            assert!(!node.rejected.contains(&relays[5].peer));
+            assert!(run.paused <= EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT, "after {delay:?}: {run:?}");
+            if delay == Duration::ZERO {
+                assert_eq!(run.withheld_at, None, "answered at once, never withheld: {run:?}");
+            }
+        }
+    }
+
+    /// F-07. A provider quarantined because it did not deliver in time is
+    /// asked again after an hour: a node that was only slow or loaded comes
+    /// back. One that served bytes that are not the block stays out for the
+    /// life of the process.
+    #[test]
+    fn a_provider_that_did_not_deliver_comes_back_after_an_hour_one_that_served_another_block_does_not() {
+        const HOUR: Duration = Duration::from_secs(3_600);
+        let start = Instant::now();
+        let slow_branch = branch(TAG, 1, 81);
+        let mut node = Node::new();
+        let slow = withhold_through(&mut node, &slow_branch);
+        // Another branch, its body served as bytes of another block.
+        let served = branch(TAG, 1, 82).with_served(0, branch(TAG, 1, 83).served[0].clone());
+        let invalid = PeerId::random();
+        node.announce(invalid, &served);
+        let at = EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT;
+        let request = requests_for(&mut node, at.as_millis() as u64)
+            .into_iter()
+            .find(|request| carries_body_at(request, r()))
+            .expect("its body is asked");
+        assert!(matches!(
+            node.receive(&request, served.answer_all(&request), start + at),
+            ReceivedSuffixBodies::Unusable(..)
+        ));
+        assert!(node.rejected.contains(&slow) && node.rejected.contains(&invalid));
+
+        node.heartbeat(start + HOUR);
+        assert!(node.rejected.contains(&slow), "out for an hour");
+        node.heartbeat(start + HOUR + EXACT_PLAN_WITHHELD_AFTER + 2 * HEARTBEAT);
+        assert!(!node.rejected.contains(&slow), "back after its hour");
+        assert!(node.rejected.contains(&invalid), "out for the life of the process");
+        node.announce(slow, &slow_branch);
+        assert!(
+            node.dag.inventory_providers(&slow_branch.headers).contains(&slow),
+            "its objects are offered again"
+        );
+    }
+
+    /// F-08.2. Probation walks the withheld tips by decreasing weight: the
+    /// heaviest, headers alone nobody offers a terminal for, does not keep a
+    /// lighter withheld branch that a provider offers from being fetched.
+    #[test]
+    fn probation_tries_the_next_withheld_tip_when_the_heaviest_has_no_terminal_provider() {
+        let lighter = branch(TAG, 2, 84);
+        let heavier = branch_on(&committed(), 3, 85);
+        let mut node = Node::new();
+        let start = Instant::now();
+        withhold_through(&mut node, &lighter);
+        // Headers alone, heavier: withheld when their window ends.
+        node.hear(&heavier.headers);
+        let mut at = EXACT_PLAN_WITHHELD_AFTER;
+        while !node.dag.is_withheld(&heavier.headers[2].hash) {
+            assert!(at <= 3 * EXACT_PLAN_WITHHELD_AFTER, "the headers alone are withheld");
+            node.heartbeat(start + at);
+            at += HEARTBEAT;
+        }
+        node.announce(PeerId::random(), &lighter);
+        assert_eq!(node.step(), ProbationStep::Started(lighter.headers[1].point()));
+        assert!(node.dag.is_withheld(&heavier.headers[2].hash));
+    }
+
+    /// F-08.3. A header alone is selected; late in its window a heavier
+    /// branch is heard, its headers alone at first, its offer 10 s later.
+    /// The window restarts with the tip the node now waits for: that branch
+    /// is not withheld with the header alone when the first window ends, and
+    /// it is applied as soon as it is offered.
+    #[test]
+    fn a_tip_selected_late_in_the_window_gets_a_window_of_its_own() {
+        let alone = branch_on(&committed(), 1, 86);
+        let honest = branch(TAG, 2, 87);
+        let (heard_at, offered_at) = (Duration::from_secs(100), Duration::from_secs(110));
+        let relays = [
+            Relay::new(&alone, Duration::ZERO, Withholding::HeadersOnly),
+            Relay::new(&honest, heard_at, Withholding::HeadersOnly),
+            Relay::new(&honest, offered_at, Withholding::Answers(Duration::ZERO)),
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("a header alone, a heavier branch heard at {heard_at:?}, offered at {offered_at:?}: {run:?}");
+        assert_eq!(run.tip_withheld_at, None, "nothing withheld when the first window ends: {run:?}");
+        assert_eq!(run.withheld_at, None, "{run:?}");
+        let applied_at = run.applied_at.expect("the heavier branch is applied");
+        assert!(applied_at >= offered_at && applied_at <= offered_at + 2 * HEARTBEAT, "{run:?}");
+        assert_eq!(node.dag.best_tip(), honest.headers[1].point());
+    }
+
+    /// F-08.4. A complete plan, waiting to be applied, whose target leaves the
+    /// selected chain for headers alone (no body anywhere) on its second
+    /// block: its bodies were delivered, so its headers are not withheld.
+    /// When its window ends the headers alone are, the plan's target is
+    /// selected again and the plan is applied; nobody is quarantined.
+    #[test]
+    fn a_complete_plan_whose_target_leaves_the_selected_chain_is_applied_once_the_headers_alone_are_withheld() {
+        let honest = branch(TAG, 3, 88);
+        let alone = headers_on(&honest.headers[1], 2, 89);
+        let start = Instant::now();
+        let mut node = Node::new();
+        node.announce(PeerId::random(), &honest);
+        assert_eq!(node.heartbeat(start), None);
+        for request in requests_for(&mut node, 0) {
+            node.receive(&request, honest.answer_all(&request), start);
+        }
+        assert!(node.applicable(), "complete, waiting to be applied");
+        node.hear(&alone);
+        assert_eq!(node.dag.best_tip(), alone[1].point(), "the selection moved away");
+        let mut at = Duration::ZERO;
+        while at <= 3 * EXACT_PLAN_WITHHELD_AFTER && !node.applicable() {
+            node.heartbeat(start + at);
+            at += HEARTBEAT;
+        }
+        eprintln!("a complete plan left by the selection: applicable again at {at:?}");
+        for header in &honest.headers {
+            assert!(!node.dag.is_withheld(&header.hash), "its bodies were delivered: {}", header.header.height);
+        }
+        assert!(node.applicable(), "its target is selected again");
+        assert!(at <= EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT, "within its window: {at:?}");
+        assert_eq!(node.dag.best_tip(), honest.headers[2].point());
+        assert!(node.dag.is_withheld(&alone[1].hash), "the headers alone are withheld");
+        assert!(node.rejected.is_empty());
     }
 }
 
@@ -10752,7 +11159,7 @@ mod tests {
             jetsam_node::networking::suffix_sync::SuffixSyncError::MissingBodySource
         );
 
-        let mut rejected = std::collections::HashSet::new();
+        let mut rejected = super::ObjectQuarantine::default();
         assert_eq!(
             quarantine_exact_suffix_sources(&mut dag, &mut rejected, &[tip_peer]),
             1
@@ -15085,9 +15492,10 @@ async fn handle_p2p_events(
     // Exact object bytes are content-addressed, but content identity alone
     // does not prove transaction/state semantics or a recursive terminal.
     // Once a provider supplies bytes that fail those checks, keep its headers
-    // but never use its object inventory again during this process.
-    let mut rejected_suffix_object_peers: std::collections::HashSet<libp2p::PeerId> =
-        std::collections::HashSet::new();
+    // but never use its object inventory again during this process. v1.7.4:
+    // one that only did not deliver in time is out for an hour
+    // (`ObjectQuarantine`).
+    let mut rejected_suffix_object_peers = ObjectQuarantine::default();
     // A peer whose authenticated header view has no common ancestor in our
     // complete non-final window, or that served a header refused by a rule
     // only a fork explains (its target, its proof-of-work, a pinned id),
@@ -17224,6 +17632,18 @@ async fn handle_p2p_events(
                                     continue;
                                 }
                                 ReceivedSuffixBodies::Unusable(block, source) => {
+                                    if let Some(sync) = active_suffix_sync.as_mut() {
+                                        tracing::warn!(
+                                            peer = %source,
+                                            height = block.height,
+                                            hash = %hex::encode(&block.hash[..8]),
+                                            "exact suffix body is not the block its header \
+                                             promises: its source is quarantined and what it \
+                                             served is asked of the plan's other providers"
+                                        );
+                                        dispatch_exact_suffix_requests(sync, &p2p_cmd);
+                                        continue;
+                                    }
                                     suffix_plan_last_progress = None;
                                     suffix_provider_discovery_rounds = 0;
                                     suffix_inventory_probe_peers.clear();
@@ -17234,8 +17654,9 @@ async fn handle_p2p_events(
                                         hash = %hex::encode(&block.hash[..8]),
                                         best_height = header_dag.best_tip().height,
                                         "exact suffix body is not the block its header promises: \
-                                         its source is quarantined and the plan's headers withheld \
-                                         until their blocks are delivered"
+                                         its source is quarantined and, no other provider offering \
+                                         it, the plan's headers withheld until their blocks are \
+                                         delivered"
                                     );
                                     continue;
                                 }
@@ -21791,6 +22212,9 @@ async fn handle_p2p_events(
         // Heartbeat: re-evaluate manifest timeout without waiting for a new P2P event.
         _ = heartbeat.tick() => {
             let now = Instant::now();
+            // v1.7.4: a provider that did not deliver in time is asked again
+            // after its hour (`ObjectQuarantine`).
+            rejected_suffix_object_peers.expire(now);
             // H-2: the object quarantine is saved with the verdicts (its TTL from the first time it is noted)
             peer_chain_evidence.note_object_quarantine(rejected_suffix_object_peers.iter(), now);
             if peer_chain_evidence.take_changed() {
@@ -21992,10 +22416,10 @@ async fn handle_p2p_events(
                     withholders = withholders.len(),
                     waited_s = EXACT_PLAN_WITHHELD_AFTER.as_secs(),
                     best_height = header_dag.best_tip().height,
-                    "exact suffix let go: its blocks were not delivered in time, or its target \
-                     left the selected chain; the sources asked for what is missing are \
-                     quarantined and its headers withheld, with every descendant, until its \
-                     blocks are delivered"
+                    "exact suffix let go: its blocks were not delivered in time (the sources \
+                     asked for what is missing are quarantined for an hour and its headers \
+                     withheld, with every descendant, until its blocks are delivered), or, \
+                     delivered whole, its target left the selected chain"
                 );
             }
             // v1.7.4: a plan on probation gives way while the selected chain
@@ -24166,7 +24590,7 @@ fn branch_without_v1_7_manifest(
 fn refuse_manifest_branch<H>(
     header_dag: &mut jetsam_node::networking::header_dag::HeaderDag,
     evidence: &mut peer_chain_evidence::PeerChainEvidence<H>,
-    rejected: &mut std::collections::HashSet<libp2p::PeerId>,
+    rejected: &mut ObjectQuarantine,
     sender: libp2p::PeerId,
     manifest: &jetsam_p2p::protocol::GetStateManifestResponse,
     v1_7_height: u64,
@@ -25402,7 +25826,7 @@ mod refused_branch_body_tests {
         assert_eq!(manifest.tip_height, J + 6);
         let now = Instant::now();
         let mut evidence = PeerChainEvidence::<()>::default();
-        let mut rejected = std::collections::HashSet::new();
+        let mut rejected = ObjectQuarantine::default();
 
         assert_eq!(
             refuse_manifest_branch(&mut dag, &mut evidence, &mut rejected, o, &manifest, J, ours[0].point(), now),
@@ -25426,7 +25850,7 @@ mod refused_branch_body_tests {
         assert!(!evidence.is_divergent(&honest, now));
         assert!(dag.has_inventory(&ours[0].hash), "our providers are kept");
         assert_eq!(
-            rejected,
+            *rejected,
             std::collections::HashSet::from([o]),
             "its sender alone brings no headers any more"
         );
@@ -25440,7 +25864,7 @@ mod refused_branch_body_tests {
     fn a_branch_without_v1_7_leaves_from_its_first_block_off_our_chain_at_or_above_j() {
         let [o] = peers::<1>();
         let now = Instant::now();
-        let mut rejected = std::collections::HashSet::new();
+        let mut rejected = ObjectQuarantine::default();
 
         let base = header_95();
         let finalized = ChainPoint::new(J - 1, block_id(&base));
@@ -25490,7 +25914,7 @@ mod refused_branch_body_tests {
         }
         assert!(theirs[3..].iter().all(|header| dag.get(&header.hash).is_none()));
         assert_eq!(evidence.divergence_height(&o, now), Some(J));
-        assert_eq!(rejected, std::collections::HashSet::from([o]));
+        assert_eq!(*rejected, std::collections::HashSet::from([o]));
     }
 
     /// A boundary the HeaderDAG does not hold (a node without validated
@@ -25506,7 +25930,7 @@ mod refused_branch_body_tests {
         let [stranger, stripper] = peers::<2>();
         let now = Instant::now();
         let mut evidence = PeerChainEvidence::<()>::default();
-        let mut rejected = std::collections::HashSet::new();
+        let mut rejected = ObjectQuarantine::default();
         let unknown = manifest_of(ChainPoint::new(J + 12, [9; 32]), Vec::new());
         assert_eq!(
             refuse_manifest_branch(&mut dag, &mut evidence, &mut rejected, stranger, &unknown, J, ours[7].point(), now),
@@ -25530,7 +25954,7 @@ mod refused_branch_body_tests {
         assert_eq!(dag.len(), 8, "nothing forgotten");
         assert_eq!(evidence.divergence_height(&stranger, now), Some(J + 12));
         assert_eq!(evidence.divergence_height(&stripper, now), Some(J + 6));
-        assert_eq!(rejected, std::collections::HashSet::from([stranger, stripper]));
+        assert_eq!(*rejected, std::collections::HashSet::from([stranger, stripper]));
     }
 }
 
