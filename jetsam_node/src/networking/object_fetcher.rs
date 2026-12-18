@@ -750,15 +750,6 @@ impl ObjectFetcher {
         self.jobs.get(&claim).map(|job| job.state)
     }
 
-    /// Every peer that offered `claim` during this plan, those since dropped
-    /// for failing, answering unavailable or disconnecting included.
-    pub fn seen_sources(&self, claim: ObjectClaimId) -> impl Iterator<Item = PeerId> + '_ {
-        self.jobs
-            .get(&claim)
-            .into_iter()
-            .flat_map(|job| job.seen_sources.iter().copied())
-    }
-
     pub fn partial_bytes(&self, claim: ObjectClaimId) -> Option<u32> {
         self.jobs.get(&claim).map(|job| job.partial_bytes)
     }

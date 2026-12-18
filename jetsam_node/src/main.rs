@@ -6961,15 +6961,23 @@ type ExactPlanReceiptClock = Option<(jetsam_node::networking::PlanId, Instant)>;
 /// bodies: answering `Busy`, its plan never becomes extinct; answering
 /// nothing, it does, but the retired plan leaves the selected header in the
 /// HeaderDAG and the same peer admits it again. Either way mining stayed
-/// paused for good. Here every peer that offered an object still missing is
+/// paused for good. Here every peer asked for an object still missing is
 /// quarantined (it brings no headers and no objects any more), and the
 /// plan's headers are withheld, with every descendant
 /// ([`HeaderDag::withhold`]): another peer relaying them, or their miner
 /// extending them, opens no plan that holds mining again, so the whole pause
 /// is one window whatever the number of identities or blocks. Nothing proved
-/// them invalid: their blocks, delivered, bring them back. A complete plan
-/// that holds mining only waits to be applied and is left alone. A plan on
-/// probation is let go when its window ends, complete or not: it holds
+/// them invalid: their blocks, delivered, bring them back. A peer that only
+/// offered an object, never asked for it, withheld nothing and is kept: at
+/// a hardfork, quarantining up-to-date peers nobody asked would split the
+/// network that updated.
+///
+/// A complete plan that holds mining only waits to be applied, and is left
+/// alone, while its target is on the selected chain. Once headers alone
+/// (heavier, their bodies nowhere) move the selection away, it can never be
+/// applied, and kept it would hold mining, and the probes of the selected
+/// tip, for good: it is let go when its window ends like any other. A plan
+/// on probation is let go when its window ends, complete or not: it holds
 /// nothing, so nothing it waits for may keep it in flight. `clock` holds the
 /// plan and since when; a new plan, or a body delivered to a plan that holds
 /// mining, restarts the window. Returns the quarantined sources.
@@ -6985,7 +6993,11 @@ fn retire_withheld_suffix(
     let sync = active.as_ref()?;
     match *clock {
         Some((plan, since)) if plan == sync.plan_id() => {
-            if (sync.is_complete() && suffix_plan_holds_mining(Some(sync), header_dag))
+            if (sync.is_complete()
+                && suffix_plan_holds_mining(Some(sync), header_dag)
+                && header_dag
+                    .is_ancestor(sync.plan().target(), header_dag.best_tip())
+                    .unwrap_or(false))
                 || now.saturating_duration_since(since) < EXACT_PLAN_WITHHELD_AFTER
             {
                 return None;
@@ -8168,6 +8180,24 @@ mod withheld_and_outdated_body_tests {
         )
     }
 
+    /// `len` headers on `parent` whose bodies nobody has: blocks built, never
+    /// served.
+    fn headers_on(parent: &ValidatedHeader, len: usize, salt: u128) -> Vec<ValidatedHeader> {
+        let mut block_parent = parent.header;
+        let mut work = parent.cumulative_work;
+        (0..len)
+            .map(|_| {
+                let block = block_on(&block_parent, TAG, false, block_parent.active_slot_count, salt);
+                block_parent = block.header;
+                work = jetsam_chain::add_work(
+                    &work,
+                    &jetsam_chain::block_work(&block.header.difficulty_target),
+                );
+                ValidatedHeader::new_after_consensus_checks(block.header, work)
+            })
+            .collect()
+    }
+
     /// Two paying blocks: the first on the full committed state, its own
     /// state empty; the second full again. Each one's fees read right only
     /// against its own parent.
@@ -8383,6 +8413,19 @@ mod withheld_and_outdated_body_tests {
                 self.quorum.set_sync_state(true, true);
             }
             updates
+        }
+
+        /// Headers alone, no inventory (no body anywhere), as the main loop
+        /// takes a validated header from gossip: into the HeaderDAG, its
+        /// height counting unless it is dismissed
+        /// (`record_authenticated_height`); no offer, so no plan.
+        fn hear(&mut self, headers: &[ValidatedHeader]) {
+            for header in headers {
+                self.dag.insert(*header).unwrap();
+                if !header_is_dismissed(&self.dag, &header.hash, &header.header.prev_block_hash) {
+                    self.highest_announced = self.highest_announced.max(header.header.height);
+                }
+            }
         }
 
         /// The heartbeat, in the main loop's order: the withheld-plan check,
@@ -9401,6 +9444,117 @@ mod withheld_and_outdated_body_tests {
             at += HEARTBEAT;
         }
         assert!(node.dag.is_withheld(&heavier.headers[2].hash));
+    }
+
+    /// (1) A complete plan holds mining only while its target is on the
+    /// selected chain. Headers alone (no body anywhere), heavier, on the
+    /// plan's second block move the selection away: the plan, which can no
+    /// longer be applied, is let go when its window ends, counted from its
+    /// last body, and mining resumes; the headers alone, descendants of its
+    /// branch, are withheld with it, and nobody is quarantined (nothing was
+    /// missing). Twice: the headers arrive once the plan is complete and
+    /// waits to be applied, then before its last body (the plan completes
+    /// with its target already off the selected chain).
+    #[test]
+    fn a_complete_plan_whose_target_leaves_the_selected_chain_is_let_go_in_its_window() {
+        let honest = branch(TAG, 3, 34);
+        let alone = headers_on(&honest.headers[1], 2, 35);
+        let start = Instant::now();
+        for alone_first in [false, true] {
+            let provider = PeerId::random();
+            let mut node = Node::new();
+            node.announce(provider, &honest);
+            assert_eq!(node.heartbeat(start), None);
+            let (bodies, terminals): (Vec<_>, Vec<_>) =
+                requests_for(&mut node, 0).into_iter().partition(|request| {
+                    request.objects.iter().any(|object| matches!(object, ObjectId::BlockBody(_)))
+                });
+            for request in &terminals {
+                node.receive(request, honest.answer_all(request), start);
+            }
+            let last_body = HEARTBEAT;
+            if alone_first {
+                node.hear(&alone);
+            }
+            for request in &bodies {
+                node.receive(request, honest.answer_all(request), start + last_body);
+            }
+            assert!(node.active.as_ref().is_some_and(SuffixSync::is_complete));
+            assert!(node.holds_mining());
+            if !alone_first {
+                assert!(node.applicable(), "complete, waiting to be applied");
+                node.hear(&alone);
+            }
+            assert_eq!(node.dag.best_tip(), alone[1].point(), "the selection moved away");
+            assert!(!node.applicable());
+            let mut at = last_body;
+            let let_go_at = loop {
+                if let Some(withholders) = node.heartbeat(start + at) {
+                    assert!(withholders.is_empty(), "nothing was missing: {withholders:?}");
+                    break Some(at);
+                }
+                if at >= last_body + 3 * EXACT_PLAN_WITHHELD_AFTER {
+                    break None;
+                }
+                at += HEARTBEAT;
+            };
+            eprintln!(
+                "headers alone {}: let go at {let_go_at:?} (last body at {last_body:?}), mining: {}",
+                if alone_first { "before the last body" } else { "once complete" },
+                node.mines()
+            );
+            assert_eq!(let_go_at, Some(last_body + EXACT_PLAN_WITHHELD_AFTER), "alone first: {alone_first}");
+            assert!(node.active.is_none());
+            assert!(node.mines(), "mining resumes as the plan is let go");
+            assert!(node.dag.is_withheld(&honest.headers[2].hash));
+            assert!(node.dag.is_withheld(&alone[1].hash), "the headers alone are withheld with it");
+            assert!(node.rejected.is_empty());
+        }
+    }
+
+    /// (2) Only a source asked for an object still missing is quarantined.
+    /// Three sources offer one branch; the first asked (fewest failures,
+    /// then lowest peer id) names bytes of its own for the body and answers
+    /// `Busy` to every request, so the others are never asked for it. When
+    /// the window ends it alone is quarantined; the two honest sources, never
+    /// asked, keep serving, and the withheld branch comes back from them on
+    /// probation. Mining pauses for the window, then while the branch that
+    /// came back is applied.
+    #[test]
+    fn only_the_source_asked_for_a_missing_body_is_quarantined() {
+        let honest = branch(TAG, 1, 36);
+        let other = branch(TAG, 1, 37);
+        let mut peers = (0..3).map(|_| PeerId::random()).collect::<Vec<_>>();
+        peers.sort_by_key(|peer| peer.to_bytes());
+        let relays = [
+            Relay {
+                peer: peers[0],
+                branch: honest.with_served(0, other.served[0].clone()),
+                from: Duration::ZERO,
+                mode: Withholding::Busy,
+            },
+            Relay {
+                peer: peers[1],
+                branch: honest.clone(),
+                from: Duration::ZERO,
+                mode: Withholding::Answers(Duration::ZERO),
+            },
+            Relay {
+                peer: peers[2],
+                branch: honest.clone(),
+                from: Duration::ZERO,
+                mode: Withholding::Answers(Duration::ZERO),
+            },
+        ];
+        let mut node = Node::new();
+        let run = run(&mut node, &relays, 4 * EXACT_PLAN_WITHHELD_AFTER);
+        eprintln!("three sources, one asked and withholding: {run:?}");
+        assert_eq!(run.withholders, vec![peers[0]], "only the source asked: {run:?}");
+        assert!(!node.rejected.contains(&peers[1]) && !node.rejected.contains(&peers[2]));
+        assert!(run.applied_at.is_some(), "the branch comes back from the sources never asked: {run:?}");
+        assert_eq!(node.dag.best_tip(), honest.headers[0].point());
+        assert!(run.pauses <= 2, "{run:?}");
+        assert!(run.paused <= EXACT_PLAN_WITHHELD_AFTER + HEARTBEAT, "{run:?}");
     }
 }
 
@@ -21380,8 +21534,9 @@ async fn handle_p2p_events(
             // child preserves fresh ancestry leases; any discontinuity is a
             // branch replacement and revokes them.
             mining_peer_quorum.reconcile_canonical_tip(our_height, our_hash, our_prev_hash);
-            // v1.7.4: a plan nothing reaches is let go before the pause
-            // below is decided (`retire_withheld_suffix`).
+            // v1.7.4: a plan nothing reaches, or one that can no longer be
+            // applied, is let go before the pause below is decided
+            // (`retire_withheld_suffix`).
             if let Some(withholders) = retire_withheld_suffix(
                 &mut active_suffix_sync,
                 &mut suffix_plan_receipt_clock,
@@ -21399,9 +21554,10 @@ async fn handle_p2p_events(
                     withholders = withholders.len(),
                     waited_s = EXACT_PLAN_WITHHELD_AFTER.as_secs(),
                     best_height = header_dag.best_tip().height,
-                    "exact suffix withheld: no body of it was delivered in time; its sources \
-                     are quarantined and its headers withheld, with every descendant, until \
-                     its blocks are delivered"
+                    "exact suffix let go: its blocks were not delivered in time, or its target \
+                     left the selected chain; the sources asked for what is missing are \
+                     quarantined and its headers withheld, with every descendant, until its \
+                     blocks are delivered"
                 );
             }
             // v1.7.4: a plan on probation gives way while the selected chain

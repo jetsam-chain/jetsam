@@ -303,6 +303,9 @@ pub struct SuffixSync {
     fetcher: ObjectFetcher,
     received: HashMap<ObjectClaimId, ReceivedObject>,
     pending: HashMap<u64, PendingRequest>,
+    /// Who was asked for what: the requests that left this node, per object
+    /// and source ([`Self::defer_request`] takes back one that never left).
+    asked: HashMap<(ObjectClaimId, PeerId), u32>,
     next_token: u64,
     terminal_hedge_rotation_used: bool,
 }
@@ -319,6 +322,7 @@ impl SuffixSync {
             fetcher: ObjectFetcher::new(),
             received: HashMap::new(),
             pending: HashMap::new(),
+            asked: HashMap::new(),
             next_token: token_seed,
             terminal_hedge_rotation_used: false,
         };
@@ -541,6 +545,9 @@ impl SuffixSync {
     ) -> ExactObjectRequest {
         let token = self.next_token;
         self.next_token = self.next_token.wrapping_add(1).max(1);
+        for object in &objects {
+            *self.asked.entry((object.claim(), peer)).or_default() += 1;
+        }
         let previous = self.pending.insert(
             token,
             PendingRequest {
@@ -775,6 +782,13 @@ impl SuffixSync {
             return Err(SuffixSyncError::CorrelationMismatch);
         }
         for object in pending.objects {
+            let key = (object.claim(), peer);
+            if let Some(asked) = self.asked.get_mut(&key) {
+                *asked -= 1;
+                if *asked == 0 {
+                    self.asked.remove(&key);
+                }
+            }
             self.fetcher.defer_source(object.claim(), peer)?;
             self.fetcher
                 .forget_late_response(object.claim(), peer, object);
@@ -828,15 +842,16 @@ impl SuffixSync {
         self.received.len()
     }
 
-    /// Every peer that offered an object of this plan still missing
-    /// ([`ObjectFetcher::seen_sources`]), in a stable order.
+    /// Every peer asked for an object of this plan still missing, in a stable
+    /// order: a request for it left this node (one [`Self::defer_request`]
+    /// took back never did). A peer that only offered the object was never
+    /// asked, and withheld nothing.
     pub fn missing_object_sources(&self) -> Vec<PeerId> {
         let mut sources = self
-            .plan
-            .required_objects()
-            .iter()
-            .filter(|claim| !self.received.contains_key(claim))
-            .flat_map(|claim| self.fetcher.seen_sources(*claim))
+            .asked
+            .keys()
+            .filter(|(claim, _)| !self.received.contains_key(claim))
+            .map(|(_, peer)| *peer)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -1147,6 +1162,37 @@ mod tests {
         assert_eq!(counts.in_flight, 0);
         assert_eq!(counts.wanted, sync.plan.required_objects().len());
         assert_eq!(sync.schedule(1).len(), requests.len());
+    }
+
+    /// v1.7.4: only a source asked for an object still missing withheld it.
+    /// Three sources offer the same objects; the one asked (fewest failures,
+    /// then lowest peer id) never answers: it alone is named. A request that
+    /// never left this node (`defer_request`) asked nobody.
+    #[test]
+    fn only_a_source_asked_for_a_missing_object_withheld_it() {
+        let mut peers = [PeerId::random(), PeerId::random(), PeerId::random()];
+        peers.sort_by_key(|peer| peer.to_bytes());
+        let offer = offer(&[1, 2], 1);
+        let mut sync = SuffixSync::from_offer(peers[2], FailureDomain(1), offer.clone()).unwrap();
+        sync.add_offer(peers[1], FailureDomain(1), offer.clone())
+            .unwrap();
+        sync.add_offer(peers[0], FailureDomain(1), offer).unwrap();
+        assert!(sync.missing_object_sources().is_empty(), "nobody asked yet");
+
+        let requests = sync.schedule(0);
+        assert!(!requests.is_empty() && requests.iter().all(|request| request.peer == peers[0]));
+        for request in &requests {
+            sync.defer_request(request.token, request.peer, &request.objects)
+                .unwrap();
+        }
+        assert!(
+            sync.missing_object_sources().is_empty(),
+            "the requests never left"
+        );
+
+        let requests = sync.schedule(1);
+        assert!(!requests.is_empty() && requests.iter().all(|request| request.peer == peers[0]));
+        assert_eq!(sync.missing_object_sources(), vec![peers[0]]);
     }
 
     #[test]
