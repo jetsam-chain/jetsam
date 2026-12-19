@@ -105,6 +105,8 @@ pub struct Wanted {
     pub block: u64,
     /// None: block B's time + 6 h ([`DEADLINE_MAX_SECS`], the latest the co-signers sign).
     pub deadline: Option<u64>,
+    /// The `eth_getCode` calls of one JSON-RPC batch ([`CODE_BATCH`] unless `--code-batch`, at most [`CODE_BATCH_MAX`]).
+    pub code_batch: usize,
 }
 
 /// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
@@ -274,7 +276,7 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     // N-03: every holder's code at B, in batches (not one request a holder and an endpoint)
     let named: Vec<(&str, &dyn BaseRpc)> = reads.iter().map(|r| (r.at.name.as_str(), r.rpc)).collect();
     let holders: Vec<[u8; 20]> = balances.keys().copied().collect();
-    let code_at_b = contracts_at(&named, &holders, b)?;
+    let code_at_b = contracts_at(&named, &holders, b, w.code_batch)?;
     // every proof from one hashing of the tree (not a tree a holder: O(n²) on many holders)
     let proofs = crate::snapshot::proofs_of(&leaves);
     for ((k, (holder, amount)), proof) in balances.iter().enumerate().zip(proofs) {
@@ -315,18 +317,22 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     })
 }
 
-/// N-03: the code reads of `build`, in JSON-RPC batches of this many `eth_getCode` (as `basezk`'s `eth_call`s).
-pub const CODE_BATCH: usize = 100;
+/// N-03: the code reads of `build`, in JSON-RPC batches of this many `eth_getCode` by default (the lead, 19/12:
+/// https://sepolia.base.org answered 25 calls of a batch of 100, V174SEP2/batch-check.txt); `--code-batch` sets another
+/// size, up to [`CODE_BATCH_MAX`].
+pub const CODE_BATCH: usize = 25;
+/// The largest batch `--code-batch` takes.
+pub const CODE_BATCH_MAX: usize = 100;
 
-/// F-10.4, N-03: the `holders` whose code at block `b` is not empty on an endpoint, read in JSON-RPC batches of
-/// [`CODE_BATCH`] on each endpoint: at most ⌈holders / CODE_BATCH⌉ requests an endpoint, whatever the number of
-/// holders. A batch an endpoint refuses (or answers in part) is not asked again call by call (that is one request a
+/// F-10.4, N-03: the `holders` whose code at block `b` is not empty on an endpoint, read in JSON-RPC batches of `batch`
+/// calls on each endpoint: at most ⌈holders / batch⌉ requests an endpoint, whatever the number of holders. A batch an endpoint refuses (or answers in part) is not asked again call by call (that is one request a
 /// holder again): another endpoint's answer is enough; a batch no endpoint answered stops the build, each endpoint's
 /// reason said.
-pub fn contracts_at(endpoints: &[(&str, &dyn BaseRpc)], holders: &[[u8; 20]], b: u64) -> anyhow::Result<std::collections::BTreeSet<[u8; 20]>> {
+pub fn contracts_at(endpoints: &[(&str, &dyn BaseRpc)], holders: &[[u8; 20]], b: u64, batch: usize) -> anyhow::Result<std::collections::BTreeSet<[u8; 20]>> {
+    anyhow::ensure!((1..=CODE_BATCH_MAX).contains(&batch), "a code batch of {batch} calls: 1 to {CODE_BATCH_MAX}");
     let mut out = std::collections::BTreeSet::new();
     let tag = format!("0x{b:x}");
-    for chunk in holders.chunks(CODE_BATCH) {
+    for chunk in holders.chunks(batch) {
         let calls: Vec<(&str, serde_json::Value)> = chunk.iter().map(|h| ("eth_getCode", json!([hex0x(h), tag]))).collect();
         let mut answered = false;
         let mut why = Vec::new();
@@ -679,7 +685,7 @@ pub struct ToolConfig {
 
 pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
      --minter <0x…> --bridge <0x…> --from-block <n> --block <B> --out <file> [--chain-id <id>, this build's Base] \
-     [--deadline <unix time>]\n\
+     [--deadline <unix time>] [--code-batch <n>, 25: eth_getCode calls a JSON-RPC batch, at most 100]\n\
      jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…, each on another host]\n\
      jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…, each on another host] [--send [--mainnet] \
      --config <jg-snapshot.toml> --state-dir <dir>]\n\
@@ -688,6 +694,17 @@ pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <ur
      every command: [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050]";
 
 struct Args<'a>(&'a [String]);
+
+/// `--code-batch <n>`: 1 to [`CODE_BATCH_MAX`]; absent: [`CODE_BATCH`].
+fn code_batch(a: &Args) -> anyhow::Result<usize> {
+    match a.value("--code-batch") {
+        None => Ok(CODE_BATCH),
+        Some(n) => match n.parse::<usize>() {
+            Ok(n) if (1..=CODE_BATCH_MAX).contains(&n) => Ok(n),
+            _ => anyhow::bail!("--code-batch {n}: a number of eth_getCode calls a batch, 1 to {CODE_BATCH_MAX}"),
+        },
+    }
+}
 
 impl Args<'_> {
     fn value(&self, name: &str) -> Option<String> {
@@ -825,6 +842,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 from_block: a.number("--from-block")?,
                 block: a.number("--block")?,
                 deadline: a.value("--deadline").map(|d| d.parse()).transpose().map_err(|_| anyhow::anyhow!("--deadline: not a number"))?,
+                code_batch: code_batch(&a)?,
             };
             let urls = a.values("--base");
             // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at

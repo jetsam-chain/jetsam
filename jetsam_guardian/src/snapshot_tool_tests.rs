@@ -174,7 +174,7 @@ impl BaseRpc for Down {
 }
 
 fn wanted() -> Wanted {
-    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None }
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH }
 }
 
 fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
@@ -311,13 +311,20 @@ fn a_contract_holder_is_flagged_and_kept() {
 struct CodeCounter {
     contracts: BTreeSet<[u8; 20]>,
     refuse_batches: bool,
+    /// The most calls of a batch it answers (the rest dropped), as https://sepolia.base.org answered 25 of a batch of
+    /// 100 on 19/12 (V174SEP2/batch-check.txt).
+    cap: Option<usize>,
     requests: Cell<usize>,
     reads: Cell<usize>,
 }
 
 impl CodeCounter {
     fn new(contracts: &[[u8; 20]], refuse_batches: bool) -> Self {
-        CodeCounter { contracts: contracts.iter().copied().collect(), refuse_batches, requests: Cell::new(0), reads: Cell::new(0) }
+        CodeCounter { contracts: contracts.iter().copied().collect(), refuse_batches, cap: None, requests: Cell::new(0), reads: Cell::new(0) }
+    }
+
+    fn capped(contracts: &[[u8; 20]], cap: usize) -> Self {
+        CodeCounter { cap: Some(cap), ..CodeCounter::new(contracts, false) }
     }
 
     fn code(&self, params: &Value) -> anyhow::Result<Value> {
@@ -338,7 +345,7 @@ impl BaseRpc for CodeCounter {
     fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
         self.requests.set(self.requests.get() + 1);
         anyhow::ensure!(!self.refuse_batches, "no JSON-RPC batch here ({} calls)", calls.len());
-        calls.iter().map(|(m, p)| if *m == "eth_getCode" { self.code(p) } else { anyhow::bail!("{m} not served") }).collect()
+        calls.iter().take(self.cap.unwrap_or(usize::MAX)).map(|(m, p)| if *m == "eth_getCode" { self.code(p) } else { anyhow::bail!("{m} not served") }).collect()
     }
 }
 
@@ -355,12 +362,13 @@ fn the_code_of_fifty_thousand_holders_is_read_in_bounded_batches() {
     }).collect();
     let contracts = [holders[7], holders[31_337], holders[H - 1]];
     let (e0, e1) = (CodeCounter::new(&contracts, false), CodeCounter::new(&contracts, false));
-    let found = contracts_at(&[("--base[0]", &e0 as &dyn BaseRpc), ("--base[1]", &e1)], &holders, B).unwrap();
+    let found = contracts_at(&[("--base[0]", &e0 as &dyn BaseRpc), ("--base[1]", &e1)], &holders, B, CODE_BATCH).unwrap();
     assert_eq!(found, contracts.iter().copied().collect::<BTreeSet<_>>());
     let bound = H.div_ceil(CODE_BATCH);
-    assert_eq!(CODE_BATCH, 100);
+    // the lead (19/12): batches of 25 by default, the bound recomputed: 2 000 an endpoint, 4 000 in all
+    assert_eq!((CODE_BATCH, bound), (25, 2_000));
     assert!(e0.requests.get() <= bound && e1.requests.get() <= bound, "requests: {} and {}, bound {bound} an endpoint", e0.requests.get(), e1.requests.get());
-    assert!(e0.requests.get() + e1.requests.get() <= 1_000, "{} requests in all", e0.requests.get() + e1.requests.get());
+    assert!(e0.requests.get() + e1.requests.get() <= 4_000, "{} requests in all", e0.requests.get() + e1.requests.get());
     assert_eq!((e0.reads.get(), e1.reads.get()), (H, H), "every holder asked on every endpoint");
 }
 
@@ -370,11 +378,11 @@ fn the_code_of_fifty_thousand_holders_is_read_in_bounded_batches() {
 fn a_code_batch_refused_everywhere_stops_and_is_never_asked_holder_by_holder() {
     let holders: Vec<[u8; 20]> = (1..=250u8).map(|d| [d; 20]).collect();
     let (refuses, serves) = (CodeCounter::new(&[[9; 20]], true), CodeCounter::new(&[[9; 20]], false));
-    let found = contracts_at(&[("--base[0]", &refuses as &dyn BaseRpc), ("--base[1]", &serves)], &holders, B).unwrap();
+    let found = contracts_at(&[("--base[0]", &refuses as &dyn BaseRpc), ("--base[1]", &serves)], &holders, B, CODE_BATCH_MAX).unwrap();
     assert_eq!(found, [[9u8; 20]].into_iter().collect::<BTreeSet<_>>());
     assert_eq!((refuses.requests.get(), serves.requests.get()), (3, 3), "three batches of at most 100 on each");
     let (r0, r1) = (CodeCounter::new(&[], true), CodeCounter::new(&[], true));
-    let why = format!("{:#}", contracts_at(&[("--base[0]", &r0 as &dyn BaseRpc), ("--base[1]", &r1)], &holders, B).unwrap_err());
+    let why = format!("{:#}", contracts_at(&[("--base[0]", &r0 as &dyn BaseRpc), ("--base[1]", &r1)], &holders, B, CODE_BATCH_MAX).unwrap_err());
     assert!(why.contains("no endpoint answered") && why.contains("--base[0]") && why.contains("--base[1]"), "{why}");
     assert_eq!((r0.requests.get(), r1.requests.get()), (1, 1), "stopped at the first batch no endpoint answered");
 }
@@ -1022,4 +1030,37 @@ fn collect_deposit_and_claim_refuse_one_endpoint_given_twice_before_any_request(
         connections += 1;
     }
     assert_eq!(connections, 0, "no request reached Base");
+}
+
+/// The lead's decision (19/12, after the Sepolia rehearsal: https://sepolia.base.org answers 25 calls of a batch of
+/// 100): build's code reads go through two endpoints that answer at most 25 calls a batch, in batches of the default
+/// size; the bound per endpoint stays ⌈holders / batch⌉.
+#[test]
+fn the_code_reads_go_through_endpoints_that_answer_25_calls_a_batch() {
+    let holders: Vec<[u8; 20]> = (1..=250u8).map(|d| [d; 20]).collect();
+    let (e0, e1) = (CodeCounter::capped(&[[9; 20]], 25), CodeCounter::capped(&[[9; 20]], 25));
+    let found = contracts_at(&[("--base[0]", &e0 as &dyn BaseRpc), ("--base[1]", &e1)], &holders, B, CODE_BATCH).unwrap();
+    assert_eq!(found, [[9u8; 20]].into_iter().collect::<BTreeSet<_>>());
+    assert_eq!((e0.requests.get(), e1.requests.get()), (10, 10), "⌈250 / 25⌉ batches on each");
+}
+
+/// `--code-batch <n>`: 1 to CODE_BATCH_MAX (100); absent: CODE_BATCH (25); anything else refused, as a batch size
+/// contracts_at is given out of that range.
+#[test]
+fn code_batch_takes_1_to_100_and_defaults_to_25() {
+    let of = |v: &[&str]| {
+        let args: Vec<String> = v.iter().map(|a| a.to_string()).collect();
+        code_batch(&Args(&args)).map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(of(&["build"]), Ok(25));
+    assert_eq!(of(&["build", "--code-batch", "1"]), Ok(1));
+    assert_eq!(of(&["build", "--code-batch", "100"]), Ok(100));
+    for bad in ["0", "101", "x", "-1"] {
+        assert!(of(&["build", "--code-batch", bad]).is_err_and(|e| e.contains("--code-batch")), "{bad}");
+    }
+    let e = CodeCounter::new(&[], false);
+    for bad in [0, 101] {
+        assert!(contracts_at(&[("--base[0]", &e as &dyn BaseRpc)], &[[1; 20]], B, bad).is_err(), "{bad}");
+    }
+    assert_eq!(e.requests.get(), 0, "refused before any request");
 }
