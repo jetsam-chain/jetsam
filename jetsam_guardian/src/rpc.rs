@@ -482,11 +482,14 @@ pub fn call_via_bearer(
         let message = e.get("message").and_then(|m| m.as_str()).map_or_else(|| e.to_string(), str::to_string);
         // a revert's data (a custom error's selector and arguments) is kept: the message of a node says only
         // "execution reverted" (jg-basezk tells a race from a refused proof by it)
-        if let Some(data) = e.get("data").and_then(Value::as_str).filter(|d| d.starts_with("0x")) {
-            let data: String = data.chars().take(522).collect();
-            return Err(RpcErrorAnswer(format!("{method}: {message} (data {data})")).into());
+        let said = match e.get("data").and_then(Value::as_str).filter(|d| d.starts_with("0x")) {
+            Some(data) => format!("{method}: {message} (data {})", data.chars().take(522).collect::<String>()),
+            None => format!("{method}: {message}"),
+        };
+        if rate_limited(e) {
+            return Err(RateLimited(said).into());
         }
-        return Err(RpcErrorAnswer(format!("{method}: {message}")).into());
+        return Err(RpcErrorAnswer(said).into());
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
@@ -504,8 +507,34 @@ impl std::fmt::Display for RpcErrorAnswer {
 
 impl std::error::Error for RpcErrorAnswer {}
 
+/// F-04 (the team lead, 19/12): a JSON-RPC error (HTTP 200) that says the endpoint's rate limit ([`rate_limited`]):
+/// said as any JSON-RPC error, but no answer ([`answered`]): the next endpoint is asked ([`in_turn`]).
+#[derive(Debug)]
+struct RateLimited(String);
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// The JSON-RPC error object `e` says a rate limit: code -32005, or "429" in it (a revert's hex data aside: "429" in it
+/// says nothing). Only these (the team lead, 19/12): some endpoints say "log range too large" with -32005 as well.
+fn rate_limited(e: &Value) -> bool {
+    let mut said = e.clone();
+    if let Some(o) = said.as_object_mut() {
+        if o.get("data").and_then(Value::as_str).is_some_and(|d| d.starts_with("0x")) {
+            o.remove("data");
+        }
+    }
+    e.get("code").and_then(Value::as_i64) == Some(-32005) || said.to_string().contains("429")
+}
+
 /// F-04: the endpoint answered (a JSON-RPC error: another endpoint would say the same), as opposed to an endpoint that
-/// cannot be reached, times out, answers an HTTP error (429: over its quota) or no JSON.
+/// cannot be reached, times out, answers an HTTP error (429: over its quota), a rate limit in a JSON-RPC error
+/// ([`rate_limited`]) or no JSON.
 pub fn answered(e: &anyhow::Error) -> bool {
     e.downcast_ref::<RpcErrorAnswer>().is_some()
 }
@@ -513,7 +542,9 @@ pub fn answered(e: &anyhow::Error) -> bool {
 /// F-04 (the user's GO, 18/12): one call asked of several endpoints of one source (`names`, several `--l1` or
 /// `--beacon`) in turn: `ask(i)` of the one that answered last (`at`) first; an error that is an answer (`is_answer`)
 /// is returned as it is, any other passes on to the next endpoint. The endpoint that answered is the one asked first
-/// from then on. Every one failed: an error that says each one's failure.
+/// from then on. Every one failed: an error that says each one's failure; every one said its rate limit in a JSON-RPC
+/// error: the LAST one's own error, as one endpoint alone says it (the team lead, 19/12: LogScan halves its
+/// `eth_getLogs` window on it as before).
 pub fn in_turn<T>(
     names: &[&str],
     at: &std::sync::atomic::AtomicUsize,
@@ -524,12 +555,16 @@ pub fn in_turn<T>(
     let n = names.len();
     let first = at.load(Ordering::SeqCst) % n.max(1);
     let mut failed = Vec::with_capacity(n);
+    let mut limited = 0;
+    let mut last = None;
     for k in 0..n {
         let i = (first + k) % n;
         match ask(i) {
             Err(e) if !is_answer(&e) => {
                 let why = format!("{e:#}");
                 failed.push(if why.contains(names[i]) { why } else { format!("{}: {why}", names[i]) });
+                limited += usize::from(e.downcast_ref::<RateLimited>().is_some());
+                last = Some(e);
             }
             answer => {
                 at.store(i, Ordering::SeqCst);
@@ -537,7 +572,10 @@ pub fn in_turn<T>(
             }
         }
     }
-    anyhow::bail!("none of the {n} endpoints answered: {}", failed.join("; "))
+    match last {
+        Some(e) if limited == n => Err(e),
+        _ => anyhow::bail!("none of the {n} endpoints answered: {}", failed.join("; ")),
+    }
 }
 
 /// Several JSON-RPC calls to `url` by `egress` in ONE request (a JSON-RPC

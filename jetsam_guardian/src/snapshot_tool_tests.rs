@@ -68,6 +68,9 @@ struct Base {
     claimed: BTreeSet<[u8; 20]>,
     /// eth_call answered with this revert (a custom error's selector), as an endpoint says it.
     revert: Option<&'static str>,
+    /// The new bridge's `signers()` and `QUORUM()` (read at B).
+    bridge_signers: Vec<[u8; 20]>,
+    quorum: u128,
     asked: Mutex<Vec<String>>,
 }
 
@@ -86,6 +89,8 @@ fn base(n: usize) -> Base {
         code: BTreeMap::new(),
         claimed: BTreeSet::new(),
         revert: None,
+        bridge_signers: listed(),
+        quorum: 3,
         asked: Mutex::new(Vec::new()),
     }
 }
@@ -117,7 +122,12 @@ impl BaseRpc for Base {
                 if let Some(r) = self.revert {
                     anyhow::bail!("eth_call: execution reverted (data {r})");
                 }
+                if to == BRIDGE && (is("signers()") || is("QUORUM()")) {
+                    assert_eq!(params[1], json!(format!("0x{B:x}")), "the bridge's co-signers read at B");
+                }
                 let v: u128 = match () {
+                    _ if to == BRIDGE && is("signers()") => return Ok(json!(format!("0x{}", self.bridge_signers.iter().map(|a| topic(a)[2..].to_string()).collect::<String>()))),
+                    _ if to == BRIDGE && is("QUORUM()") => self.quorum,
                     _ if to == MINTER && is("oldToken()") => return Ok(json!(topic(&TOKEN))),
                     _ if to == MINTER && is("oldBridge()") => return Ok(json!(topic(&OLD_BRIDGE))),
                     _ if to == MINTER && is("snapshotBurnIndex()") => 0,
@@ -289,6 +299,50 @@ fn keys() -> Vec<HotKey> {
     [[0x11u8; 32], [0x22; 32], [0x33; 32]].iter().map(|k| HotKey::from_bytes(k).unwrap()).collect()
 }
 
+/// The new bridge's five signers (`signers()`, ascending): the three co-signers of `keys()` and two others.
+fn listed() -> Vec<[u8; 20]> {
+    let mut s: Vec<[u8; 20]> = [[0x11u8; 32], [0x22; 32], [0x33; 32], [0x44; 32], [0x55; 32]].iter().map(|k| HotKey::from_bytes(k).unwrap().address()).collect();
+    s.sort();
+    s
+}
+
+/// `base` served over HTTP on 127.0.0.1 (every JSON-RPC request through its `rpc`, an error as a JSON-RPC error):
+/// its URL, and `base` (its `asked`).
+fn served(base: Base) -> (String, std::sync::Arc<Base>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = std::sync::Arc::new(base);
+    let serving = base.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let req: Value = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break Value::Null;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&raw[..i]).to_ascii_lowercase();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+                if raw.len() >= i + 4 + len {
+                    break serde_json::from_slice(&raw[i + 4..i + 4 + len]).unwrap_or(Value::Null);
+                }
+            };
+            let body = match serving.rpc(req["method"].as_str().unwrap_or_default(), req["params"].clone()) {
+                Ok(v) => json!({"jsonrpc": "2.0", "id": 1, "result": v}),
+                Err(e) => json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": format!("{e:#}")}}),
+            }
+            .to_string();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (url, base)
+}
+
 /// The file `build` writes for the first `n` holders of §16.7 on two endpoints that agree, made here by hand from
 /// the tree rule (so that collect, deposit and claim are tested apart from build).
 fn file_of(n: usize) -> SnapshotFile {
@@ -345,15 +399,23 @@ struct Collected {
 }
 
 fn collect_with(f: &mut SnapshotFile, answer: &mut dyn FnMut(usize, usize) -> anyhow::Result<Response>) -> Collected {
-    let names: Vec<String> = (0..3).map(|i| format!("c{i}")).collect();
-    let signers: Vec<[u8; 20]> = keys().iter().map(|k| k.address()).collect();
+    collect_on(f, &keys(), &listed(), 3, answer)
+}
+
+/// A collection from the co-signers of `keys` (`c0`, `c1`, …) for a bridge whose `signers()` at B are `bridge` and
+/// `QUORUM()` is `quorum`.
+fn collect_on(f: &mut SnapshotFile, keys: &[HotKey], bridge: &[[u8; 20]], quorum: usize, answer: &mut dyn FnMut(usize, usize) -> anyhow::Result<Response>) -> Collected {
+    let names: Vec<String> = (0..keys.len()).map(|i| format!("c{i}")).collect();
+    let signers: Vec<[u8; 20]> = keys.iter().map(|k| k.address()).collect();
     let clock = Cell::new(TIME_B + 600);
-    let mut asked = vec![0usize; 3];
+    let mut asked = vec![0usize; keys.len()];
     let mut waits = 0;
     let result = collect(
         f,
         &names,
         &signers,
+        bridge,
+        quorum,
         &mut |i| {
             asked[i] += 1;
             answer(i, asked[i])
@@ -410,6 +472,8 @@ fn collect_asks_again_with_a_bounded_backoff_until_near_the_deadline() {
         &mut f,
         &names,
         &signers,
+        &listed(),
+        3,
         &mut |i| {
             asked[i] += 1;
             Ok(if i == 1 { refused("NOT_READY Base endpoint base_rpcs[0]: the scan read up to block 3990") } else { signed_by(&k[i], &digest) })
@@ -471,6 +535,88 @@ fn a_mismatch_stops_the_collection() {
     assert_eq!(c.asked, vec![1, 1, 0], "no co-signer asked after the MISMATCH");
     assert_eq!(c.waits, 0);
     assert!(f.signatures.is_empty());
+}
+
+/// Collect reads the new bridge's co-signers at B (the team lead, 19/12): `signers()` (JetsamBridge.sol:637, the five,
+/// ascending) and `QUORUM()` (JetsamBridge.sol:304; the minter's `_checkQuorum` asks it, SnapshotMinter.sol:215), by
+/// eth_call at B; a quorum that is not 1 to 5 is refused.
+#[test]
+fn the_bridge_signers_and_quorum_are_read_at_b() {
+    let e = base(3);
+    let read = bridge_signers_at(&e, &BRIDGE, B);
+    assert!(matches!(&read, Ok((s, 3)) if *s == listed()), "{read:?}");
+    assert!(e.asked.lock().unwrap().iter().all(|m| m == "eth_call"));
+    let e = Base { quorum: 4, ..base(3) };
+    assert!(matches!(bridge_signers_at(&e, &BRIDGE, B), Ok((_, 4))));
+    for q in [0, 6] {
+        let e = Base { quorum: q, ..base(3) };
+        assert!(bridge_signers_at(&e, &BRIDGE, B).is_err(), "QUORUM() {q}");
+    }
+}
+
+/// Collect: a co-signer of the config whose key is not in the bridge's `signers()` at B: stopped before anyone is
+/// asked, that co-signer named, nothing written.
+#[test]
+fn collect_stops_before_asking_anyone_when_a_cosigner_is_not_a_signer_of_the_bridge() {
+    let mut f = file_of(3);
+    let digest = f.digest;
+    let k = keys();
+    let bridge: Vec<[u8; 20]> = listed().into_iter().filter(|a| *a != k[2].address()).chain([[0x66; 20]]).collect();
+    let c = collect_on(&mut f, &k, &bridge, 3, &mut |i, _| Ok(signed_by(&k[i], &digest)));
+    let e = c.result.as_ref().err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("c2") && e.contains(&hex::encode(k[2].address())) && e.contains("signers()")), "{e:?}");
+    assert_eq!(c.asked, vec![0, 0, 0], "no co-signer asked");
+    assert!(f.signatures.is_empty());
+}
+
+/// Collect: the quorum is the bridge's `QUORUM()` at B, not three: valid signatures short of it stop the collection,
+/// nothing written (three co-signers for a quorum of four; four co-signers, one of them set aside).
+#[test]
+fn collect_stops_short_of_the_bridges_quorum() {
+    let mut f = file_of(3);
+    let digest = f.digest;
+    let k = keys();
+    let c = collect_on(&mut f, &k, &listed(), 4, &mut |i, _| Ok(signed_by(&k[i], &digest)));
+    let e = c.result.as_ref().err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("QUORUM() of 4")), "three co-signers for a quorum of 4: {e:?}");
+    assert_eq!(c.asked, vec![0, 0, 0], "no co-signer asked: the quorum cannot be reached");
+    assert!(f.signatures.is_empty(), "nothing written short of the quorum");
+    // four co-signers, the fourth's signature over another digest: three valid ones, short of 4
+    let mut four = keys();
+    four.push(HotKey::from_bytes(&[0x44; 32]).unwrap());
+    let mut g = file_of(3);
+    let c = collect_on(&mut g, &four, &listed(), 4, &mut |i, _| Ok(if i == 3 { signed_by(&four[3], &[0x99; 32]) } else { signed_by(&four[i], &digest) }));
+    let e = c.result.as_ref().err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("3 signature(s) of 4") && e.contains("c3")), "{e:?}");
+    assert_eq!(c.asked, vec![1, 1, 1, 1]);
+    assert!(g.signatures.is_empty(), "nothing written short of the quorum");
+}
+
+/// F-04 (the team lead, 19/12): `build` checks its --base endpoints as fast-run does (check_base_rpcs): two paths of
+/// one host are refused before any request to Base, no file written; two hosts: the file is built.
+#[test]
+fn build_refuses_two_base_endpoints_on_one_host_before_any_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = |first: &str, second: &str, out: &std::path::Path| -> Vec<String> {
+        let (token, old_bridge, minter, bridge) = (hex0x(&TOKEN), hex0x(&OLD_BRIDGE), hex0x(&MINTER), hex0x(&BRIDGE));
+        let (from, b, out) = (FROM.to_string(), B.to_string(), out.display().to_string());
+        ["build", "--base", first, "--base", second, "--chain-id", "8453", "--old-wjtm", &token, "--old-bridge", &old_bridge, "--minter", &minter]
+            .into_iter()
+            .chain(["--bridge", &bridge, "--from-block", &from, "--block", &b, "--out", &out])
+            .map(str::to_string)
+            .collect()
+    };
+    let (url, one) = served(base(3));
+    let out = dir.path().join("one-host.json");
+    let e = cli(&args(&format!("{url}/a"), &format!("{url}/b"), &out)).err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("one host")), "two paths of one host: {e:?} (file written: {})", out.exists());
+    assert!(one.asked.lock().unwrap().is_empty(), "no request reached Base");
+    assert!(!out.exists(), "no file written");
+    // two hosts (two loopback ports): built
+    let ((first, _), (second, _)) = (served(base(3)), served(base(3)));
+    let out = dir.path().join("two-hosts.json");
+    let built = cli(&args(&first, &second, &out));
+    assert!(built.is_ok() && out.exists(), "{built:?}");
 }
 
 // ---------------------------------------------------------------- deposit and claim

@@ -7,8 +7,10 @@
 //!   code ([`crate::snapshot`]: the same scan, the same endpoint selection, the same signing rule, the same tree of
 //!   §16), into ONE file: the request the co-signers are asked, its digest, every leaf with its proof; a holder that is
 //!   a contract at B is flagged (F-10.4), never dropped.
-//! * `collect`: the co-signers asked for that request until three signatures of three distinct expected signers are
-//!   held (NOT_READY: asked again, with a bounded backoff, until the deadline; MISMATCH: stopped at once).
+//! * `collect`: the co-signers asked for that request until the new bridge's `QUORUM()` (3) of signatures of distinct
+//!   expected signers are held, each co-signer one of the bridge's `signers()` at B (read on Base first; not: stopped
+//!   before anyone is asked) (NOT_READY: asked again, with a bounded backoff, until the deadline; MISMATCH: stopped at
+//!   once).
 //! * `deposit`: `depositRoot` of the file, a dry run by default (the call data and its `eth_call` on Base).
 //! * `claim`: `claimMany` for the holders not claimed yet, in batches, a dry run by default.
 //!
@@ -325,27 +327,48 @@ fn is_contract_at(reads: &[Reading], holder: &[u8; 20], b: u64) -> anyhow::Resul
 }
 
 /// `collect` (see the module): asks co-signer `i` (`names[i]`, expected to sign as `signers[i]`) with `ask(i)`, round
-/// after round, until three signatures of three distinct expected signers over the file's digest are held; written
-/// into `f` (by signer ascending). NOT_READY, or a co-signer that does not answer: asked again after `wait` (15 s,
-/// doubled, at most 300 s) up to [`COLLECT_DEADLINE_MARGIN_SECS`] before the deadline (`now()`); MISMATCH: stopped at
-/// once (the field said); a signature that is not its signer's over the digest: that co-signer set aside.
+/// after round, until `quorum` signatures of distinct expected signers over the file's digest are held; written into
+/// `f` (by signer ascending). NOT_READY, or a co-signer that does not answer: asked again after `wait` (15 s, doubled,
+/// at most 300 s) up to [`COLLECT_DEADLINE_MARGIN_SECS`] before the deadline (`now()`); MISMATCH: stopped at once (the
+/// field said); a signature that is not its signer's over the digest: that co-signer set aside. The team lead (19/12):
+/// `bridge_signers` and `quorum` are the new bridge's `signers()` and `QUORUM()` at B ([`bridge_signers_at`]): a
+/// co-signer whose key is not one of them, or fewer co-signers than `quorum`, stops the collection before anyone is
+/// asked.
+#[allow(clippy::too_many_arguments)]
 pub fn collect(
     f: &mut SnapshotFile,
     names: &[String],
     signers: &[[u8; 20]],
+    bridge_signers: &[[u8; 20]],
+    quorum: usize,
     ask: &mut dyn FnMut(usize) -> anyhow::Result<Response>,
     wait: &mut dyn FnMut(Duration),
     now: &dyn Fn() -> u64,
     say: &mut dyn FnMut(&str),
 ) -> anyhow::Result<()> {
-    use crate::quorum::QUORUM;
     f.snapshot()?;
     anyhow::ensure!(names.len() == signers.len(), "{} co-signer names for {} signers", names.len(), signers.len());
     let mut distinct = signers.to_vec();
     distinct.sort();
     distinct.dedup();
-    anyhow::ensure!(distinct.len() == signers.len(), "a signer is listed twice: {QUORUM} DISTINCT signers are needed");
-    anyhow::ensure!(signers.len() >= QUORUM, "{} co-signers listed: {QUORUM} signatures are needed", signers.len());
+    anyhow::ensure!(distinct.len() == signers.len(), "a signer is listed twice: {quorum} DISTINCT signers are needed");
+    // only signatures of the bridge's signers count: each held one recovers to its co-signer's key (quorum::checked),
+    // and every co-signer's key is one of the bridge's signers at B
+    for (name, signer) in names.iter().zip(signers) {
+        anyhow::ensure!(
+            bridge_signers.contains(signer),
+            "co-signer {name} signs as 0x{}, not a signer of the bridge {} at block {} (signers(): {}): collection stopped before anyone was asked",
+            hex::encode(signer),
+            f.request.bridge,
+            f.request.base_block,
+            bridge_signers.iter().map(|a| hex0x(a)).collect::<Vec<_>>().join(", ")
+        );
+    }
+    anyhow::ensure!(
+        signers.len() >= quorum,
+        "{} co-signers listed for the bridge's QUORUM() of {quorum}: collection stopped before anyone was asked",
+        signers.len()
+    );
     let digest = f.digest;
     let stop_at = f.request.deadline.saturating_sub(COLLECT_DEADLINE_MARGIN_SECS);
     let mut held: BTreeMap<[u8; 20], Vec<u8>> = BTreeMap::new();
@@ -354,7 +377,7 @@ pub fn collect(
     let mut backoff = COLLECT_BACKOFF_START_SECS;
     loop {
         for (i, signer) in signers.iter().enumerate() {
-            if held.len() >= QUORUM {
+            if held.len() >= quorum {
                 break;
             }
             if held.contains_key(signer) || aside[i] {
@@ -391,13 +414,13 @@ pub fn collect(
                 }
             }
         }
-        if held.len() >= QUORUM {
+        if held.len() >= quorum {
             f.signatures = held.into_iter().map(|(signer, sig)| CoSignature { signer, signature: hex0x(&sig) }).collect();
             return Ok(());
         }
-        let missing = format!("{} signature(s) of {QUORUM}: {}", held.len(), last.iter().filter(|l| !l.is_empty()).cloned().collect::<Vec<_>>().join("; "));
+        let missing = format!("{} signature(s) of {quorum}: {}", held.len(), last.iter().filter(|l| !l.is_empty()).cloned().collect::<Vec<_>>().join("; "));
         let open = (0..signers.len()).filter(|i| !aside[*i] && !held.contains_key(&signers[*i])).count();
-        anyhow::ensure!(held.len() + open >= QUORUM, "{missing}: not enough co-signers left to ask");
+        anyhow::ensure!(held.len() + open >= quorum, "{missing}: not enough co-signers left to ask");
         anyhow::ensure!(
             now().saturating_add(backoff) <= stop_at,
             "{missing}: the deadline {} is near (no co-signer is asked later than {COLLECT_DEADLINE_MARGIN_SECS} s before it)",
@@ -406,6 +429,28 @@ pub fn collect(
         wait(Duration::from_secs(backoff));
         backoff = (backoff * 2).min(COLLECT_BACKOFF_MAX_SECS);
     }
+}
+
+/// The new bridge's co-signers at B (the team lead, 19/12): its `signers()` (JetsamBridge.sol:637, the five,
+/// ascending) and its `QUORUM()` (JetsamBridge.sol:304, the distinct listed co-signatures needed; the minter's
+/// `_checkQuorum` asks it, SnapshotMinter.sol:215), by eth_call at block `b`. A quorum that is not 1 to 5: an error.
+pub fn bridge_signers_at(rpc: &dyn BaseRpc, bridge: &[u8; 20], b: u64) -> anyhow::Result<(Vec<[u8; 20]>, usize)> {
+    use crate::cosign::SIGNERS;
+    let call = |signature: &str| -> anyhow::Result<Vec<u8>> {
+        let v = rpc.rpc("eth_call", json!([{"to": hex0x(bridge), "data": hex0x(&crate::l1::selector(signature))}, format!("0x{b:x}")]))?;
+        hex::decode(v.as_str().unwrap_or_default().trim_start_matches("0x")).map_err(|e| anyhow::anyhow!("{signature} of the bridge {} at block {b}: {e}", hex0x(bridge)))
+    };
+    let raw = call("signers()")?;
+    anyhow::ensure!(raw.len() == 32 * SIGNERS, "signers() of the bridge {} at block {b} answered {} bytes, not {}", hex0x(bridge), raw.len(), 32 * SIGNERS);
+    let signers = raw.chunks(32).map(|w| w[12..].try_into().expect("20 bytes")).collect();
+    let q = call("QUORUM()")?;
+    anyhow::ensure!(
+        q.len() == 32 && q[..31].iter().all(|x| *x == 0) && (1..=SIGNERS).contains(&usize::from(q[31])),
+        "QUORUM() of the bridge {} at block {b} answered {}: not 1 to {SIGNERS}",
+        hex0x(bridge),
+        hex0x(&q)
+    );
+    Ok((signers, usize::from(q[31])))
 }
 
 /// `depositRoot`'s call data: the snapshot `s` and the co-signatures `sigs` (65 bytes each, by signer ascending).
@@ -535,10 +580,10 @@ pub struct ToolConfig {
     pub signer: Option<crate::l1tx::SignerConfig>,
 }
 
-pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…] --old-wjtm <0x…> --old-bridge <0x…> \
+pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
      --minter <0x…> --bridge <0x…> --from-block <n> --block <B> --out <file> [--chain-id <id>, this build's Base] \
      [--deadline <unix time>]\n\
-     jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml>\n\
+     jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> [--base <url>…]\n\
      jg-snapshot deposit --snapshot <file> --base <url> [--base <url>…] [--send [--mainnet] --config <jg-snapshot.toml> --state-dir <dir>]\n\
      jg-snapshot claim --snapshot <file> --base <url> [--base <url>…] [--batch <n>, 50] [--send [--mainnet] --config <jg-snapshot.toml> \
      --state-dir <dir>]\n\
@@ -647,6 +692,10 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 deadline: a.value("--deadline").map(|d| d.parse()).transpose().map_err(|_| anyhow::anyhow!("--deadline: not a number"))?,
             };
             let urls = a.values("--base");
+            // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at
+            // least, none twice, none on the host of another, none on another chain
+            crate::fast_run::check_base_rpcs(&urls, &|u: &str| crate::l1::hex_u64(&crate::l1::L1::via(u, egress).rpc("eth_chainId", json!([]))?), chain_id)
+                .map_err(|e| anyhow::anyhow!("--base (checked as fast-run's): {e:#}"))?;
             let bases: Vec<crate::l1::L1> = urls.iter().map(|u| crate::l1::L1::via(u, egress)).collect();
             let named: Vec<(String, &dyn BaseRpc)> = urls.iter().zip(&bases).map(|(u, b)| (u.clone(), b as &dyn BaseRpc)).collect();
             let f = build(&named, &w, &mut |l| say(l))?;
@@ -676,6 +725,15 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
             q.check_manual()?;
             let names: Vec<String> = q.cosigners.iter().map(|c| c.name.clone()).collect();
             let signers = q.signers()?;
+            // the team lead (19/12): the new bridge's signers() and QUORUM() at B, read on Base, before anyone is asked
+            let base = base_of(&a, egress, f.request.chain_id)?;
+            let (bridge_signers, quorum) = bridge_signers_at(&base, &crate::fill::parse20(&f.request.bridge)?, f.request.base_block)?;
+            say(&format!(
+                "the bridge {} at block {}: signers() {}, QUORUM() {quorum}",
+                f.request.bridge,
+                f.request.base_block,
+                bridge_signers.iter().map(|s| hex0x(s)).collect::<Vec<_>>().join(", ")
+            ));
             let tokens = q
                 .cosigners
                 .iter()
@@ -687,6 +745,8 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 &mut f,
                 &names,
                 &signers,
+                &bridge_signers,
+                quorum,
                 &mut |i| match crate::quorum::manual_dir(&q.cosigners[i].url) {
                     Some(dir) => {
                         if crate::quorum::write_manual_request(dir, &digest, &req)? {

@@ -358,3 +358,88 @@ fn f04_with_several_l1_one_on_another_chain_is_never_used() {
     assert_eq!(one.rpc("eth_blockNumber", json!([])).unwrap(), json!("0x64"));
     assert_eq!(methods(&good_seen), vec!["eth_blockNumber"]);
 }
+
+/// A local JSON-RPC endpoint (HTTP 200) that answers every request with `body` (a JSON-RPC error); the requests
+/// counted.
+fn json_rpc_error(body: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&raw[..i]).to_ascii_lowercase();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+                if raw.len() >= i + 4 + len {
+                    break;
+                }
+            }
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (url, asked)
+}
+
+/// F-04 (the team lead, 19/12): a rate limit said inside an HTTP 200 JSON-RPC error (code -32005, or "429" in the
+/// error) is no answer: the next endpoint is asked, and the one that answered is asked first from then on. Any other
+/// JSON-RPC error stays the endpoint's answer (a revert, even with "429" in its hex data).
+#[test]
+fn f04_a_rate_limit_in_a_json_rpc_error_passes_to_the_next_endpoint() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for body in [
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"limit exceeded"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"429 Too Many Requests"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"exceeded its compute units per second capacity"}}"#,
+    ] {
+        let (busy, busy_asked) = json_rpc_error(body);
+        let (good, seen) = endpoint(|_, _| json!("0x2105"));
+        let l1 = L1::via_any(&[busy, good.url.clone()], crate::rpc::Egress::Clearnet).unwrap();
+        let first = l1.rpc("eth_chainId", json!([]));
+        assert!(matches!(&first, Ok(v) if *v == json!("0x2105")), "{body}: the second endpoint answers: {first:?}");
+        assert_eq!(l1.rpc("eth_chainId", json!([])).unwrap(), json!("0x2105"));
+        assert_eq!(busy_asked.load(SeqCst), 1, "{body}: asked once, then passed over");
+        assert_eq!(seen.lock().unwrap().len(), 2, "{body}: the second endpoint kept");
+    }
+    // a revert whose hex data holds "429": the endpoint's answer, the next one not asked
+    let (reverting, asked) = json_rpc_error(r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0xe1966bdb00429"}}"#);
+    let (good, seen) = endpoint(|_, _| json!("0x2105"));
+    let l1 = L1::via_any(&[reverting, good.url.clone()], crate::rpc::Egress::Clearnet).unwrap();
+    let e = format!("{:#}", l1.rpc("eth_call", json!([{"to": "0x01"}, "latest"])).unwrap_err());
+    assert!(e.contains("execution reverted") && e.contains("0xe1966bdb00429"), "{e}");
+    assert_eq!((asked.load(SeqCst), seen.lock().unwrap().len()), (1, 0), "a revert is an answer");
+}
+
+/// F-04 (the team lead, 19/12): every endpoint answers a rate limit in a JSON-RPC error: the step fails with the LAST
+/// endpoint's own error, as one endpoint alone says it; LogScan's window is halved on it as with one endpoint.
+#[test]
+fn f04_every_endpoint_rate_limited_fails_with_the_last_ones_own_error() {
+    let (one, _) = json_rpc_error(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"query returned more than 10000 results"}}"#);
+    let (two, _) = json_rpc_error(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"block range is too wide (429 of 500 used)"}}"#);
+    let both = L1::via_any(&[one, two.clone()], crate::rpc::Egress::Clearnet).unwrap();
+    let alone = L1::via(&two, crate::rpc::Egress::Clearnet);
+    let e = both.rpc("eth_getLogs", json!([{}])).unwrap_err();
+    assert_eq!(e.to_string(), "eth_getLogs: block range is too wide (429 of 500 used)", "the last endpoint's own message");
+    assert_eq!(format!("{e:#}"), format!("{:#}", alone.rpc("eth_getLogs", json!([{}])).unwrap_err()), "as one endpoint alone");
+    // LogScan: the window halved, the error as with one endpoint
+    let w = crate::snapshot::Watched { token: [0x70; 20], old_bridge: [0x52; 20], minter: [0x5d; 20], bridge: [0x2b; 20] };
+    let scan = |rpc: &dyn crate::base_capture::BaseRpc| {
+        let s = std::sync::Mutex::new(crate::snapshot::LogScan::new(w, 1_000, 2_000));
+        let e = format!("{:#}", crate::snapshot::advance(&s, rpc, 10_000, 1).unwrap_err());
+        (e, s.into_inner().unwrap().window)
+    };
+    let (e_both, window) = scan(&both);
+    assert_eq!(window, 1_000, "the window halved");
+    assert_eq!((e_both, window), scan(&alone));
+}

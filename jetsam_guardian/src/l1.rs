@@ -345,7 +345,8 @@ impl L1 {
 
     /// F-04 (the user's GO, 18/12): the endpoints `urls` of one L1 (several `--l1`), asked in turn: the one that
     /// answered last first; one that cannot be reached, times out or answers an HTTP error (429) is passed over for the
-    /// next (a JSON-RPC error is an answer: returned as it is). One URL: [`L1::via`]. None: `None`.
+    /// next (a JSON-RPC error is an answer: returned as it is; but a rate limit in one, code -32005 or "429", is passed
+    /// over too). One URL: [`L1::via`]. None: `None`.
     pub fn via_any(urls: &[String], egress: crate::rpc::Egress) -> Option<Self> {
         let (first, more) = urls.split_first()?;
         Some(Self { more: more.to_vec(), ..Self::via(first, egress) })
