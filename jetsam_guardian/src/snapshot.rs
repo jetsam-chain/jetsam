@@ -675,7 +675,7 @@ fn amount_text(text: &str, what: &str) -> Result<u128, String> {
 /// The scan a state file gives back for `binding`, from `OVERLAP` blocks before its `next` (its logs there to be read
 /// again first), with `window` blocks a window; or why it is refused. `finalized_now`: the endpoint's finalized block
 /// when it is read before the scan (build).
-fn resumed(bytes: &[u8], binding: &ScanBinding, window: u64, finalized_now: Option<u64>) -> Result<(LogScan, u64), String> {
+fn resumed(bytes: &[u8], binding: &ScanBinding, window: u64, finalized_now: Option<u64>, relink: Option<&dyn Fn(u64) -> Result<(), String>>) -> Result<(LogScan, u64, bool), String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("unreadable ({e})"))?;
     match v["state"]["version"].as_u64() {
         Some(x) if x == u64::from(SCAN_STATE_VERSION) => {}
@@ -690,9 +690,20 @@ fn resumed(bytes: &[u8], binding: &ScanBinding, window: u64, finalized_now: Opti
     if s.chain_id != binding.chain_id {
         return Err(format!("bound to chain {}, not {}", s.chain_id, binding.chain_id));
     }
+    let mut linked = false;
     if watched != binding.watched {
         let names = |w: &Watched| format!("old wJTM 0x{}, old bridge 0x{}, minter 0x{}, bridge 0x{}", hex::encode(w.token), hex::encode(w.old_bridge), hex::encode(w.minter), hex::encode(w.bridge));
-        return Err(format!("bound to the {}, not the {}", names(&watched), names(&binding.watched)));
+        let same_old = watched.token == binding.watched.token && watched.old_bridge == binding.watched.old_bridge;
+        // the lead (20/12, rule (iii)): a state read before the new minter and bridge were deployed (they had no code,
+        // so no log) is linked to the deployed ones; one that holds a log of a minter or bridge never is
+        let Some(no_code_at) = relink.filter(|_| same_old) else {
+            return Err(format!("bound to the {}, not the {}", names(&watched), names(&binding.watched)));
+        };
+        if !s.records.is_empty() || !s.genesis.is_empty() {
+            return Err(format!("bound to the {}, and it holds logs of its minter or bridge: never linked to the {}", names(&watched), names(&binding.watched)));
+        }
+        no_code_at(s.finalized).map_err(|e| format!("bound to the {}, not linked to the {}: {e}", names(&watched), names(&binding.watched)))?;
+        linked = true;
     }
     if s.from != binding.from {
         return Err(format!("bound to the first block {}, not {}", s.from, binding.from));
@@ -742,9 +753,9 @@ fn resumed(bytes: &[u8], binding: &ScanBinding, window: u64, finalized_now: Opti
         genesis: s.genesis.iter().copied().filter(below).collect(),
         finalized: Some(s.finalized),
         overlap,
-        ..LogScan::new(watched, s.from, window)
+        ..LogScan::new(binding.watched, s.from, window)
     };
-    Ok((scan, s.next))
+    Ok((scan, s.next, linked))
 }
 
 /// One endpoint's scan state file in a state directory (`jg-snapshot build --scan-state`, `[cosign] scan_state_dir`):
@@ -774,18 +785,31 @@ impl StateFile {
     /// before any reading at B; no state: from the first block; a state refused (unreadable, an unknown version, a bad
     /// sha256, bound to another chain, contracts, first block or endpoint, above a finalized block): said, removed, and
     /// from the first block. `finalized_now`: the endpoint's finalized block, when read before (build).
+    /// [`StateFile::start`], and a state read before the new minter and bridge were deployed (`jg-snapshot prescan`
+    /// with addresses to be linked) linked to the binding's, the lead's rule (iii) (20/12): the same old wJTM and old
+    /// bridge, no log of a minter or bridge in it, and `no_code_at(the state's finalized block)` Ok (the endpoint says
+    /// the new minter and bridge had no code there). Else refused as any other binding.
+    pub fn start_relinking(&mut self, window: u64, finalized_now: Option<u64>, no_code_at: &dyn Fn(u64) -> Result<(), String>, say: &mut dyn FnMut(&str)) -> LogScan {
+        self.start_with(window, finalized_now, Some(no_code_at), say)
+    }
+
     pub fn start(&mut self, window: u64, finalized_now: Option<u64>, say: &mut dyn FnMut(&str)) -> LogScan {
+        self.start_with(window, finalized_now, None, say)
+    }
+
+    fn start_with(&mut self, window: u64, finalized_now: Option<u64>, relink: Option<&dyn Fn(u64) -> Result<(), String>>, say: &mut dyn FnMut(&str)) -> LogScan {
         let from = self.binding.from;
         let fresh = LogScan::new(self.binding.watched, from, window);
         let refused = match std::fs::read(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fresh,
             Err(e) => format!("unreadable ({e})"),
-            Ok(bytes) => match resumed(&bytes, &self.binding, window, finalized_now) {
-                Ok((scan, next)) => {
-                    self.kept = Some(next);
+            Ok(bytes) => match resumed(&bytes, &self.binding, window, finalized_now, relink) {
+                Ok((scan, next, linked)) => {
+                    self.kept = if linked { None } else { Some(next) };
                     say(&format!(
-                        "scan state {} resumed: read up to block {}; blocks {}..={} read again first (the same logs, else the state is discarded)",
+                        "scan state {} resumed{}: read up to block {}; blocks {}..={} read again first (the same logs, else the state is discarded)",
                         self.path.display(),
+                        if linked { " and linked to the deployed minter and bridge (they had no code at its finalized block)" } else { "" },
                         next - 1,
                         scan.next,
                         next - 1
@@ -1091,6 +1115,18 @@ pub fn watched_of(rpc: &dyn BaseRpc, chain_id: u64, minter: &[u8; 20], bridge: &
     })
 }
 
+/// The lead's rule (iii) (20/12): `contracts` had no code at block `at` on this endpoint (asked with eth_getCode at
+/// that block; a refusal, such as a pruned state, is an error: the state is not linked).
+pub fn no_code_at(rpc: &dyn BaseRpc, contracts: &[[u8; 20]], at: u64) -> Result<(), String> {
+    for c in contracts {
+        let code = rpc.rpc("eth_getCode", json!([hex0x(c), format!("0x{at:x}")])).map_err(|e| format!("eth_getCode of 0x{} at block {at}: {e:#}", hex::encode(c)))?;
+        if code.as_str() != Some("0x") {
+            return Err(format!("0x{} has code at block {at}", hex::encode(c)));
+        }
+    }
+    Ok(())
+}
+
 /// What the scanner is set to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanConfig {
@@ -1137,7 +1173,12 @@ fn run_endpoint(e: &Endpoint, cfg: &ScanConfig, stop: &AtomicBool, keep: Option<
                     // the lead (19/12): resumed from its state (its overlap read again first), else from the first block
                     Some((dir, url, log)) => {
                         let binding = ScanBinding { chain_id: cfg.chain_id, watched: w, from: cfg.from, endpoint: url.clone() };
-                        kept.insert(StateFile::new(dir, binding)).start(cfg.window, None, &mut |l| log(&format!("snapshot scan {}: {l}", e.name)))
+                        kept.insert(StateFile::new(dir, binding)).start_relinking(
+                            cfg.window,
+                            None,
+                            &|at| no_code_at(&*e.rpc, &[cfg.minter, cfg.bridge], at),
+                            &mut |l| log(&format!("snapshot scan {}: {l}", e.name)),
+                        )
                     }
                 };
                 let _ = e.scan.set(Mutex::new(scan));

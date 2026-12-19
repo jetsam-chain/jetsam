@@ -230,7 +230,10 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
     let binding = ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() };
     let mut kept = w.scan_state.as_deref().map(|dir| StateFile::new(dir, binding));
     let mut first = match kept.as_mut() {
-        Some(k) => k.start(w.log_window, Some(fin), &mut |l| say(&format!("Base endpoint {name}: {l}"))),
+        // the lead (20/12): a prescan's state with addresses to be linked, linked by rule (iii)
+        Some(k) => k.start_relinking(w.log_window, Some(fin), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| {
+            say(&format!("Base endpoint {name}: {l}"))
+        }),
         None => LogScan::new(watched, w.from_block, w.log_window),
     };
     first.finalized = Some(fin);
@@ -319,7 +322,7 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
     };
     let watched = crate::snapshot::Watched { token: w.old_wjtm, old_bridge: w.old_bridge, minter: w.minter, bridge: w.bridge };
     let mut file = StateFile::new(dir, ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() });
-    let mut first = file.start(w.log_window, Some(fin), &mut |l| tell(l));
+    let mut first = file.start_relinking(w.log_window, Some(fin), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| tell(l));
     first.finalized = Some(fin);
     let scan = std::sync::Mutex::new(first);
     let keep = |file: &mut StateFile| {

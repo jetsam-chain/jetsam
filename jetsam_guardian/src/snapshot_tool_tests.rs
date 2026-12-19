@@ -80,6 +80,8 @@ struct Base {
     max_logs_range: Option<u64>,
     /// Every eth_getLogs asked (fromBlock, toBlock), refused or not.
     ranges: Mutex<Vec<(u64, u64)>>,
+    /// The block the new minter and bridge have code from (eth_getCode of them answered at any block).
+    contracts_at: u64,
 }
 
 /// The first `n` holders of §16.7, each minted its amount before initGenesis; initGenesis at G0, the supply
@@ -104,6 +106,7 @@ fn base(n: usize) -> Base {
         asked: Mutex::new(Vec::new()),
         max_logs_range: None,
         ranges: Mutex::new(Vec::new()),
+        contracts_at: 0,
     }
 }
 
@@ -119,6 +122,10 @@ impl BaseRpc for Base {
             }
             "eth_getCode" => {
                 let a = crate::fill::parse20(params[0].as_str().unwrap_or_default())?;
+                if a == MINTER || a == BRIDGE {
+                    let at = crate::l1::hex_u64(&params[1])?;
+                    return Ok(json!(if at >= self.contracts_at { "0x6080" } else { "0x" }));
+                }
                 assert_eq!(params[1], json!(format!("0x{B:x}")), "the code read at B");
                 Ok(json!(self.code.get(&a).copied().unwrap_or("0x")))
             }
@@ -162,7 +169,15 @@ impl BaseRpc for Base {
                 if self.max_logs_range.is_some_and(|m| to - from + 1 > m) {
                     anyhow::bail!("HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large");
                 }
-                Ok(Value::Array(self.logs.iter().filter(|(b, _)| (from..=to).contains(b)).map(|(_, l)| l.clone()).collect()))
+                // the logs of the contracts asked only, as an endpoint answers
+                let asked: Vec<String> = params[0]["address"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_lowercase).collect()).unwrap_or_default();
+                Ok(Value::Array(
+                    self.logs
+                        .iter()
+                        .filter(|(b, l)| (from..=to).contains(b) && asked.contains(&l["address"].as_str().unwrap_or_default().to_lowercase()))
+                        .map(|(_, l)| l.clone())
+                        .collect(),
+                ))
             }
             other => anyhow::bail!("{other} not served"),
         }
@@ -1372,4 +1387,56 @@ fn a_prescan_retries_halves_a_refused_range_and_needs_a_state_dir() {
     let e = format!("{:#}", r.unwrap_err());
     assert!(e.contains("down") && e.contains(&format!("{PRESCAN_TRIES} failures in a row")), "{e}");
     assert!(said.iter().any(|l| l.contains("--base[0]") && l.contains("3900")), "{said:?}");
+}
+
+/// The lead's rule (iii) (20/12): the prescan of the days before the pause runs before the new minter and bridge are
+/// deployed, with addresses to be linked (0x01…, 0x02…): its state holds the old wJTM's Transfer logs only. The build
+/// at B, the contracts deployed after the state's finalized block, links it (their code absent there, asked on each
+/// endpoint) and resumes it: the full build's file, byte for byte.
+#[test]
+fn a_prescan_with_addresses_to_be_linked_is_resumed_by_the_build_with_the_deployed_ones() {
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert, e.contracts_at) = (1_900, Some("0x"), 1_950);
+    }
+    let (r, said) = prescan_said(&e0, &e1, &Wanted { minter: [0x01; 20], bridge: [0x02; 20], ..kept.clone() });
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![1_900, 1_900]);
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert) = (FINAL, None);
+        e.ranges.lock().unwrap().clear();
+    }
+    let (resumed, said) = build_said(&e0, &e1, &kept);
+    let resumed = resumed.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    for name in ["--base[0]", "--base[1]"] {
+        assert!(said.iter().any(|l| l.contains(name) && l.contains("linked to the deployed minter and bridge")), "{name}: {said:?}");
+        assert_eq!(kept_state(&dir.path().join("scan"), name).1.state.minter, MINTER, "{name}: kept with the deployed minter");
+    }
+    assert_eq!(serde_json::to_vec_pretty(&resumed).unwrap(), serde_json::to_vec_pretty(&full).unwrap(), "the full build's file, byte for byte");
+}
+
+/// The lead's rule (iii) (20/12): a prescan with addresses to be linked that read past the new contracts' deployment
+/// (their code present at its finalized block) is never linked: refused, every block read again, the same file.
+#[test]
+fn a_prescan_read_past_the_deployment_is_not_linked() {
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert, e.contracts_at) = (1_900, Some("0x"), 1_800);
+    }
+    let (r, said) = prescan_said(&e0, &e1, &Wanted { minter: [0x01; 20], bridge: [0x02; 20], ..kept.clone() });
+    assert!(r.is_ok(), "{said:?}");
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert) = (FINAL, None);
+        e.ranges.lock().unwrap().clear();
+    }
+    let (resumed, said) = build_said(&e0, &e1, &kept);
+    let resumed = resumed.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    assert!(said.iter().any(|l| l.contains("REFUSED") && l.contains("has code at block 1900")), "{said:?}");
+    assert_eq!((logs_asked(&e0).len(), logs_asked(&e1).len()), (41, 41), "every block read again");
+    assert_eq!(serde_json::to_vec_pretty(&resumed).unwrap(), serde_json::to_vec_pretty(&full).unwrap());
 }

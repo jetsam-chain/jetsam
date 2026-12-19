@@ -915,3 +915,56 @@ fn a_restarted_scanner_resumes_from_its_state_and_reads_only_the_overlap_and_the
     }
     assert!(lock(&RESTARTED_SAID).iter().any(|l| l.contains("base_rpcs[0]") && l.contains("resumed")), "{:?}", lock(&RESTARTED_SAID));
 }
+
+/// The lead's decision (20/12, rule (iii)): a state read before the new minter and bridge were deployed (a prescan
+/// with addresses to be linked) is linked to the deployed ones by `start_relinking` only if (i) it holds no log of a
+/// minter or bridge (no GenesisSupplyRecorded, no BridgeGenesis), (ii) its old wJTM and old bridge are the binding's
+/// (the minter's own, read by watched_of), (iii) the endpoint says the new minter and bridge had no code at the
+/// state's finalized block. Else refused and every block read again. `start` never links.
+#[test]
+fn a_state_read_before_the_new_contracts_is_linked_to_them_only_without_their_logs_and_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://a.example.org/k";
+    let early = Watched { minter: [0x01; 20], bridge: [0x02; 20], ..watched() };
+    let write = |w: Watched, scan: LogScan| {
+        let mut f = StateFile::new(dir.path(), ScanBinding { watched: w, ..binding(url) });
+        f.keep(&Mutex::new(scan), &mut |_| {}).expect("written");
+    };
+    let before_g0 = || {
+        let mut s = LogScan { watched: early, ..scan_of(honest_events().into_iter().filter(|e| matches!(e, Event::Transfer(_))).collect(), 1_900) };
+        s.finalized = Some(1_900);
+        s
+    };
+    let start = |b: ScanBinding, code_at: &dyn Fn(u64) -> Result<(), String>, relink: bool| {
+        let mut said = Vec::new();
+        let mut f = StateFile::new(dir.path(), b);
+        let scan = if relink { f.start_relinking(10_000, None, code_at, &mut |l| said.push(l.to_string())) } else { f.start(10_000, None, &mut |l| said.push(l.to_string())) };
+        (scan, said.join(" | "))
+    };
+    let none = |_: u64| -> Result<(), String> { Ok(()) };
+    // linked: resumed with the deployed contracts, its overlap read again with them
+    write(early, before_g0());
+    let asked = std::cell::Cell::new(None);
+    let (scan, said) = start(binding(url), &|at| { asked.set(Some(at)); Ok(()) }, true);
+    assert_eq!(asked.get(), Some(1_900), "the new contracts' code asked at the state's finalized block");
+    assert!(said.contains("linked") && scan.overlap.is_some() && scan.watched == watched(), "{said}");
+    assert_eq!(scan.next, FROM, "{said}");
+    // `start` never links
+    write(early, before_g0());
+    let (scan, said) = start(binding(url), &none, false);
+    assert!(said.contains("REFUSED") && scan.next == FROM && scan.overlap.is_none(), "{said}");
+    // (iii) code at the state's finalized block: refused
+    write(early, before_g0());
+    let (scan, said) = start(binding(url), &|at| Err(format!("the new bridge has code at block {at}")), true);
+    assert!(said.contains("REFUSED") && said.contains("has code at block 1900") && scan.overlap.is_none(), "{said}");
+    // (i) a state that holds a GenesisSupplyRecorded or a BridgeGenesis: refused
+    write(early, LogScan { watched: early, finalized: Some(FINAL), ..scan_of(honest_events(), FINAL) });
+    let (scan, said) = start(binding(url), &none, true);
+    assert!(said.contains("REFUSED") && said.contains("holds logs of its minter or bridge") && scan.overlap.is_none(), "{said}");
+    // (ii) another old wJTM or old bridge: refused
+    for w in [Watched { token: [0x71; 20], ..early }, Watched { old_bridge: [0x53; 20], ..early }] {
+        write(w, LogScan { watched: w, ..before_g0() });
+        let (scan, said) = start(binding(url), &none, true);
+        assert!(said.contains("REFUSED") && said.contains("bound to the old wJTM") && scan.overlap.is_none(), "{said}");
+    }
+}
