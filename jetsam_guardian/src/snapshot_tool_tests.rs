@@ -71,6 +71,9 @@ struct Base {
     /// The new bridge's `signers()` and `QUORUM()` (read at B).
     bridge_signers: Vec<[u8; 20]>,
     quorum: u128,
+    /// N-13: the new bridge's `snapshotter()`, its minter; every eth_call's target and selector kept.
+    snapshotter: [u8; 20],
+    calls: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -91,6 +94,8 @@ fn base(n: usize) -> Base {
         revert: None,
         bridge_signers: listed(),
         quorum: 3,
+        snapshotter: MINTER,
+        calls: Mutex::new(Vec::new()),
         asked: Mutex::new(Vec::new()),
     }
 }
@@ -115,6 +120,7 @@ impl BaseRpc for Base {
                 let data = hex::decode(params[0]["data"].as_str().unwrap_or_default().trim_start_matches("0x"))?;
                 let sel: [u8; 4] = data[..4].try_into()?;
                 let is = |s: &str| sel == crate::l1::selector(s);
+                self.calls.lock().unwrap().push(format!("eth_call to {} 0x{}", hex0x(&to), hex::encode(sel)));
                 if to == MINTER && is("claimed(address)") {
                     let h: [u8; 20] = data[16..36].try_into()?;
                     return Ok(json!(word(u128::from(self.claimed.contains(&h)))));
@@ -128,6 +134,7 @@ impl BaseRpc for Base {
                 let v: u128 = match () {
                     _ if to == BRIDGE && is("signers()") => return Ok(json!(format!("0x{}", self.bridge_signers.iter().map(|a| topic(a)[2..].to_string()).collect::<String>()))),
                     _ if to == BRIDGE && is("QUORUM()") => self.quorum,
+                    _ if to == BRIDGE && is("snapshotter()") => return Ok(json!(topic(&self.snapshotter))),
                     _ if to == MINTER && is("oldToken()") => return Ok(json!(topic(&TOKEN))),
                     _ if to == MINTER && is("oldBridge()") => return Ok(json!(topic(&OLD_BRIDGE))),
                     _ if to == MINTER && is("snapshotBurnIndex()") => 0,
@@ -148,6 +155,12 @@ impl BaseRpc for Base {
             }
             other => anyhow::bail!("{other} not served"),
         }
+    }
+
+    /// N-03: a JSON-RPC batch, each call answered as alone (kept as `batch of n` in `asked`).
+    fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
+        self.asked.lock().unwrap().push(format!("batch of {}", calls.len()));
+        calls.iter().map(|(m, p)| self.rpc(m, p.clone())).collect()
     }
 }
 
@@ -293,6 +306,79 @@ fn a_contract_holder_is_flagged_and_kept() {
     assert!(said.iter().any(|l| l.contains("F-10.4") && l.contains(&hex::encode(holder(2)))), "{said:?}");
 }
 
+/// N-03: an endpoint that serves `eth_getCode` alone or in batches, counting the requests (a batch is one) and the
+/// code reads; `contracts` have code; `refuse_batches`: every batch is answered an error.
+struct CodeCounter {
+    contracts: BTreeSet<[u8; 20]>,
+    refuse_batches: bool,
+    requests: Cell<usize>,
+    reads: Cell<usize>,
+}
+
+impl CodeCounter {
+    fn new(contracts: &[[u8; 20]], refuse_batches: bool) -> Self {
+        CodeCounter { contracts: contracts.iter().copied().collect(), refuse_batches, requests: Cell::new(0), reads: Cell::new(0) }
+    }
+
+    fn code(&self, params: &Value) -> anyhow::Result<Value> {
+        assert_eq!(params[1], json!(format!("0x{B:x}")), "the code read at B");
+        self.reads.set(self.reads.get() + 1);
+        let a = crate::fill::parse20(params[0].as_str().unwrap_or_default())?;
+        Ok(json!(if self.contracts.contains(&a) { "0x6080604052" } else { "0x" }))
+    }
+}
+
+impl BaseRpc for CodeCounter {
+    fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.requests.set(self.requests.get() + 1);
+        anyhow::ensure!(method == "eth_getCode", "{method} not served");
+        self.code(&params)
+    }
+
+    fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
+        self.requests.set(self.requests.get() + 1);
+        anyhow::ensure!(!self.refuse_batches, "no JSON-RPC batch here ({} calls)", calls.len());
+        calls.iter().map(|(m, p)| if *m == "eth_getCode" { self.code(p) } else { anyhow::bail!("{m} not served") }).collect()
+    }
+}
+
+/// N-03 (the lead's decision): the code of 50 000 holders on two endpoints is read in batches of CODE_BATCH (100): at
+/// most 2 × ⌈50 000 / 100⌉ = 1 000 requests (500 an endpoint), instead of one request per holder and per endpoint
+/// (100 000); every holder still asked on every endpoint, and the contracts found.
+#[test]
+fn the_code_of_fifty_thousand_holders_is_read_in_bounded_batches() {
+    const H: usize = 50_000;
+    let holders: Vec<[u8; 20]> = (0..H as u32).map(|i| {
+        let mut a = [0u8; 20];
+        a[16..].copy_from_slice(&(i + 1).to_be_bytes());
+        a
+    }).collect();
+    let contracts = [holders[7], holders[31_337], holders[H - 1]];
+    let (e0, e1) = (CodeCounter::new(&contracts, false), CodeCounter::new(&contracts, false));
+    let found = contracts_at(&[("--base[0]", &e0 as &dyn BaseRpc), ("--base[1]", &e1)], &holders, B).unwrap();
+    assert_eq!(found, contracts.iter().copied().collect::<BTreeSet<_>>());
+    let bound = H.div_ceil(CODE_BATCH);
+    assert_eq!(CODE_BATCH, 100);
+    assert!(e0.requests.get() <= bound && e1.requests.get() <= bound, "requests: {} and {}, bound {bound} an endpoint", e0.requests.get(), e1.requests.get());
+    assert!(e0.requests.get() + e1.requests.get() <= 1_000, "{} requests in all", e0.requests.get() + e1.requests.get());
+    assert_eq!((e0.reads.get(), e1.reads.get()), (H, H), "every holder asked on every endpoint");
+}
+
+/// N-03: a batch an endpoint refuses is not asked again holder by holder (the bound holds); the other endpoint's
+/// answer is enough; refused on every endpoint, the build stops and says why.
+#[test]
+fn a_code_batch_refused_everywhere_stops_and_is_never_asked_holder_by_holder() {
+    let holders: Vec<[u8; 20]> = (1..=250u8).map(|d| [d; 20]).collect();
+    let (refuses, serves) = (CodeCounter::new(&[[9; 20]], true), CodeCounter::new(&[[9; 20]], false));
+    let found = contracts_at(&[("--base[0]", &refuses as &dyn BaseRpc), ("--base[1]", &serves)], &holders, B).unwrap();
+    assert_eq!(found, [[9u8; 20]].into_iter().collect::<BTreeSet<_>>());
+    assert_eq!((refuses.requests.get(), serves.requests.get()), (3, 3), "three batches of at most 100 on each");
+    let (r0, r1) = (CodeCounter::new(&[], true), CodeCounter::new(&[], true));
+    let why = format!("{:#}", contracts_at(&[("--base[0]", &r0 as &dyn BaseRpc), ("--base[1]", &r1)], &holders, B).unwrap_err());
+    assert!(why.contains("no endpoint answered") && why.contains("--base[0]") && why.contains("--base[1]"), "{why}");
+    assert_eq!((r0.requests.get(), r1.requests.get()), (1, 1), "stopped at the first batch no endpoint answered");
+}
+
 // ---------------------------------------------------------------- collect
 
 fn keys() -> Vec<HotKey> {
@@ -332,9 +418,14 @@ fn served(base: Base) -> (String, std::sync::Arc<Base>) {
                     break serde_json::from_slice(&raw[i + 4..i + 4 + len]).unwrap_or(Value::Null);
                 }
             };
-            let body = match serving.rpc(req["method"].as_str().unwrap_or_default(), req["params"].clone()) {
-                Ok(v) => json!({"jsonrpc": "2.0", "id": 1, "result": v}),
-                Err(e) => json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": format!("{e:#}")}}),
+            let answer = |req: &Value| match serving.rpc(req["method"].as_str().unwrap_or_default(), req["params"].clone()) {
+                Ok(v) => json!({"jsonrpc": "2.0", "id": req["id"], "result": v}),
+                Err(e) => json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": format!("{e:#}")}}),
+            };
+            // N-03: a JSON-RPC batch (build reads the holders' code in batches) is answered call by call
+            let body = match &req {
+                Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+                one => answer(one),
             }
             .to_string();
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -712,6 +803,17 @@ fn the_deposit_dry_run_says_the_revert_by_its_name() {
     assert_eq!(simulate(&ok, &MINTER, &deposit_root_call(&f.request.snapshot().unwrap(), &[])), Ok(()));
 }
 
+/// `RecordedThisPause()` (contracts 9650f8c, SnapshotMinter.sol:95) is said by its name in a dry run's revert;
+/// `cast sig "RecordedThisPause()"` (foundry 1.4.4, 19/12) = 0x17251b3a.
+#[test]
+fn a_recorded_this_pause_revert_is_said_by_its_name() {
+    assert_eq!(hex::encode(crate::l1::selector("RecordedThisPause()")), "17251b3a");
+    let f = file_of(3);
+    let e = Base { revert: Some("0x17251b3a"), ..base(3) };
+    let s = simulate(&e, &MINTER, &deposit_root_call(&f.request.snapshot().unwrap(), &[]));
+    assert!(matches!(&s, Err(why) if why.ends_with(": RecordedThisPause()")), "{s:?}");
+}
+
 /// `cast calldata "claimMany(address[],uint256[],bytes32[][])" "[0x11…11,0x22…22,0x33…33]" "[1,2,3]"
 /// "[[],[0xaa…aa],[0xbb…bb,0xcc…cc]]"` (foundry 1.4.4, 19/12): selector 0xbc4d5467, 676 bytes, `| cast keccak` =
 /// 0x38c5b9126a2147ddff153aabdf66506ffa6da54d9025d614b4516391eac84247.
@@ -789,4 +891,58 @@ fn deposit_and_claim_send_on_8453_without_mainnet_are_refused_before_any_signing
     }
     assert_eq!(connections, 0, "no request reached Base");
     assert!(!dir.path().join("state").exists(), "nothing written for a send");
+}
+
+// ---------------------------------------------------------------- N-13: the minter the file sends to
+
+/// `deposit` or `claim` (`cmd`, a dry run) of the signed file of three holders on the endpoints `bases` (served on
+/// loopback ports): its error, and whether any of them was asked an eth_call to the file's minter (a simulation, a
+/// `claimed` read).
+fn dry_run_on(cmd: &str, bases: Vec<Base>) -> (Option<String>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snapshot.json");
+    std::fs::write(&file, serde_json::to_vec_pretty(&signed_file()).unwrap()).unwrap();
+    let served: Vec<(String, std::sync::Arc<Base>)> = bases.into_iter().map(served).collect();
+    let mut args: Vec<String> = [cmd, "--snapshot", &file.display().to_string()].iter().map(|a| a.to_string()).collect();
+    for (url, _) in &served {
+        args.extend(["--base".to_string(), url.clone()]);
+    }
+    let e = cli(&args).err().map(|e| format!("{e:#}"));
+    let to_minter = format!("eth_call to {}", hex0x(&MINTER));
+    let minter_asked = served.iter().any(|(_, b)| b.calls.lock().unwrap().iter().any(|a| a.starts_with(&to_minter)));
+    (e, minter_asked)
+}
+
+/// N-13 (the lead's decision): deposit and claim send to the file's minter only once the new bridge's `snapshotter()`,
+/// read on two Base endpoints that agree, is that minter: another one stops the command before any simulation or send,
+/// the dry run included, both named.
+#[test]
+fn deposit_and_claim_stop_when_the_files_minter_is_not_the_bridges_snapshotter() {
+    let other = [0x5e; 20];
+    for cmd in ["deposit", "claim"] {
+        let (e, minter_asked) = dry_run_on(cmd, vec![Base { snapshotter: other, ..base(3) }, Base { snapshotter: other, ..base(3) }]);
+        assert!(
+            e.as_deref().is_some_and(|e| e.contains("snapshotter()") && e.contains(&hex::encode(MINTER)) && e.contains(&hex::encode(other))),
+            "{cmd}: {e:?}"
+        );
+        assert!(!minter_asked, "{cmd}: the file's minter was asked before the check");
+        // the bridge's snapshotter() is the file's minter: the dry run goes on to the minter
+        let (e, minter_asked) = dry_run_on(cmd, vec![base(3), base(3)]);
+        assert!(e.is_none() && minter_asked, "{cmd}: {e:?}");
+    }
+}
+
+/// N-13: two Base endpoints that disagree on the bridge's `snapshotter()` stop deposit and claim (F-04), both named;
+/// one endpoint alone is not two that agree: stopped too (deposit already stopped there on QUORUM(), a lock; claim
+/// did not read Base twice).
+#[test]
+fn deposit_and_claim_stop_when_the_snapshotter_is_not_read_on_two_endpoints_that_agree() {
+    for cmd in ["deposit", "claim"] {
+        let (e, minter_asked) = dry_run_on(cmd, vec![base(3), Base { snapshotter: [0x5e; 20], ..base(3) }]);
+        assert!(e.as_deref().is_some_and(|e| e.contains("snapshotter()") && e.contains("disagree")), "{cmd}: {e:?}");
+        assert!(!minter_asked, "{cmd}: the file's minter was asked");
+        let (e, minter_asked) = dry_run_on(cmd, vec![base(3)]);
+        assert!(e.as_deref().is_some_and(|e| e.contains("two independent ones are needed")), "{cmd}, one endpoint: {e:?}");
+        assert!(!minter_asked, "{cmd}, one endpoint: the file's minter was asked");
+    }
 }

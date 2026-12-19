@@ -51,8 +51,9 @@ pub const CLAIM_BATCH: usize = 50;
 const BUILD_WINDOW: u64 = 10_000;
 /// build: an endpoint whose scan fails this many times in a row is set aside.
 const BUILD_SCAN_TRIES: u64 = 6;
-/// `SnapshotMinter`'s custom errors (SnapshotMinter.sol:84-99, none with arguments), named in a dry run's revert.
-const MINTER_ERRORS: [&str; 16] = [
+/// `SnapshotMinter`'s custom errors (SnapshotMinter.sol:85-101 at contracts 9650f8c, none with arguments), named in a
+/// dry run's revert.
+const MINTER_ERRORS: [&str; 17] = [
     "SnapshotTaken",
     "SnapshotExpired",
     "NoQuorum",
@@ -63,6 +64,7 @@ const MINTER_ERRORS: [&str; 16] = [
     "BadSnapshot",
     "SupplyRose",
     "SupplyRoseSinceLastRecord",
+    "RecordedThisPause",
     "NoRoot",
     "AlreadyClaimed",
     "BadProof",
@@ -269,10 +271,14 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     anyhow::ensure!(crate::snapshot::root_of(&leaves) == Some(root), "the leaves do not give the scan's root (no file written)");
     let mut out = Vec::with_capacity(leaves.len());
     let mut contracts = Vec::new();
+    // N-03: every holder's code at B, in batches (not one request a holder and an endpoint)
+    let named: Vec<(&str, &dyn BaseRpc)> = reads.iter().map(|r| (r.at.name.as_str(), r.rpc)).collect();
+    let holders: Vec<[u8; 20]> = balances.keys().copied().collect();
+    let code_at_b = contracts_at(&named, &holders, b)?;
     for (k, (holder, amount)) in balances.iter().enumerate() {
         let proof = crate::snapshot::proof_of(&leaves, k);
         anyhow::ensure!(crate::snapshot::verify(&proof, &root, &leaves[k]), "the proof of 0x{} does not verify (no file written)", hex::encode(holder));
-        let contract = is_contract_at(&reads, holder, b)?;
+        let contract = code_at_b.contains(holder);
         if contract {
             say(&format!(
                 "F-10.4 0x{} holds {amount} µJTM at block {b} and is a CONTRACT (its code is not empty): its leaf is kept; \
@@ -308,23 +314,44 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     })
 }
 
-/// F-10.4: `holder`'s code at block `b` is not empty on an endpoint read (each one asked; none answering: an error).
-fn is_contract_at(reads: &[Reading], holder: &[u8; 20], b: u64) -> anyhow::Result<bool> {
-    let mut answered = false;
-    let mut why = Vec::new();
-    for r in reads {
-        match r.rpc.rpc("eth_getCode", json!([hex0x(holder), format!("0x{b:x}")])) {
-            Ok(v) => {
-                answered = true;
-                if v.as_str().is_some_and(|c| !c.trim_start_matches("0x").is_empty()) {
-                    return Ok(true);
+/// N-03: the code reads of `build`, in JSON-RPC batches of this many `eth_getCode` (as `basezk`'s `eth_call`s).
+pub const CODE_BATCH: usize = 100;
+
+/// F-10.4, N-03: the `holders` whose code at block `b` is not empty on an endpoint, read in JSON-RPC batches of
+/// [`CODE_BATCH`] on each endpoint: at most ⌈holders / CODE_BATCH⌉ requests an endpoint, whatever the number of
+/// holders. A batch an endpoint refuses (or answers in part) is not asked again call by call (that is one request a
+/// holder again): another endpoint's answer is enough; a batch no endpoint answered stops the build, each endpoint's
+/// reason said.
+pub fn contracts_at(endpoints: &[(&str, &dyn BaseRpc)], holders: &[[u8; 20]], b: u64) -> anyhow::Result<std::collections::BTreeSet<[u8; 20]>> {
+    let mut out = std::collections::BTreeSet::new();
+    let tag = format!("0x{b:x}");
+    for chunk in holders.chunks(CODE_BATCH) {
+        let calls: Vec<(&str, serde_json::Value)> = chunk.iter().map(|h| ("eth_getCode", json!([hex0x(h), tag]))).collect();
+        let mut answered = false;
+        let mut why = Vec::new();
+        for (name, rpc) in endpoints {
+            match rpc.rpc_batch(&calls) {
+                Ok(codes) if codes.len() == chunk.len() => {
+                    answered = true;
+                    for (h, code) in chunk.iter().zip(&codes) {
+                        if code.as_str().is_some_and(|c| !c.trim_start_matches("0x").is_empty()) {
+                            out.insert(*h);
+                        }
+                    }
                 }
+                Ok(codes) => why.push(format!("{name}: {} answers to a batch of {}", codes.len(), chunk.len())),
+                Err(e) => why.push(format!("{name}: {e:#}")),
             }
-            Err(e) => why.push(format!("{}: {e:#}", r.at.name)),
         }
+        anyhow::ensure!(
+            answered,
+            "the code of {} holders from 0x{} at block {b}: no endpoint answered their batch ({})",
+            chunk.len(),
+            hex::encode(chunk[0]),
+            why.join("; ")
+        );
     }
-    anyhow::ensure!(answered, "the code of 0x{} at block {b}: no endpoint answered ({})", hex::encode(holder), why.join("; "));
-    Ok(false)
+    Ok(out)
 }
 
 /// `collect` (see the module): asks co-signer `i` (`names[i]`, expected to sign as `signers[i]`) with `ask(i)`, round
@@ -478,6 +505,44 @@ pub fn bridge_signers_agreed(endpoints: &[(String, &dyn BaseRpc)], chain_id: u64
             "the Base endpoints {} and {name} disagree on the bridge {}'s signers() or QUORUM() at block {b} (F-04): stopped",
             read[0].0,
             hex0x(bridge)
+        );
+    }
+    Ok(read.swap_remove(0).1)
+}
+
+/// N-13: the new bridge's minter, its `snapshotter()` (an immutable: the minter it created), by eth_call at block `b`.
+pub fn bridge_snapshotter_at(rpc: &dyn BaseRpc, bridge: &[u8; 20], b: u64) -> anyhow::Result<[u8; 20]> {
+    let v = rpc.rpc("eth_call", json!([{"to": hex0x(bridge), "data": hex0x(&crate::l1::selector("snapshotter()"))}, format!("0x{b:x}")]))?;
+    let w = hex::decode(v.as_str().unwrap_or_default().trim_start_matches("0x")).map_err(|e| anyhow::anyhow!("snapshotter() of the bridge {} at block {b}: {e}", hex0x(bridge)))?;
+    anyhow::ensure!(w.len() == 32 && w[..12] == [0u8; 12], "snapshotter() of the bridge {} at block {b} answered {}: not an address", hex0x(bridge), hex0x(&w));
+    Ok(w[12..].try_into().expect("20 bytes"))
+}
+
+/// N-13 (the lead's decision): [`bridge_snapshotter_at`] read on every endpoint as [`bridge_signers_agreed`] reads: one
+/// on another chain than `chain_id` stops the reading; one that does not answer is set aside; two at least must answer
+/// and all those that answer must agree, else the reading stops, the two endpoints named.
+pub fn bridge_snapshotter_agreed(endpoints: &[(String, &dyn BaseRpc)], chain_id: u64, bridge: &[u8; 20], b: u64) -> anyhow::Result<[u8; 20]> {
+    let mut readings = Vec::with_capacity(endpoints.len());
+    for (name, rpc) in endpoints {
+        let reading = match rpc.rpc("eth_chainId", json!([])).and_then(|v| crate::l1::hex_u64(&v)) {
+            Err(e) => Err(format!("{e:#}")),
+            Ok(c) => {
+                anyhow::ensure!(c == chain_id, "Base endpoint {name} is chain {c}, not the file's request chain {chain_id}");
+                bridge_snapshotter_at(*rpc, bridge, b).map_err(|e| format!("{e:#}"))
+            }
+        };
+        readings.push((name.clone(), reading));
+    }
+    let (mut read, _) =
+        crate::snapshot::read_through(readings, b).map_err(|r| anyhow::anyhow!("the bridge {}'s snapshotter() at block {b}: {}", hex0x(bridge), r.code()))?;
+    for (name, m) in &read[1..] {
+        anyhow::ensure!(
+            *m == read[0].1,
+            "the Base endpoints {} and {name} disagree on the bridge {}'s snapshotter() at block {b} ({} and {}, F-04): stopped",
+            read[0].0,
+            hex0x(bridge),
+            hex0x(&read[0].1),
+            hex0x(m)
         );
     }
     Ok(read.swap_remove(0).1)
@@ -673,6 +738,25 @@ fn bridge_signers_on(a: &Args, egress: crate::rpc::Egress, f: &SnapshotFile) -> 
     bridge_signers_agreed(&named, f.request.chain_id, &crate::fill::parse20(&f.request.bridge)?, f.request.base_block)
 }
 
+/// N-13: the file's minter is the new bridge's `snapshotter()` at the file's B, read on every `--base`
+/// ([`bridge_snapshotter_agreed`]); else deposit and claim stop before any simulation or send.
+fn minter_checked(a: &Args, egress: crate::rpc::Egress, f: &SnapshotFile) -> anyhow::Result<()> {
+    let urls = a.values("--base");
+    let bases: Vec<crate::l1::L1> = urls.iter().map(|u| crate::l1::L1::via(u, egress)).collect();
+    let named: Vec<(String, &dyn BaseRpc)> = urls.iter().zip(&bases).map(|(u, b)| (u.clone(), b as &dyn BaseRpc)).collect();
+    let snapshotter = bridge_snapshotter_agreed(&named, f.request.chain_id, &crate::fill::parse20(&f.request.bridge)?, f.request.base_block)?;
+    anyhow::ensure!(
+        snapshotter == f.minter,
+        "the file's minter {} is not the bridge {}'s snapshotter() {} at block {}: stopped, nothing simulated, nothing sent",
+        hex0x(&f.minter),
+        f.request.bridge,
+        hex0x(&snapshotter),
+        f.request.base_block
+    );
+    say(&format!("the bridge {}'s snapshotter() at block {}: {}, the file's minter", f.request.bridge, f.request.base_block, hex0x(&snapshotter)));
+    Ok(())
+}
+
 /// The sending key of `[signer]` (the robots' signer: its write-ahead in `--state-dir`).
 fn signer_of(a: &Args, chain_id: u64) -> anyhow::Result<crate::l1tx::L1Tx> {
     let cfg = read_config(&a.need("--config")?)?;
@@ -804,6 +888,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         ("deposit", Some(f)) => {
+            minter_checked(&a, egress, &f)?;
             // the signatures needed: the new bridge's QUORUM() at B, read as collect reads it
             let (_, quorum) = bridge_signers_on(&a, egress, &f)?;
             say(&format!("the bridge {} at block {}: QUORUM() {quorum}", f.request.bridge, f.request.base_block));
@@ -828,6 +913,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         }
         ("claim", Some(f)) => {
             f.snapshot()?;
+            minter_checked(&a, egress, &f)?;
             let base = base_of(&a, egress, f.request.chain_id)?;
             let batch = a.value("--batch").map(|b| b.parse::<usize>()).transpose().map_err(|_| anyhow::anyhow!("--batch: not a number"))?.unwrap_or(CLAIM_BATCH);
             let (batches, skipped) = claim_batches(&f, &base, batch)?;

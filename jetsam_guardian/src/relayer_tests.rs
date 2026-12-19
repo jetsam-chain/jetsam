@@ -2498,6 +2498,30 @@ fn the_snapshot_root_is_read_on_two_distinct_base_endpoints() {
     assert!(e("base_rpcs = [\"http://127.0.0.1:8545\", \"http://10.0.0.5:8545\"]").contains("base_rpcs[1]"));
 }
 
+/// N-12 (the lead's decision): two `base_rpcs` on one host (two paths, two keys or two ports of one provider) are one
+/// provider, not a second reading: refused at start, by fast-run's rule (`fast_run::source_host`, M-7).
+#[test]
+fn a_cosigner_refuses_two_base_endpoints_on_one_host() {
+    let none = "mode = \"none\"";
+    let with = |extra: &str| cosign_toml("", none, &format!("{COSIGN_OK}\nold_wjtm_from_block = 100\n{extra}"), ONE_NODE);
+    let e = |extra: &str| RelayConfig::parse(&with(extra)).err().map(|e| e.to_string());
+    for (a, b) in [("https://base.example.org/key1", "https://base.example.org/key2"), ("https://base.example.org/k", "https://BASE.example.org:8443/k")] {
+        let why = e(&format!("base_rpcs = [\"{a}\", \"{b}\"]"));
+        assert!(why.as_deref().is_some_and(|w| w.contains("one host") && w.contains("base.example.org")), "{a} and {b}: {why:?}");
+    }
+    assert!(RelayConfig::parse(&with("base_rpcs = [\"https://base.example.org/k\", \"https://base.example.net/k\"]")).is_ok(), "two hosts");
+}
+
+/// N-12, lock: two loopback ports are two endpoints (the loopback keeps its port, fast_run.rs `source_host`): the
+/// rehearsals run their Base endpoints as two loopback ports of one machine and rely on this.
+#[test]
+fn a_cosigner_takes_two_loopback_ports_as_two_base_endpoints() {
+    let none = "mode = \"none\"";
+    let two = "base_rpcs = [\"http://127.0.0.1:18711\", \"http://127.0.0.1:18712\"]";
+    let ok = RelayConfig::parse(&cosign_toml("", none, &format!("{COSIGN_OK}\nold_wjtm_from_block = 100\n{two}"), ONE_NODE));
+    assert!(ok.as_ref().is_ok_and(|c| c.cosign.as_ref().is_some_and(|c| c.base_rpcs.len() == 2)), "{:?}", ok.err());
+}
+
 /// v1.7.4 (security review F3): off the private rehearsal a co-signer answers its collector only
 /// (`auth_token_file`), and a relayer that collects names each hot co-signer's token (`token_file`); the cold key
 /// (`manual:`) is no network address and has none.
