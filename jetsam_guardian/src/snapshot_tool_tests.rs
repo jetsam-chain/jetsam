@@ -75,6 +75,9 @@ struct Base {
     snapshotter: [u8; 20],
     calls: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
+    /// The most blocks one eth_getLogs may span (more: refused as https://sepolia.base.org refused on 19/12, HTTP 413
+    /// "eth_getLogs is limited to a 200 range", V174SEP2/batch-check-25.txt).
+    max_logs_range: Option<u64>,
 }
 
 /// The first `n` holders of §16.7, each minted its amount before initGenesis; initGenesis at G0, the supply
@@ -97,6 +100,7 @@ fn base(n: usize) -> Base {
         snapshotter: MINTER,
         calls: Mutex::new(Vec::new()),
         asked: Mutex::new(Vec::new()),
+        max_logs_range: None,
     }
 }
 
@@ -151,6 +155,9 @@ impl BaseRpc for Base {
             "eth_getLogs" => {
                 let from = crate::l1::hex_u64(&params[0]["fromBlock"])?;
                 let to = crate::l1::hex_u64(&params[0]["toBlock"])?;
+                if self.max_logs_range.is_some_and(|m| to - from + 1 > m) {
+                    anyhow::bail!("HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large");
+                }
                 Ok(Value::Array(self.logs.iter().filter(|(b, _)| (from..=to).contains(b)).map(|(_, l)| l.clone()).collect()))
             }
             other => anyhow::bail!("{other} not served"),
@@ -174,7 +181,7 @@ impl BaseRpc for Down {
 }
 
 fn wanted() -> Wanted {
-    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH }
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000 }
 }
 
 fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
@@ -1063,4 +1070,64 @@ fn code_batch_takes_1_to_100_and_defaults_to_25() {
         assert!(contracts_at(&[("--base[0]", &e as &dyn BaseRpc)], &[[1; 20]], B, bad).is_err(), "{bad}");
     }
     assert_eq!(e.requests.get(), 0, "refused before any request");
+}
+
+/// The lead's decision (19/12, after the Sepolia rehearsal): an endpoint that refuses eth_getLogs over more than 200
+/// blocks (HTTP 413, as https://sepolia.base.org) still serves build: a "range too large" refusal halves the window
+/// without counting as a failure, so the window reaches 156 blocks instead of the endpoint being set aside after six.
+#[test]
+fn build_reads_through_endpoints_that_refuse_logs_over_200_blocks() {
+    let (e0, e1) = (Base { max_logs_range: Some(200), ..base(3) }, Base { max_logs_range: Some(200), ..base(3) });
+    let mut said = Vec::new();
+    let named: Vec<(String, &dyn BaseRpc)> = vec![("--base[0]".into(), &e0), ("--base[1]".into(), &e1)];
+    let f = build(&named, &wanted(), &mut |l| said.push(l.to_string()));
+    assert!(f.is_ok(), "{:?} {said:?}", f.err().map(|e| format!("{e:#}")));
+    assert!(f.unwrap().set_aside.is_empty(), "{said:?}");
+}
+
+/// A "range too large" refusal at the smallest window (LOGS_WINDOW_FLOOR) is a real failure: an endpoint that serves
+/// no window build may ask is set aside after BUILD_SCAN_TRIES, never asked forever.
+#[test]
+fn a_range_refusal_at_the_smallest_window_is_a_failure() {
+    let (e0, e1) = (Base { max_logs_range: Some(50), ..base(3) }, Base { max_logs_range: Some(50), ..base(3) });
+    let e = refusal(build_on(&[&e0, &e1]));
+    assert!(!e.is_empty(), "build stopped");
+    let asked = |b: &Base| b.asked.lock().unwrap().iter().filter(|m| *m == "eth_getLogs").count();
+    assert!(asked(&e0) < 20 && asked(&e1) < 20, "{} and {} eth_getLogs", asked(&e0), asked(&e1));
+}
+
+/// `--log-window <n>`: the blocks of build's first eth_getLogs, 100 (LOGS_WINDOW_FLOOR) to 10 000; absent: 10 000. With
+/// 200 on endpoints that refuse more, no window is refused.
+#[test]
+fn log_window_takes_100_to_10000_and_a_fitting_one_is_never_refused() {
+    let of = |v: &[&str]| {
+        let args: Vec<String> = v.iter().map(|a| a.to_string()).collect();
+        log_window(&Args(&args)).map_err(|e| format!("{e:#}"))
+    };
+    assert_eq!(of(&["build"]), Ok(10_000));
+    assert_eq!(of(&["build", "--log-window", "100"]), Ok(100));
+    assert_eq!(of(&["build", "--log-window", "200"]), Ok(200));
+    for bad in ["99", "10001", "x", "0"] {
+        assert!(of(&["build", "--log-window", bad]).is_err_and(|e| e.contains("--log-window")), "{bad}");
+    }
+    let (e0, e1) = (Base { max_logs_range: Some(200), ..base(3) }, Base { max_logs_range: Some(200), ..base(3) });
+    let mut said = Vec::new();
+    let named: Vec<(String, &dyn BaseRpc)> = vec![("--base[0]".into(), &e0), ("--base[1]".into(), &e1)];
+    let f = build(&named, &Wanted { log_window: 200, ..wanted() }, &mut |l| said.push(l.to_string()));
+    assert!(f.is_ok(), "{said:?}");
+    assert!(!said.iter().any(|l| l.contains("413")), "a refused window: {said:?}");
+}
+
+/// What build takes for a "range too large" refusal (counted as no failure above the smallest window): the answers the
+/// Sepolia rehearsal saw (V174SEP2/batch-check-25.txt), never a rate limit.
+#[test]
+fn range_too_large_is_read_on_the_refusal_not_its_block_numbers() {
+    let e = |m: &str| anyhow::anyhow!("{m}").context("eth_getLogs 1413..=1612: read again at the next pass, 100 blocks a window now");
+    assert!(range_too_large(&e("HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large")));
+    assert!(range_too_large(&e("eth_getLogs: eth_getLogs is limited to a 200 range")));
+    assert!(range_too_large(&e("eth_getLogs: Log response size exceeded. Maximum allowed number of requested blocks is 1000")));
+    assert!(range_too_large(&e("eth_getLogs: query returned more than 10000 results")));
+    assert!(!range_too_large(&e("HTTP error from https://x.example.com: http/1.1 429 too many requests")));
+    assert!(!range_too_large(&e("eth_getLogs: rate limit exceeded, block range of 100")));
+    assert!(!range_too_large(&e("eth_getLogs: connection refused")), "the context's 1413 is not a 413");
 }

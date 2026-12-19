@@ -107,6 +107,8 @@ pub struct Wanted {
     pub deadline: Option<u64>,
     /// The `eth_getCode` calls of one JSON-RPC batch ([`CODE_BATCH`] unless `--code-batch`, at most [`CODE_BATCH_MAX`]).
     pub code_batch: usize,
+    /// The blocks of the first `eth_getLogs` of the scan (`--log-window`, [`BUILD_WINDOW`] by default).
+    pub log_window: u64,
 }
 
 /// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
@@ -212,11 +214,17 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
     };
     anyhow::ensure!(b <= fin, "baseBlock {b} is above the finalized block {fin} of Base endpoint {name}: wait until B is final on every endpoint");
     // the co-signer's scan, read up to the finalized block (a record after B is seen, as the co-signer sees it)
-    let scan = std::sync::Mutex::new(LogScan::new(watched, w.from_block, BUILD_WINDOW));
+    let scan = std::sync::Mutex::new(LogScan::new(watched, w.from_block, w.log_window));
     let mut failed = 0;
     while scan.lock().unwrap_or_else(|p| p.into_inner()).next <= fin {
+        let window = scan.lock().unwrap_or_else(|p| p.into_inner()).window;
         match crate::snapshot::advance(&scan, rpc, fin, usize::MAX) {
             Ok(_) => failed = 0,
+            // the lead (19/12): a window the endpoint says is too large is halved (advance) and asked again at once, not
+            // counted, down to the smallest window; refused there, it counts as any failure
+            Err(e) if range_too_large(&e) && window > crate::snapshot::LOGS_WINDOW_FLOOR => {
+                say(&format!("Base endpoint {name}: {e:#} (a range too large: the window halved, not counted)"));
+            }
             Err(e) if failed + 1 >= BUILD_SCAN_TRIES => {
                 return Ok(Err(format!("its scan of the old wJTM's logs failed {BUILD_SCAN_TRIES} times in a row: {e:#}")))
             }
@@ -685,7 +693,8 @@ pub struct ToolConfig {
 
 pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
      --minter <0x…> --bridge <0x…> --from-block <n> --block <B> --out <file> [--chain-id <id>, this build's Base] \
-     [--deadline <unix time>] [--code-batch <n>, 25: eth_getCode calls a JSON-RPC batch, at most 100]\n\
+     [--deadline <unix time>] [--code-batch <n>, 25: eth_getCode calls a JSON-RPC batch, at most 100] \
+     [--log-window <n>, 10000: blocks of the first eth_getLogs, 100 to 10000]\n\
      jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…, each on another host]\n\
      jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…, each on another host] [--send [--mainnet] \
      --config <jg-snapshot.toml> --state-dir <dir>]\n\
@@ -694,6 +703,33 @@ pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <ur
      every command: [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050]";
 
 struct Args<'a>(&'a [String]);
+
+/// The lead (19/12, after the Sepolia rehearsal): an endpoint's refusal of an `eth_getLogs` over too many blocks, read
+/// on the error's root cause (the block numbers of its context aside): HTTP 413 (https://sepolia.base.org: "limited to
+/// a 200 range", -32614), a "range" in the message, "requested blocks" (thirdweb, -32005: "Maximum allowed number of
+/// requested blocks is 1000"), "query returned more than" (too many logs); never a rate limit (429, "rate limit").
+fn range_too_large(e: &anyhow::Error) -> bool {
+    let said = e.root_cause().to_string().to_ascii_lowercase();
+    let range = said.contains("http/1.1 413")
+        || said.contains("http/1.0 413")
+        || said.contains("range")
+        || said.contains("requested blocks")
+        || said.contains("query returned more than");
+    range && !said.contains("429") && !said.contains("rate limit")
+}
+
+/// `--log-window <n>`: the blocks of build's first `eth_getLogs`, [`crate::snapshot::LOGS_WINDOW_FLOOR`] to
+/// [`BUILD_WINDOW`]; absent: [`BUILD_WINDOW`].
+fn log_window(a: &Args) -> anyhow::Result<u64> {
+    let floor = crate::snapshot::LOGS_WINDOW_FLOOR;
+    match a.value("--log-window") {
+        None => Ok(BUILD_WINDOW),
+        Some(n) => match n.parse::<u64>() {
+            Ok(n) if (floor..=BUILD_WINDOW).contains(&n) => Ok(n),
+            _ => anyhow::bail!("--log-window {n}: the blocks of one eth_getLogs, {floor} to {BUILD_WINDOW}"),
+        },
+    }
+}
 
 /// `--code-batch <n>`: 1 to [`CODE_BATCH_MAX`]; absent: [`CODE_BATCH`].
 fn code_batch(a: &Args) -> anyhow::Result<usize> {
@@ -843,6 +879,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 block: a.number("--block")?,
                 deadline: a.value("--deadline").map(|d| d.parse()).transpose().map_err(|_| anyhow::anyhow!("--deadline: not a number"))?,
                 code_batch: code_batch(&a)?,
+                log_window: log_window(&a)?,
             };
             let urls = a.values("--base");
             // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at
