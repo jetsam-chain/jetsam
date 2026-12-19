@@ -650,26 +650,33 @@ pub fn no_mint_since_genesis(scan: &LogScan, b: u64) -> Result<(), String> {
     }
 }
 
-/// F-03 for the old bridge's fast lane (§5) with F-04, as the co-signer reads Base (the lead's decision 4, 19/12): two
-/// independent endpoints at least (`scans`: each endpoint's name and its own scan), each read through `b`, whose scans
-/// agree at `b` as [`verdict`] compares them; then [`no_mint_since_genesis`]. The reason otherwise.
-pub fn no_mint_since_genesis_on(scans: &[(&str, &LogScan)], b: u64) -> Result<(), String> {
-    if scans.len() < 2 {
-        return Err(Refusal::NotReady(format!("{} Base endpoint(s) read: two independent ones are needed (F-04)", scans.len())).code());
-    }
-    let mut at = Vec::with_capacity(scans.len());
+/// F-03 for the old bridge's fast lane (§5) with F-04, as the co-signer compares Base endpoints (the lead's decisions 4
+/// and F, 19/12): `scans` (each endpoint's name and its own scan, None: not started); those read through `b` (two at
+/// least) agree at `b` as [`verdict`] compares them, none of them disagreeing; one not started, behind or in error is
+/// set aside (with two endpoints, both are needed); then [`no_mint_since_genesis`]. The reason otherwise.
+pub fn no_mint_since_genesis_on(scans: &[(&str, Option<&LogScan>)], b: u64) -> Result<(), String> {
+    let (mut read, mut aside) = (Vec::new(), Vec::new());
     for (name, scan) in scans {
-        at.push(scan.at(b).map_err(|r| match r {
-            Refusal::NotReady(why) => Refusal::NotReady(format!("Base endpoint {name}: {why}")).code(),
-            other => other.code(),
-        })?);
-    }
-    for (i, s) in at.iter().enumerate().skip(1) {
-        if let Some(what) = scan_disagreement(&at[0], s) {
-            return Err(Refusal::NotReady(format!("the Base endpoints {} and {} disagree through block {b}: {what} (F-04)", scans[0].0, scans[i].0)).code());
+        match scan.map(|s| (s, s.at(b))) {
+            None => aside.push(format!("Base endpoint {name}: its scan of the old wJTM's logs has not started")),
+            Some((_, Err(why))) => aside.push(format!("Base endpoint {name}: {}", why.code())),
+            Some((s, Ok(at))) => read.push((*name, s, at)),
         }
     }
-    no_mint_since_genesis(scans[0].1, b)
+    if read.len() < 2 {
+        return Err(Refusal::NotReady(format!(
+            "{} Base endpoint(s) read through block {b}: two independent ones are needed (F-04){}",
+            read.len(),
+            aside.iter().map(|a| format!("; {a}")).collect::<String>()
+        ))
+        .code());
+    }
+    for (name, _, at) in &read[1..] {
+        if let Some(what) = scan_disagreement(&read[0].2, at) {
+            return Err(Refusal::NotReady(format!("the Base endpoints {} and {name} disagree through block {b}: {what} (F-04)", read[0].0)).code());
+        }
+    }
+    no_mint_since_genesis(read[0].1, b)
 }
 
 // ---------------------------------------------------------------- the scanner (its own threads)

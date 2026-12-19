@@ -21,7 +21,8 @@
 //!   expected later is RED on purpose: G0 waits, nothing breaks.
 //! * ROOT: once its deadline is reached, min(the old bridge's `pausedUntil` read now − 1 h, G0 + 94 h)
 //!   ([`gate_root`], §15), the snapshot's root is deposited; else the ALERT (no root can be deposited once the pause
-//!   is over).
+//!   is over). From G0 + 1 h on, with no root, the old bridge is paused (pause n° 1 is posed at G0). From G0 on, ROOT
+//!   RED is the ALERT on the last line ([`last_line`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -462,14 +463,29 @@ pub const ROOT_SAFETY_BOUND_SECS: u64 = 94 * 3600;
 /// §15: the root is deposited at least this long before the old bridge's pause is over.
 pub const ROOT_BEFORE_PAUSE_END_SECS: u64 = 3600;
 
+/// The runbook poses the old bridge's pause n° 1 at G0: from this long after G0 on, with no root deposited, an old
+/// bridge not paused is RED (the lead's decision C, 19/12).
+pub const PAUSE_AT_G0_GRACE_SECS: u64 = 3600;
+/// How gate ROOT's reason for an old bridge not paused since G0 starts (the last line of `g-gates` reads it).
+pub const NOT_PAUSED_SINCE_G0: &str = "old bridge not paused since G0";
+
 /// Gate ROOT (see the module, F02-P2-DESIGN.md §15; the lead's decision 19/12): at `now`, for the planned `g0`, the old
 /// bridge's `pausedUntil` read now (`old_paused_until`; a pause that ends at or before G0 is not the snapshot's: no
 /// bound from it) and whether the minter holds a root (`root`: its `snapshotBurnIndex` is not 0; None: not read).
+/// Decision C: from G0 + [`PAUSE_AT_G0_GRACE_SECS`] on, with no root deposited, the old bridge must be paused.
 pub fn gate_root(now: u64, g0: u64, old_paused_until: u64, root: Option<bool>) -> Gate {
     let mut gate = Gate::named("ROOT (the snapshot's root is deposited before min(the old bridge's pausedUntil - 1 h, G0 + 94 h))");
     let bound = g0.saturating_add(ROOT_SAFETY_BOUND_SECS);
     let deadline = if old_paused_until > g0 { bound.min(old_paused_until.saturating_sub(ROOT_BEFORE_PAUSE_END_SECS)) } else { bound };
     gate.notes.push(format!("the root's deadline: {deadline} (the old bridge paused until {old_paused_until}, G0 + 94 h = {bound}); now {now}"));
+    if root != Some(true) && now >= g0.saturating_add(PAUSE_AT_G0_GRACE_SECS) && (old_paused_until <= now || old_paused_until <= g0) {
+        gate.red.push(format!(
+            "{NOT_PAUSED_SINCE_G0}: its pausedUntil {old_paused_until} is {} (now {now}, G0 {g0}); pause n° 1 is posed at G0 (runbook), \
+             and no root can be deposited while the old bridge is not paused (depositRoot reverts OldBridgeNotPaused): stop everything and \
+             warn the team lead",
+            if old_paused_until <= g0 { "at or before G0" } else { "over" }
+        ));
+    }
     match root {
         Some(true) => gate.notes.push("the snapshot's root is deposited (the minter's snapshotBurnIndex is not 0)".into()),
         _ if now < deadline => gate.notes.push(format!(
@@ -552,6 +568,101 @@ fn word_u64(data: &[u8], i: usize) -> u64 {
     u64::from_be_bytes(w[24..].try_into().expect("8 bytes"))
 }
 
+/// Gate A's reading of the old bridge's logs (`CheckpointAccepted`, `Burned`): the points, the burns, and the last L1
+/// block read with its hash.
+#[derive(Clone, Debug, Default)]
+pub struct OldBridgeLogs {
+    /// The last L1 block read and its hash (None: nothing read yet).
+    last: Option<(u64, String)>,
+    pub points: HashMap<[u8; 32], Accepted>,
+    /// Σ `Burned.amount` (µJTM), the number of `Burned` events, their indices.
+    pub burned: u128,
+    pub burns: u64,
+    pub burn_indices: BTreeSet<u64>,
+}
+
+impl OldBridgeLogs {
+    /// The last L1 block read (None: nothing read yet).
+    pub fn read_to(&self) -> Option<u64> {
+        self.last.as_ref().map(|(b, _)| *b)
+    }
+
+    /// The old bridge `bridge`'s logs read on up to `head`, `span` blocks an `eth_getLogs` (the lead's decision B,
+    /// 19/12): only the blocks after the last one read; from its deployment block `from_block` the first time, or when
+    /// the last block read has another hash now (a reorganisation: everything read again). A read that fails keeps
+    /// nothing of itself. `head`'s hash is taken before its logs are read: a reorganisation during the read is seen by
+    /// the next one.
+    pub fn read_on(&mut self, l1: &dyn crate::base_capture::BaseRpc, bridge: &str, from_block: u64, span: u64, head: u64, say: &dyn Fn(&str)) -> anyhow::Result<()> {
+        let mut next = match &self.last {
+            None => OldBridgeLogs::default(),
+            Some((b, hash)) if block_hash(l1, *b)? == *hash => self.clone(),
+            Some((b, _)) => {
+                say(&format!("L1 block {b}, the last one read, has another hash now: the old bridge's logs are read again from block {from_block}"));
+                OldBridgeLogs::default()
+            }
+        };
+        let mut from = next.read_to().map_or(from_block, |b| b + 1);
+        if from > head {
+            *self = next;
+            return Ok(());
+        }
+        let head_hash = block_hash(l1, head)?;
+        while from <= head {
+            let to = head.min(from + span.max(1) - 1);
+            next.read_window(l1, bridge, from, to)?;
+            from = to + 1;
+            if next.points.len() % 50 == 0 || from > head {
+                say(&format!("CheckpointAccepted read up to L1 block {to} of {head}: {} points", next.points.len()));
+            }
+        }
+        next.last = Some((head, head_hash));
+        *self = next;
+        Ok(())
+    }
+
+    /// One `eth_getLogs` of the old bridge over `from..=to` (E-1: an answer that is not a list is an error).
+    fn read_window(&mut self, l1: &dyn crate::base_capture::BaseRpc, bridge: &str, from: u64, to: u64) -> anyhow::Result<()> {
+        let filter = serde_json::json!([{
+            "address": bridge,
+            "fromBlock": format!("0x{from:x}"),
+            "toBlock": format!("0x{to:x}"),
+            "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED]],
+        }]);
+        let logs = match l1.rpc("eth_getLogs", filter)? {
+            serde_json::Value::Array(logs) => logs,
+            other => anyhow::bail!("eth_getLogs {from}..={to} answered {} instead of a list of logs", other.to_string().chars().take(200).collect::<String>()),
+        };
+        for lg in logs {
+            let topics: Vec<String> = lg["topics"].as_array().cloned().unwrap_or_default().iter().map(|t| t.as_str().unwrap_or_default().to_string()).collect();
+            if topics.first().map(String::as_str) == Some(TOPIC_BURNED) {
+                // Burned(uint64 indexed index, address indexed from, bytes32 jetsamRecipient, uint64 amount)
+                let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
+                anyhow::ensure!(data.len() == 64, "Burned data of {} bytes", data.len());
+                let index = topics.get(1).and_then(|t| crate::parse32(t).ok()).map(|w| word_u64(&w, 0)).ok_or_else(|| anyhow::anyhow!("Burned without its index"))?;
+                anyhow::ensure!(self.burn_indices.insert(index), "Burned index {index} read twice");
+                self.burned += u128::from(word_u64(&data, 1));
+                self.burns += 1;
+                continue;
+            }
+            let (Some(id), Some(parent)) = (topics.get(1).and_then(|t| crate::parse32(t).ok()), topics.get(2).and_then(|t| crate::parse32(t).ok())) else { continue };
+            let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
+            let (cp, _, deposit_blocks) = crate::l1::checkpoint_accepted(&data)?;
+            anyhow::ensure!(cp.id() == id, "CheckpointAccepted {}: its checkpoint's id is {}", hex::encode(id), hex::encode(cp.id()));
+            self.points.insert(id, Accepted { parent, cp, deposit_blocks });
+        }
+        Ok(())
+    }
+}
+
+/// The hash of L1 block `n` (an error when the endpoint does not serve it).
+fn block_hash(l1: &dyn crate::base_capture::BaseRpc, n: u64) -> anyhow::Result<String> {
+    let b = l1.rpc("eth_getBlockByNumber", serde_json::json!([format!("0x{n:x}"), false]))?;
+    match (crate::l1::hex_u64(&b["number"]).ok(), b["hash"].as_str()) {
+        (Some(m), Some(h)) if m == n => Ok(h.to_string()),
+        _ => anyhow::bail!("the L1 endpoint does not serve block {n}"),
+    }
+}
+
 /// The gates as [`read`] judges them, and what the line of ALL GATES GREEN says.
 pub struct Gates {
     pub a: Gate,
@@ -566,24 +677,36 @@ pub struct Gates {
 pub fn cli(args: &[String]) -> anyhow::Result<()> {
     let path = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).ok_or_else(|| anyhow::anyhow!("g-gates --config <gates.toml>"))?;
     let cfg: GatesConfig = toml::from_str(&std::fs::read_to_string(path)?)?;
-    let gates = read(&cfg, &|m: &str| eprintln!("{} g-gates {m}", crate::now_unix()))?;
-    let all = [gates.a, gates.b, gates.r, gates.root];
-    for g in &all {
+    let gates = read(&cfg, &mut OldBridgeLogs::default(), &|m: &str| eprintln!("{} g-gates {m}", crate::now_unix()))?;
+    let all = [&gates.a, &gates.b, &gates.r, &gates.root];
+    for g in all {
         print!("{}", g.report());
     }
-    if all.iter().all(Gate::green) {
-        println!("ALL GATES GREEN: G0 may go ahead (L_old = {}, H(G0 - 24 h) = {})", gates.l_old, gates.h_cut.map_or("?".into(), |h| h.to_string()));
-        Ok(())
+    println!("{}", last_line(&gates, crate::now_unix(), cfg.g0));
+    anyhow::ensure!(all.iter().all(|g| g.green()), "a gate is RED");
+    Ok(())
+}
+
+/// The last line of `g-gates` at `now`, for the planned `g0` (the lead's decision D, 19/12): ROOT RED from G0 on is the
+/// ALERT, whatever the other gates say (R is RED once passed, and the root comes after R); otherwise a RED gate
+/// postpones G0.
+pub fn last_line(gates: &Gates, now: u64, g0: u64) -> String {
+    let all = [&gates.a, &gates.b, &gates.r, &gates.root];
+    if all.iter().all(|g| g.green()) {
+        format!("ALL GATES GREEN: G0 may go ahead (L_old = {}, H(G0 - 24 h) = {})", gates.l_old, gates.h_cut.map_or("?".into(), |h| h.to_string()))
+    } else if now >= g0 && !gates.root.green() {
+        let what = if gates.root.red.iter().any(|r| r.starts_with(NOT_PAUSED_SINCE_G0)) { NOT_PAUSED_SINCE_G0 } else { "no snapshot root deposited in time" };
+        format!("ALERT: {what}, stop everything and warn the team lead")
     } else {
-        println!("G0 IS POSTPONED: {} gate(s) RED", all.iter().filter(|g| !g.green()).count());
-        anyhow::bail!("a gate is RED")
+        format!("G0 IS POSTPONED: {} gate(s) RED", all.iter().filter(|g| !g.green()).count())
     }
 }
 
 /// The gates of `cfg`, read and judged (`say`: what is read, as it goes). Reads only: the L1 (`eth_call`,
-/// `eth_getLogs`), the nodes (headers, `getDepositBlock`), the archive's files. The co-signer reads gate A with it
+/// `eth_getLogs`), the nodes (headers, `getDepositBlock`), the archive's files. The old bridge's logs are read on from
+/// `logs` (the reading kept from the last call, [`OldBridgeLogs::read_on`]). The co-signer reads gate A with it
 /// ([`GateAWatch`], the lead's decision 1, 19/12).
-pub fn read(cfg: &GatesConfig, say: &dyn Fn(&str)) -> anyhow::Result<Gates> {
+pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> anyhow::Result<Gates> {
     use crate::observer::NodeSource;
     let domain = crate::Domain { network: crate::parse32(&cfg.network)?, l1_chain_id: cfg.l1_chain_id, l1_bridge: crate::fill::parse20(&cfg.old_bridge)? };
     let sources = cfg.nodes.iter().map(|n| (format!("node {}", n.name), n.rpc.as_str())).chain(std::iter::once(("l1_rpc".to_string(), cfg.l1_rpc.as_str())));
@@ -601,34 +724,9 @@ pub fn read(cfg: &GatesConfig, say: &dyn Fn(&str)) -> anyhow::Result<Gates> {
     let tip_id = word(&view("tip()", &[])?, 0);
     let gl = word_u64(&view("anchorBase()", &[])?, 0).checked_sub(1).ok_or_else(|| anyhow::anyhow!("the old bridge has no genesis"))?;
     let (head, _) = l1.readable_head(crate::relayer::DEFAULT_L1_CONFIRMATIONS)?;
-    let mut points = HashMap::new();
-    let (mut burned, mut burns, mut burn_indices) = (0u128, 0u64, BTreeSet::new());
-    let mut from = cfg.l1_from_block;
-    while from <= head {
-        let to = head.min(from + cfg.logs_span.max(1) - 1);
-        for lg in l1.logs(&bridge, serde_json::json!([[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED]]), from, to)? {
-            let topics: Vec<String> = lg["topics"].as_array().cloned().unwrap_or_default().iter().map(|t| t.as_str().unwrap_or_default().to_string()).collect();
-            if topics.first().map(String::as_str) == Some(TOPIC_BURNED) {
-                // Burned(uint64 indexed index, address indexed from, bytes32 jetsamRecipient, uint64 amount)
-                let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
-                anyhow::ensure!(data.len() == 64, "Burned data of {} bytes", data.len());
-                let index = topics.get(1).and_then(|t| crate::parse32(t).ok()).map(|w| word_u64(&w, 0)).ok_or_else(|| anyhow::anyhow!("Burned without its index"))?;
-                anyhow::ensure!(burn_indices.insert(index), "Burned index {index} read twice");
-                burned += u128::from(word_u64(&data, 1));
-                burns += 1;
-                continue;
-            }
-            let (Some(id), Some(parent)) = (topics.get(1).and_then(|t| crate::parse32(t).ok()), topics.get(2).and_then(|t| crate::parse32(t).ok())) else { continue };
-            let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
-            let (cp, _, deposit_blocks) = crate::l1::checkpoint_accepted(&data)?;
-            anyhow::ensure!(cp.id() == id, "CheckpointAccepted {}: its checkpoint's id is {}", hex::encode(id), hex::encode(cp.id()));
-            points.insert(id, Accepted { parent, cp, deposit_blocks });
-        }
-        from = to + 1;
-        if points.len() % 50 == 0 || from > head {
-            say(&format!("CheckpointAccepted read up to L1 block {to} of {head}: {} points", points.len()));
-        }
-    }
+    logs.read_on(&l1, &bridge, cfg.l1_from_block, cfg.logs_span, head, say)?;
+    let OldBridgeLogs { points, burned, burns, burn_indices, .. } = &*logs;
+    let (burned, burns) = (*burned, *burns);
     let token = format!("0x{}", hex::encode(&word(&view("token()", &[])?, 0)[12..]));
     let total_supply = u128::from_be_bytes(word(&l1.call(&token, &crate::l1::selector("totalSupply()"))?, 0)[16..].try_into().expect("16 bytes"));
     let next_burn_index = word_u64(&view("nextBurnIndex()", &[])?, 0);
@@ -665,7 +763,7 @@ pub fn read(cfg: &GatesConfig, say: &dyn Fn(&str)) -> anyhow::Result<Gates> {
     };
     let supply = Supply { total_supply, burned, burns, first_burn_index: cfg.first_burn_index, next_burn_index, recorded };
     say(&format!("old wJTM {token}: totalSupply {total_supply} µJTM; {burns} burns of {burned} µJTM read, nextBurnIndex {next_burn_index}"));
-    let canon = canonical(&points, genesis, final_id)?;
+    let canon = canonical(points, genesis, final_id)?;
     let l_old = points[&final_id].cp.locked_height;
     let canon_final_count = u64::from(points[&final_id].cp.deposit_count);
     let listed: BTreeSet<u64> = canon.iter().flat_map(|id| points[id].deposit_blocks.iter().copied()).collect();
@@ -799,8 +897,8 @@ pub struct GateAWatch {
 type LastRead = Option<(u64, Result<Gate, String>)>;
 
 impl GateAWatch {
-    /// The thread, started now: `read`, then `every` before the next read.
-    pub fn spawn(read: impl Fn() -> anyhow::Result<Gate> + Send + 'static, every: Duration) -> anyhow::Result<Self> {
+    /// The thread, started now: `read`, then `every` before the next read (`read` keeps what it read between calls).
+    pub fn spawn(mut read: impl FnMut() -> anyhow::Result<Gate> + Send + 'static, every: Duration) -> anyhow::Result<Self> {
         let last = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_last, thread_stop) = (last.clone(), stop.clone());

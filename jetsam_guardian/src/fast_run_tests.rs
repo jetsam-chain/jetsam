@@ -1959,6 +1959,8 @@ mod previous_bridge {
         assert_eq!(snapshot_overdue(R + SNAPSHOT_OVERDUE_BLOCKS - 1, &r, 0), None);
         let line = snapshot_overdue(R + SNAPSHOT_OVERDUE_BLOCKS, &r, 0).expect("overdue");
         assert!(line.starts_with("ALERT FAST SNAPSHOT_MISSING") && line.contains(&format!("{R}")), "{line}");
+        // the lead's decision E (19/12): the old pause's end as F02-P2-DESIGN.md §15 has it
+        assert!(line.contains("(pausedUntil, G0 + 94 h at most)") && !line.contains("95 h 50"), "{line}");
         assert_eq!(snapshot_overdue(R + 10 * SNAPSHOT_OVERDUE_BLOCKS, &r, 3), None, "taken");
     }
 
@@ -2129,5 +2131,42 @@ mod previous_bridge {
         let (kept, lines) = served(&[started(minted()), started(minted())]);
         assert_eq!(kept, vec![], "two that agree on a mint since initGenesis");
         assert!(lines[0].contains("F-03"), "{}", lines[0]);
+    }
+
+    /// The lead's decision F (19/12): with 3 --base endpoints or more, two read through snapshotBlock that agree are
+    /// enough as long as none of the others that read through it disagrees; an endpoint not started, behind or in
+    /// error is set aside. With exactly two, both are still needed (the test above).
+    #[test]
+    fn with_three_endpoints_one_set_aside_does_not_block_and_one_that_disagrees_closes() {
+        use crate::snapshot::{Event, LogScan, Transfer, Watched};
+        let r = run();
+        let all = vec![burn(1), burn(2)];
+        let m = root_capture(3, SNAP);
+        let honest = || vec![Event::Transfer(Transfer { block: 1_100, index: 0, from: [0; 20], to: [0x0a; 20], value: 1_000 }), Event::Genesis(G0_BLOCK, 1)];
+        let minted = || {
+            let mut e = honest();
+            e.push(Event::Transfer(Transfer { block: G0_BLOCK + 100, index: 0, from: [0; 20], to: [0x0d; 20], value: 10 }));
+            e
+        };
+        let read_to = |to: u64, events: Vec<Event>| {
+            let mut s = LogScan::new(Watched { token: TOKEN, old_bridge: old().address, minter: MINTER, bridge: NEW }, FROM, crate::snapshot::DEFAULT_LOGS_WINDOW);
+            s.apply(FROM, to, events);
+            let l = std::sync::OnceLock::new();
+            let _ = l.set(Mutex::new(s));
+            l
+        };
+        let started = |events: Vec<Event>| read_to(5_000, events);
+        let behind = || read_to(SNAP - 1, honest());
+        let served = |scans: &[std::sync::OnceLock<Mutex<LogScan>>]| previous_payable(all.clone(), &r, 3, &previous_no_mint(3, &m, scans).unwrap());
+        let (kept, lines) = served(&[started(honest()), std::sync::OnceLock::new(), started(honest())]);
+        assert_eq!((kept, lines.len()), (all.clone(), 0), "3 endpoints, one not started, two agree: {lines:?}");
+        let (kept, lines) = served(&[behind(), started(honest()), started(honest())]);
+        assert_eq!((kept, lines.len()), (all.clone(), 0), "3 endpoints, one behind snapshotBlock, two agree: {lines:?}");
+        let (kept, lines) = served(&[started(honest()), started(honest()), started(minted())]);
+        assert_eq!(kept, vec![], "3 endpoints, two agree, one disagrees");
+        assert!(lines[0].contains("disagree"), "{}", lines[0]);
+        let (kept, lines) = served(&[started(honest()), std::sync::OnceLock::new(), behind()]);
+        assert_eq!(kept, vec![], "3 endpoints, one read through snapshotBlock");
+        assert!(lines[0].contains("two independent") && lines[0].contains("not started"), "{}", lines[0]);
     }
 }

@@ -541,7 +541,7 @@ pub fn snapshot_overdue(tip: u64, run: &PreviousRun, snapshot: u64) -> Option<St
     (snapshot == 0 && tip >= run.height.saturating_add(SNAPSHOT_OVERDUE_BLOCKS)).then(|| {
         format!(
             "ALERT FAST SNAPSHOT_MISSING: R = {} passed {SNAPSHOT_OVERDUE_BLOCKS}+ blocks ago and N_G is still 0: the old bridge's \
-             burns wait (consensus pays none before the snapshot); take the snapshot before the old pause ends (G0 + 95 h 50), \
+             burns wait (consensus pays none before the snapshot); take the snapshot before the old pause ends (pausedUntil, G0 + 94 h at most), \
              else stop fast-run --previous-bridge (runbook)",
             run.height
         )
@@ -696,21 +696,17 @@ pub fn mint_scan_tick(
 }
 
 /// P2 + F-03 (§5): what [`previous_payable`] is told of the mints, for N_G `snapshot` and the minter's capture `m`. F-04
-/// (the lead's decision 4, 19/12): every --base endpoint's scan (`scans`) started, and over them the co-signer's rule
-/// ([`crate::snapshot::no_mint_since_genesis_on`]: two at least, read through snapshotBlock, that agree).
+/// (the lead's decisions 4 and F, 19/12): over every --base endpoint's scan (`scans`, one not started set aside), the
+/// co-signer's comparison ([`crate::snapshot::no_mint_since_genesis_on`]: two at least read through snapshotBlock that
+/// agree, none that disagrees).
 pub fn previous_no_mint(snapshot: u64, m: &Capture, scans: &[std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>]) -> anyhow::Result<Result<(), String>> {
     if snapshot == 0 {
         return Ok(Err("no root".into()));
     }
     let b = snapshot_block_of(m)?;
-    let mut held = Vec::with_capacity(scans.len());
-    for (i, scan) in scans.iter().enumerate() {
-        match scan.get() {
-            None => return Ok(Err(crate::cosign::Refusal::NotReady(format!("Base endpoint --base[{i}]: its scan of the old wJTM's logs has not started")).code())),
-            Some(s) => held.push((format!("--base[{i}]"), s.lock().unwrap_or_else(|p| p.into_inner()))),
-        }
-    }
-    let named: Vec<(&str, &crate::snapshot::LogScan)> = held.iter().map(|(name, s)| (name.as_str(), &**s)).collect();
+    let held: Vec<(String, Option<std::sync::MutexGuard<'_, crate::snapshot::LogScan>>)> =
+        scans.iter().enumerate().map(|(i, scan)| (format!("--base[{i}]"), scan.get().map(|s| s.lock().unwrap_or_else(|p| p.into_inner())))).collect();
+    let named: Vec<(&str, Option<&crate::snapshot::LogScan>)> = held.iter().map(|(name, s)| (name.as_str(), s.as_deref())).collect();
     Ok(crate::snapshot::no_mint_since_genesis_on(&named, b))
 }
 

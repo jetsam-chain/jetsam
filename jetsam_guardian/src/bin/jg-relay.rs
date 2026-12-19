@@ -1805,7 +1805,9 @@ fn run() -> anyhow::Result<()> {
                         jetsam_guardian::g_gates::GATE_A_EVERY_SECS,
                         jetsam_guardian::g_gates::GATE_A_MAX_AGE_SECS
                     ));
-                    let read = move || jetsam_guardian::g_gates::read(&gates, &|_| {}).map(|g| g.a);
+                    // the lead's decision B: the old bridge's logs read on from one read to the next
+                    let mut logs = jetsam_guardian::g_gates::OldBridgeLogs::default();
+                    let read = move || jetsam_guardian::g_gates::read(&gates, &mut logs, &|_| {}).map(|g| g.a);
                     Some(jetsam_guardian::g_gates::GateAWatch::spawn(read, Duration::from_secs(jetsam_guardian::g_gates::GATE_A_EVERY_SECS))?)
                 }
             };

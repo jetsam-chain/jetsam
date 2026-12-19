@@ -470,3 +470,143 @@ fn gate_a_settles_unknown_blocks_by_the_final_points_proven_count() {
     assert!(with(Some(known - 1)).red.iter().any(|r| r.contains("proven depositCount")), "one deposit less");
     assert!(!with(None).green(), "no proven count: still unknown");
 }
+
+/// An L1 endpoint for the old bridge's logs: `Burned` logs at the given blocks ((block, index, amount)), each block's
+/// hash from a salt (another salt: another chain), every `eth_getLogs` range kept; `fail_at`: a range holding that
+/// block is answered an error.
+struct L1Logs {
+    burns: Vec<(u64, u64, u64)>,
+    st: Mutex<L1LogsState>,
+}
+
+#[derive(Default)]
+struct L1LogsState {
+    windows: Vec<(u64, u64)>,
+    salt: u64,
+    fail_at: Option<u64>,
+}
+
+impl crate::base_capture::BaseRpc for L1Logs {
+    fn rpc(&self, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        let hex = |v: &serde_json::Value| u64::from_str_radix(v.as_str().unwrap_or_default().trim_start_matches("0x"), 16).unwrap();
+        let mut st = self.st.lock().unwrap();
+        match method {
+            "eth_getBlockByNumber" => {
+                let n = hex(&params[0]);
+                Ok(serde_json::json!({"number": format!("0x{n:x}"), "hash": format!("0x{:064x}", n * 1_000 + st.salt)}))
+            }
+            "eth_getLogs" => {
+                let (from, to) = (hex(&params[0]["fromBlock"]), hex(&params[0]["toBlock"]));
+                st.windows.push((from, to));
+                if st.fail_at.is_some_and(|f| (from..=to).contains(&f)) {
+                    anyhow::bail!("the endpoint failed on {from}..={to}");
+                }
+                let logs: Vec<serde_json::Value> = self
+                    .burns
+                    .iter()
+                    .filter(|(b, ..)| (from..=to).contains(b))
+                    .map(|(b, i, a)| {
+                        serde_json::json!({
+                            "blockNumber": format!("0x{b:x}"),
+                            "topics": [TOPIC_BURNED, format!("0x{i:064x}"), format!("0x{:064x}", 0xab)],
+                            "data": format!("0x{}{a:064x}", "11".repeat(32)),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::Value::Array(logs))
+            }
+            other => anyhow::bail!("not served here: {other}"),
+        }
+    }
+}
+
+const OLD_BRIDGE: &str = "0x00000000000000000000000000000000000000b1";
+
+fn windows(l1: &L1Logs) -> Vec<(u64, u64)> {
+    std::mem::take(&mut l1.st.lock().unwrap().windows)
+}
+
+/// The lead's decision B (19/12): gate A's read of the old bridge's logs is incremental: the logs read so far and the
+/// last L1 block read are kept, the next read asks only for the blocks after it; a read that fails keeps nothing of
+/// itself (the next one asks the same blocks again, nothing is counted twice).
+#[test]
+fn gate_a_reads_the_old_bridges_logs_on_from_the_last_block_read() {
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10), (7_000, 2, 20), (13_000, 3, 30), (16_000, 4, 40)], st: Default::default() };
+    let mut logs = OldBridgeLogs::default();
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 12_000, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(1_000, 5_999), (6_000, 10_999), (11_000, 12_000)]);
+    assert_eq!((logs.burns, logs.burned, logs.read_to()), (2, 30, Some(12_000)));
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 14_000, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(12_001, 14_000)], "only the new blocks");
+    assert_eq!((logs.burns, logs.burned, logs.read_to()), (3, 60, Some(14_000)), "the first read's logs kept, the new one added");
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 14_000, &|_| {}).unwrap();
+    assert!(windows(&l1).is_empty(), "nothing new: no window asked");
+    // the second window fails after the first was read: nothing of this read is kept
+    l1.st.lock().unwrap().fail_at = Some(19_500);
+    assert!(logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 20_000, &|_| {}).is_err());
+    assert_eq!(windows(&l1), vec![(14_001, 19_000), (19_001, 20_000)]);
+    assert_eq!((logs.burns, logs.burned, logs.read_to()), (3, 60, Some(14_000)), "the failed read kept nothing");
+    l1.st.lock().unwrap().fail_at = None;
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 20_000, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(14_001, 19_000), (19_001, 20_000)], "the same blocks asked again");
+    assert_eq!((logs.burns, logs.burned, logs.read_to()), (4, 100, Some(20_000)), "burn 4 counted once");
+}
+
+/// The lead's decision B (19/12): the hash of the last L1 block read has changed (a reorganisation): everything is read
+/// again from the old bridge's deployment block, nothing counted twice; then only the new blocks again.
+#[test]
+fn gate_a_reads_the_old_bridges_logs_again_from_the_start_when_the_last_block_read_changed() {
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10), (7_000, 2, 20)], st: Default::default() };
+    let mut logs = OldBridgeLogs::default();
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 12_000, &|_| {}).unwrap();
+    windows(&l1);
+    l1.st.lock().unwrap().salt = 1;
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 13_000, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(1_000, 5_999), (6_000, 10_999), (11_000, 13_000)], "block 12 000's hash changed: read again from the start");
+    assert_eq!((logs.burns, logs.burned, logs.read_to()), (2, 30, Some(13_000)), "nothing counted twice");
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 13_500, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(13_001, 13_500)], "then only the new blocks again");
+}
+
+/// The lead's decision C (19/12): pause n° 1 is posed AT G0 (runbook); from G0 + 1 h on, with no root deposited, an old
+/// bridge not paused (pausedUntil at or before now, or at or before G0) is RED; before G0 + 1 h, or before G0, it is
+/// not; once the root is deposited the pause may end.
+#[test]
+fn gate_root_is_red_when_the_old_bridge_is_not_paused_since_g0() {
+    const G0: u64 = 1_800_000_000;
+    let not_paused = |g: &Gate| g.red.iter().any(|r| r.contains("old bridge not paused since G0"));
+    let g = gate_root(G0 + 2 * 3600, G0, 0, Some(false));
+    assert!(!g.green() && not_paused(&g), "G0 + 2 h, never paused: {}", g.report());
+    assert!(not_paused(&gate_root(G0 + 3600, G0, 0, Some(false))), "from G0 + 1 h on");
+    let g = gate_root(G0 + 2 * 3600, G0, G0 - 7 * 24 * 3600, None);
+    assert!(not_paused(&g), "a pause over before G0: {}", g.report());
+    let g = gate_root(G0 + 2 * 3600, G0, G0 + 3600, Some(false));
+    assert!(not_paused(&g), "a pause over at G0 + 1 h: {}", g.report());
+    assert!(gate_root(G0 + 3599, G0, 0, Some(false)).green(), "before G0 + 1 h");
+    assert!(gate_root(G0 - 3600, G0, 0, None).green(), "before G0");
+    assert!(gate_root(G0 + 2 * 3600, G0, G0 + 48 * 3600, Some(false)).green(), "pause n° 1 in force");
+    assert!(gate_root(G0 + 100 * 3600, G0, G0 + 94 * 3600, Some(true)).green(), "the root deposited: the pause may end");
+}
+
+/// The lead's decision D (19/12): the last line of g-gates. Before G0, or with A, B or R RED: G0 IS POSTPONED; ROOT
+/// RED from G0 on: the ALERT, even with R RED (R has passed by then), in the words of the reason.
+#[test]
+fn the_last_line_says_g0_is_postponed_before_g0_and_the_alert_after() {
+    const G0: u64 = 1_800_000_000;
+    let red = |name: &'static str, why: &str| Gate { red: vec![why.into()], ..Gate::named(name) };
+    let gates = |a: Gate, r: Gate, root: Gate| Gates { a, b: Gate::named("B"), r, root, l_old: 40, h_cut: Some(50) };
+    let line = last_line(&gates(Gate::named("A"), Gate::named("R"), Gate::named("ROOT")), G0 - 3600, G0);
+    assert!(line.starts_with("ALL GATES GREEN"), "{line}");
+    let line = last_line(&gates(red("A", "deposit not minted"), Gate::named("R"), Gate::named("ROOT")), G0 - 3600, G0);
+    assert!(line.starts_with("G0 IS POSTPONED"), "{line}");
+    let line = last_line(&gates(Gate::named("A"), Gate::named("R"), red("ROOT", "deadline passed")), G0 - 60, G0);
+    assert!(line.starts_with("G0 IS POSTPONED"), "ROOT RED before G0: {line}");
+    let now = G0 + 95 * 3600;
+    let line = last_line(&gates(Gate::named("A"), red("R", "R has passed"), gate_root(now, G0, G0 + 96 * 3600, Some(false))), now, G0);
+    assert_eq!(line, "ALERT: no snapshot root deposited in time, stop everything and warn the team lead");
+    let now = G0 + 2 * 3600;
+    let line = last_line(&gates(Gate::named("A"), Gate::named("R"), gate_root(now, G0, 0, Some(false))), now, G0);
+    assert_eq!(line, "ALERT: old bridge not paused since G0, stop everything and warn the team lead");
+    let line = last_line(&gates(red("A", "deposit not minted"), Gate::named("R"), Gate::named("ROOT")), now, G0);
+    assert!(line.starts_with("G0 IS POSTPONED"), "A RED, ROOT GREEN: {line}");
+}
