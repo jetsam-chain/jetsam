@@ -1437,3 +1437,22 @@ fn two_base_endpoints_that_disagree_make_gate_a_red() {
     let e = read_base_on(&named(&[&e0, &down]), &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).map(|_| ()).unwrap_err();
     assert!(format!("{e:#}").contains("two independent"), "{e:#}");
 }
+
+// ---------------------------------------------------------------- N-10: two pauses, the budget not spent
+
+/// N-10 (the lead's decision): two pauses in the freeze window totalling less than the 96 h budget (pause n° 2
+/// shorter than 48 h) and the tip still below R at pausedUntil − 12 h: an ALERT too (it said nothing), with what the
+/// budget still allows and when the old fast lane is cut; the tip at R: nothing.
+#[test]
+fn g_gates_alerts_when_two_pauses_leave_the_budget_unspent_and_the_tip_is_below_r() {
+    let p2 = G0 + 86 * 3600; // pause n° 2 of 40 h posed at G0 + 46 h
+    let two = [(G0, 48 * 3600), (G0 + 46 * 3600, 40 * 3600)];
+    assert!(!gel_budget_spent(&two, p2 - 12 * 3600), "88 h of 96 h, 2 pauses of 4");
+    let al = pause_alerts(p2 - 12 * 3600, G0, p2, &Ok(D_SLOW), Some(R - 1), R, &two);
+    assert_eq!(al.len(), 1, "{al:?}");
+    assert!(al[0].starts_with("ALERT: tip < R at pausedUntil − 12 h: 2 pauses posed"), "{al:?}");
+    assert!(al[0].contains("88 h of the 96 h") && al[0].contains("8 h at most"), "the budget left: {al:?}");
+    assert!(al[0].contains("2027-01-19 22:00:00 UTC"), "pausedUntil + D_SLOW = G0 + 110 h: {al:?}");
+    assert!(pause_alerts(p2 - 12 * 3600, G0, p2, &Ok(D_SLOW), Some(R), R, &two).is_empty(), "the tip at R");
+    assert!(pause_alerts(p2 - 12 * 3600 - 1, G0, p2, &Ok(D_SLOW), Some(R - 1), R, &two).is_empty(), "before pausedUntil − 12 h");
+}

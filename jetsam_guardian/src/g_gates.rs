@@ -814,18 +814,19 @@ fn utc(t: u64) -> String {
 /// old bridge's `paused_until` − [`R_LATE_BEFORE_PAUSE_END_SECS`] on (a pause that ends at or before `g0` is not the
 /// snapshot's: nothing said): "pause n° 2 before <its end>" while fewer than two pauses are in the freeze window and
 /// the budget allows one; once the budget is spent ([`gel_budget_spent`] of `pauses`, (start, declared duration)), the
-/// freeze cannot be extended and the old fast lane is cut at pausedUntil + `d_slow` (runbook, §17 point 5).
+/// freeze cannot be extended and the old fast lane is cut at pausedUntil + `d_slow` (runbook, §17 point 5); N-10: two
+/// pauses or more posed and the budget not spent, what the budget still allows, and the same cut.
 pub fn pause_alerts(now: u64, g0: u64, paused_until: u64, d_slow: &Result<u64, String>, tip: Option<u64>, r: u64, pauses: &[(u64, u64)]) -> Vec<String> {
     if paused_until <= g0 || now < paused_until.saturating_sub(R_LATE_BEFORE_PAUSE_END_SECS) || tip.is_some_and(|t| t >= r) {
         return Vec::new();
     }
     let tip = tip.map_or("not read".to_string(), |t| t.to_string());
     let in_window = pauses.iter().filter(|(start, _)| start.saturating_add(OLD_GEL_WINDOW_SECS) > now).count();
+    let cut = match d_slow {
+        Ok(d) => utc(paused_until.saturating_add(*d)),
+        Err(e) => format!("? (D_SLOW() unreadable: {e})"),
+    };
     if gel_budget_spent(pauses, now) {
-        let cut = match d_slow {
-            Ok(d) => utc(paused_until.saturating_add(*d)),
-            Err(e) => format!("? (D_SLOW() unreadable: {e})"),
-        };
         vec![format!(
             "ALERT: tip < R at pausedUntil − 12 h: freeze cannot be extended (GEL_BUDGET), old fast lane cut at pausedUntil + D_SLOW = {cut} \
              (tip {tip}, R {r}, the old bridge paused until {}; F02-P2-DESIGN.md §17)",
@@ -834,7 +835,18 @@ pub fn pause_alerts(now: u64, g0: u64, paused_until: u64, d_slow: &Result<u64, S
     } else if in_window < 2 {
         vec![format!("ALERT: tip < R: pause n° 2 before {} (tip {tip}, R {r}; F02-P2-DESIGN.md §15, §17)", utc(paused_until))]
     } else {
-        Vec::new()
+        // N-10: pause n° 2 posed shorter than planned, the budget not spent: said too
+        let used: u64 = pauses.iter().filter(|(start, _)| start.saturating_add(OLD_GEL_WINDOW_SECS) > now).map(|(_, d)| *d).sum();
+        let left = OLD_GEL_BUDGET_SECS - used;
+        vec![format!(
+            "ALERT: tip < R at pausedUntil − 12 h: {in_window} pauses posed, {} h of the {} h freeze budget used ({used} s): the freeze can be \
+             extended by {} h at most ({left} s, one more pause, posed before {}), else the old fast lane is cut at pausedUntil + D_SLOW = {cut} \
+             (tip {tip}, R {r}; F02-P2-DESIGN.md §17)",
+            used / 3600,
+            OLD_GEL_BUDGET_SECS / 3600,
+            left / 3600,
+            utc(paused_until)
+        )]
     }
 }
 
