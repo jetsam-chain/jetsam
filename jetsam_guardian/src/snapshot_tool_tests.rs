@@ -78,6 +78,8 @@ struct Base {
     /// The most blocks one eth_getLogs may span (more: refused as https://sepolia.base.org refused on 19/12, HTTP 413
     /// "eth_getLogs is limited to a 200 range", V174SEP2/batch-check-25.txt).
     max_logs_range: Option<u64>,
+    /// Every eth_getLogs asked (fromBlock, toBlock), refused or not.
+    ranges: Mutex<Vec<(u64, u64)>>,
 }
 
 /// The first `n` holders of §16.7, each minted its amount before initGenesis; initGenesis at G0, the supply
@@ -101,6 +103,7 @@ fn base(n: usize) -> Base {
         calls: Mutex::new(Vec::new()),
         asked: Mutex::new(Vec::new()),
         max_logs_range: None,
+        ranges: Mutex::new(Vec::new()),
     }
 }
 
@@ -155,6 +158,7 @@ impl BaseRpc for Base {
             "eth_getLogs" => {
                 let from = crate::l1::hex_u64(&params[0]["fromBlock"])?;
                 let to = crate::l1::hex_u64(&params[0]["toBlock"])?;
+                self.ranges.lock().unwrap().push((from, to));
                 if self.max_logs_range.is_some_and(|m| to - from + 1 > m) {
                     anyhow::bail!("HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large");
                 }
@@ -181,7 +185,7 @@ impl BaseRpc for Down {
 }
 
 fn wanted() -> Wanted {
-    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000 }
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None }
 }
 
 fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
@@ -1147,4 +1151,147 @@ fn the_non_200_refusals_measured_over_tor_are_classified() {
     assert!(!range_too_large(&e(
         r#"HTTP error from https://mainnet.base.org: http/1.1 429 too many requests: {"jsonrpc":"2.0","id":1,"error":{"code":-32011,"message":"request limit reached"}}"#
     )));
+}
+
+// ---------------------------------------------------------------- --scan-state (the lead, 19/12)
+
+/// `build` on two endpoints named --base[0] and --base[1], as asked by `w`: its result and what it said.
+fn build_said(e0: &Base, e1: &Base, w: &Wanted) -> (anyhow::Result<SnapshotFile>, Vec<String>) {
+    let named: Vec<(String, &dyn BaseRpc)> = vec![("--base[0]".into(), e0), ("--base[1]".into(), e1)];
+    let mut said = Vec::new();
+    let r = build(&named, w, &mut |l| said.push(l.to_string()));
+    (r, said)
+}
+
+/// The eth_getLogs an endpoint was asked (fromBlock, toBlock), in order.
+fn logs_asked(b: &Base) -> Vec<(u64, u64)> {
+    b.ranges.lock().unwrap().clone()
+}
+
+/// The state build kept for endpoint `name` in `dir`.
+fn kept_state(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, crate::snapshot::ScanStateFile) {
+    let path = crate::snapshot::state_path(dir, name);
+    let f = serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).expect("a state");
+    (path, f)
+}
+
+/// Two endpoints final up to 3 900 scanned with `w` and a B already final there (2 500: refused, the record of 3 000
+/// read after it): the run of the days before the pause, which leaves each endpoint's state (next 3 901).
+fn scan_early(e0: &mut Base, e1: &mut Base, w: &Wanted) {
+    e0.finalized = 3_900;
+    e1.finalized = 3_900;
+    let (early, said) = build_said(e0, e1, &Wanted { block: 2_500, ..w.clone() });
+    assert!(early.is_err(), "B 2 500 is refused (a record read after it)");
+    let dir = w.scan_state.as_deref().expect("a state dir");
+    for name in ["--base[0]", "--base[1]"] {
+        let (_, s) = kept_state(dir, name);
+        assert_eq!((s.state.next, s.state.finalized), (3_901, 3_900), "{name}: {said:?}");
+    }
+    for e in [&*e0, &*e1] {
+        e.ranges.lock().unwrap().clear();
+    }
+    e0.finalized = FINAL;
+    e1.finalized = FINAL;
+}
+
+/// The full build's file on fresh endpoints (`make`) and 100 blocks a window, no state kept: 41 eth_getLogs an
+/// endpoint (blocks 1 000 to 5 000).
+fn full_build(make: &dyn Fn() -> Base) -> SnapshotFile {
+    let (f0, f1) = (make(), make());
+    let (full, said) = build_said(&f0, &f1, &Wanted { log_window: 100, ..wanted() });
+    assert_eq!((logs_asked(&f0).len(), logs_asked(&f1).len()), (41, 41), "{said:?}");
+    full.expect("built")
+}
+
+/// The lead's decision (19/12): through Tor, https://sepolia.base.org serves eth_getLogs over 200 blocks at most, at
+/// ~1.7 s a call: a scan from the old wJTM's first block outlasts the 6 h deadline. With `--scan-state` the bulk is
+/// read days before the pause (a run on endpoints final up to 3 900, its B refused, leaves each endpoint's state) and
+/// the run at B on the same endpoints reads again only the OVERLAP (1 000 blocks) before the state's next and the
+/// tail: 21 eth_getLogs of 100 blocks an endpoint instead of 41, from block 2 901; and it writes the same file, byte
+/// for byte, as a build that read every block. The state directory it created is 0700, each state 0600.
+#[test]
+fn a_resumed_build_writes_the_same_file_and_reads_only_the_overlap_and_the_tail() {
+    use std::os::unix::fs::PermissionsExt;
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("scan");
+    let kept = Wanted { log_window: 100, scan_state: Some(state.clone()), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    scan_early(&mut e0, &mut e1, &kept);
+    assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o700, "the state directory created 0700");
+    let (resumed, said) = build_said(&e0, &e1, &kept);
+    let resumed = resumed.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    for (name, e) in [("--base[0]", &e0), ("--base[1]", &e1)] {
+        let asked = logs_asked(e);
+        assert_eq!(asked.len(), 21, "{name}: the overlap (10 windows) and the tail (11 windows): {asked:?}");
+        assert_eq!(asked.first(), Some(&(3_901 - crate::snapshot::OVERLAP, 3_000)), "{name}: from the state's next − OVERLAP");
+        assert_eq!(asked.last().map(|r| r.1), Some(FINAL), "{name}");
+        assert!(said.iter().any(|l| l.contains(name) && l.contains("resumed")), "{name}: {said:?}");
+        let (path, s) = kept_state(&state, name);
+        assert_eq!((s.state.next, s.state.finalized), (FINAL + 1, FINAL), "{name}: kept at the end");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "{name}: the state 0600");
+    }
+    assert_eq!(serde_json::to_vec_pretty(&resumed).unwrap(), serde_json::to_vec_pretty(&full).unwrap(), "the resumed file is the full build's, byte for byte");
+}
+
+/// The lead's decision (19/12): a state changed after it was written (one Transfer removed, its sha256 NOT
+/// recomputed) is refused (said: its sha256), and the scan reads every block again from the first one (41
+/// eth_getLogs an endpoint): the file is the full build's.
+#[test]
+fn a_state_whose_sha256_is_not_its_content_is_refused_and_every_block_read_again() {
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    scan_early(&mut e0, &mut e1, &kept);
+    let (path, mut s) = kept_state(dir.path().join("scan").as_path(), "--base[0]");
+    assert_eq!(s.state.transfers.len(), 3);
+    s.state.transfers.remove(1);
+    std::fs::write(&path, serde_json::to_vec(&s).unwrap()).unwrap();
+    let (f, said) = build_said(&e0, &e1, &kept);
+    let f = f.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    assert!(said.iter().any(|l| l.contains("--base[0]") && l.contains("REFUSED") && l.contains("sha256")), "{said:?}");
+    assert_eq!(logs_asked(&e0).len(), 41, "--base[0]: every block read again");
+    assert_eq!(logs_asked(&e0).first(), Some(&(FROM, FROM + 99)));
+    assert_eq!(logs_asked(&e1).len(), 21, "--base[1]: its state resumed");
+    assert_eq!(serde_json::to_vec_pretty(&f).unwrap(), serde_json::to_vec_pretty(&full).unwrap());
+}
+
+/// The first `n` holders of §16.7 with a Transfer of 5 µJTM from the first to the second at block 3 200 (inside the
+/// overlap of a state read up to 3 900).
+fn base_moving_at_3200(n: usize) -> Base {
+    let mut b = base(n);
+    b.logs.push((3_200, transfer_log(3_200, 4, holder(1), holder(2), 5)));
+    b.logs.sort_by_key(|(blk, _)| *blk);
+    b
+}
+
+/// The lead's decision (19/12): a state whose sha256 was recomputed after a Transfer inside its overlap was changed
+/// (5 µJTM made 6) is refused by the overlap read again (the same logs or nothing kept): said, the state discarded,
+/// the scan starts again from the first block (the overlap's 10 eth_getLogs, then 41), and the file is the full
+/// build's; the state kept at the end is the one read again.
+#[test]
+fn a_state_whose_overlap_is_not_read_again_the_same_is_refused_and_every_block_read_again() {
+    let full = full_build(&|| base_moving_at_3200(3));
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("scan");
+    let kept = Wanted { log_window: 100, scan_state: Some(state.clone()), ..wanted() };
+    let (mut e0, mut e1) = (base_moving_at_3200(3), base_moving_at_3200(3));
+    scan_early(&mut e0, &mut e1, &kept);
+    let (path, mut s) = kept_state(&state, "--base[0]");
+    let moved = s.state.transfers.iter_mut().find(|t| t.block == 3_200).expect("the Transfer of block 3 200 kept");
+    assert_eq!(moved.value, "5");
+    moved.value = "6".into();
+    s.sha256 = s.state.sha256();
+    std::fs::write(&path, serde_json::to_vec(&s).unwrap()).unwrap();
+    let (f, said) = build_said(&e0, &e1, &kept);
+    let f = f.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    assert!(said.iter().any(|l| l.contains("--base[0]") && l.contains("REFUSED") && l.contains("read again")), "{said:?}");
+    let asked = logs_asked(&e0);
+    assert_eq!(asked.len(), 10 + 41, "--base[0]: the overlap, then every block from the first: {asked:?}");
+    assert_eq!((asked[0], asked[10]), ((2_901, 3_000), (FROM, FROM + 99)));
+    assert_eq!(logs_asked(&e1).len(), 21, "--base[1]: its state resumed");
+    assert_eq!(serde_json::to_vec_pretty(&f).unwrap(), serde_json::to_vec_pretty(&full).unwrap());
+    let (_, s) = kept_state(&state, "--base[0]");
+    assert_eq!(s.state.transfers.iter().find(|t| t.block == 3_200).map(|t| t.value.as_str()), Some("5"), "the state kept is the one read again");
 }

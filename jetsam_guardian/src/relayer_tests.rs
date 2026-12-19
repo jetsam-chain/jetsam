@@ -2498,6 +2498,20 @@ fn the_snapshot_root_is_read_on_two_distinct_base_endpoints() {
     assert!(e("base_rpcs = [\"http://127.0.0.1:8545\", \"http://10.0.0.5:8545\"]").contains("base_rpcs[1]"));
 }
 
+/// The lead's decision (19/12): `[cosign] scan_state_dir` names where the co-signer keeps its scan of the old wJTM's
+/// logs between runs of jg-relay (each Base endpoint's state, `snapshot::ScanKeep`); absent, none is kept (the scan is
+/// read again from `old_wjtm_from_block` at each start).
+#[test]
+fn a_cosigner_names_where_its_snapshot_scan_is_kept() {
+    let none = "mode = \"none\"";
+    let two = "base_rpcs = [\"http://127.0.0.1:18711\", \"http://127.0.0.1:18712\"]";
+    let with = |extra: &str| RelayConfig::parse(&cosign_toml("", none, &format!("{COSIGN_OK}\nold_wjtm_from_block = 100\n{two}\n{extra}"), ONE_NODE));
+    let kept = with("scan_state_dir = \"/var/lib/jetsam/cosign-scan\"");
+    assert!(kept.is_ok(), "{:?}", kept.err());
+    assert_eq!(kept.unwrap().cosign.and_then(|c| c.scan_state_dir), Some(std::path::PathBuf::from("/var/lib/jetsam/cosign-scan")));
+    assert_eq!(with("").unwrap().cosign.and_then(|c| c.scan_state_dir), None);
+}
+
 /// N-12 (the lead's decision): two `base_rpcs` on one host (two paths, two keys or two ports of one provider) are one
 /// provider, not a second reading: refused at start, by fast-run's rule (`fast_run::source_host`, M-7).
 #[test]

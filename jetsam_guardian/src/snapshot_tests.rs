@@ -743,3 +743,175 @@ fn proofs_of_is_proof_of_on_trees_of_1_to_1000_leaves() {
         }
     }
 }
+
+// ---------------------------------------------------------------- the scan kept between runs (the lead, 19/12)
+
+/// The binding of the co-signer's fixtures: Base mainnet's chain, the four contracts, FROM, an endpoint's URL.
+fn binding(endpoint: &str) -> ScanBinding {
+    ScanBinding { chain_id: 8453, watched: watched(), from: FROM, endpoint: endpoint.to_string() }
+}
+
+/// The honest scan read through FINAL, its reads bounded by `finalized`.
+fn honest_scan(finalized: u64) -> Mutex<LogScan> {
+    Mutex::new(LogScan { finalized: Some(finalized), ..scan_of(honest_events(), FINAL) })
+}
+
+fn state_in(path: &std::path::Path) -> ScanStateFile {
+    serde_json::from_slice(&std::fs::read(path).expect("a state file")).expect("a state")
+}
+
+/// The lead's decision (19/12): a scan state is bound to Base's chain, the four contracts watched, the scan's first
+/// block and the endpoint (its URL as given), and read back only whole: a state bound to another chain, another old
+/// wJTM, old bridge, minter or bridge, another first block or another endpoint, an unknown version or an unreadable
+/// file is refused, said, removed, and the scan starts again from its first block. The state of the right binding
+/// is resumed OVERLAP blocks before its next.
+#[test]
+fn a_state_bound_to_another_endpoint_chain_contracts_or_first_block_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://a.example.org/k";
+    let write = || {
+        let mut f = StateFile::new(dir.path(), binding(url));
+        f.keep(&honest_scan(FINAL), &mut |_| {}).expect("written");
+        f.path
+    };
+    let path = write();
+    assert!(path.exists(), "the state written");
+    let start = |b: ScanBinding| {
+        let mut said = Vec::new();
+        let scan = StateFile::new(dir.path(), b).start(10_000, None, &mut |l| said.push(l.to_string()));
+        (scan, said.join(" | "))
+    };
+    // the same binding: resumed
+    let (scan, said) = start(binding(url));
+    assert_eq!(scan.next, FINAL + 1 - OVERLAP, "{said}");
+    assert!(scan.overlap.is_some() && said.contains("resumed"), "{said}");
+    // never read at B before its overlap is read again
+    assert!(matches!(scan.at(B), Err(Refusal::NotReady(m)) if m.contains("again first")), "{:?}", scan.at(B));
+    let other = |name: &str, b: ScanBinding, why: &str| {
+        let path = write();
+        if b.endpoint != url {
+            std::fs::copy(&path, state_path(dir.path(), &b.endpoint)).unwrap();
+        }
+        let (refused_path, first) = (state_path(dir.path(), &b.endpoint), b.from);
+        let (scan, said) = start(b);
+        assert!(said.contains("REFUSED") && said.contains(why), "{name}: {said}");
+        assert_eq!((scan.next, scan.transfers.len(), scan.overlap.is_none()), (first, 0, true), "{name}: from its first block");
+        assert!(!refused_path.exists(), "{name}: the refused state removed");
+    };
+    other("chain", ScanBinding { chain_id: 84532, ..binding(url) }, "chain 8453, not 84532");
+    for (k, w) in [
+        Watched { token: [0x71; 20], ..watched() },
+        Watched { old_bridge: [0x53; 20], ..watched() },
+        Watched { minter: [0x5e; 20], ..watched() },
+        Watched { bridge: [0x2c; 20], ..watched() },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        other(&format!("contract {k}"), ScanBinding { watched: w, ..binding(url) }, "bound to the old wJTM");
+    }
+    other("first block", ScanBinding { from: FROM - 1, ..binding(url) }, "first block 1000, not 999");
+    other("endpoint", binding("https://b.example.net/k"), "another Base endpoint");
+    // an unknown version, an unreadable file
+    let version_2 = String::from_utf8(std::fs::read(write()).unwrap()).unwrap().replacen("\"version\":1", "\"version\":2", 1);
+    for (name, bytes, why) in [("version", version_2.into_bytes(), "version 2"), ("unreadable", b"{\"state\": {\"version\": 1".to_vec(), "unreadable")] {
+        std::fs::write(&path, bytes).unwrap();
+        let (scan, said) = start(binding(url));
+        assert!(said.contains("REFUSED") && said.contains(why), "{name}: {said}");
+        assert_eq!(scan.next, FROM, "{name}");
+        assert!(!path.exists(), "{name}: removed");
+    }
+}
+
+/// The lead's decision (19/12): a state covers finalized blocks only. It is never written with `next` above the
+/// finalized block its reads were bounded by (an error, no file), the co-signer's pass records the finalized block it
+/// read, and a file whose `next` is above its `finalized` (its sha256 recomputed) is refused when read back.
+#[test]
+fn a_state_never_holds_next_above_the_finalized_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = StateFile::new(dir.path(), binding("https://a.example.org/k"));
+    // read through FINAL, its reads bounded by B: refused, nothing written
+    let e = f.keep(&honest_scan(B), &mut |_| {}).err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("above the finalized block")), "{e:?}");
+    assert!(!f.path.exists(), "nothing written");
+    // no finalized block read: nothing written either
+    let unbounded = Mutex::new(scan_of(honest_events(), FINAL));
+    assert!(f.keep(&unbounded, &mut |_| {}).is_err() && !f.path.exists());
+    // at its finalized block: written, next = finalized + 1
+    f.keep(&honest_scan(FINAL), &mut |_| {}).expect("written");
+    let s = state_in(&f.path);
+    assert_eq!((s.state.next, s.state.finalized), (FINAL + 1, FINAL));
+    // a file above its finalized block, its sha256 recomputed: refused
+    let mut above = s.clone();
+    above.state.finalized = B;
+    above.sha256 = above.state.sha256();
+    std::fs::write(&f.path, serde_json::to_vec(&above).unwrap()).unwrap();
+    let mut said = Vec::new();
+    let scan = StateFile::new(dir.path(), binding("https://a.example.org/k")).start(10_000, None, &mut |l| said.push(l.to_string()));
+    assert_eq!(scan.next, FROM, "{said:?}");
+    assert!(said.iter().any(|l| l.contains("REFUSED") && l.contains("finalized")), "{said:?}");
+    // the co-signer's pass: its reads bounded by the endpoint's finalized block, recorded; the state written there
+    let mock = Mock::new(honest_logs(), 25_000, 2_500);
+    let scan = Mutex::new(LogScan::new(watched(), FROM, 10_000));
+    assert_eq!(cosigner_pass(&scan, &mock, WINDOWS_PER_PASS).unwrap(), Pass::Caught);
+    assert_eq!(lock(&scan).finalized, Some(25_000));
+    let mut f = StateFile::new(dir.path(), binding("https://b.example.net/k"));
+    f.keep(&scan, &mut |_| {}).expect("written");
+    let s = state_in(&f.path).state;
+    assert_eq!((s.next, s.finalized), (25_001, 25_000));
+}
+
+static RESTARTED_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn restarted_log(line: &str) {
+    lock(&RESTARTED_SAID).push(line.to_string());
+}
+
+/// The lead's decision (19/12): `[cosign] scan_state_dir` keeps the co-signer's scans across a restart of jg-relay.
+/// A second Scanner on the same directory reads again only the OVERLAP before each state's next and the tail (never
+/// the old wJTM's logs from its first block), and its readings at B are a fresh scan's; the states are 0600.
+#[test]
+fn a_restarted_scanner_resumes_from_its_state_and_reads_only_the_overlap_and_the_tail() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let urls = vec!["https://a.example.org/k".to_string(), "https://b.example.net/k".to_string()];
+    let keep = || Some(ScanKeep { dir: dir.path().to_path_buf(), urls: urls.clone(), log: restarted_log });
+    let cfg = ScanConfig { chain_id: 8453, minter: MINTER, bridge: BRIDGE, from: FROM, window: 10_000, pause: Duration::from_millis(20) };
+    let rpcs = |m: &[Arc<Mock>]| -> Vec<(String, Arc<dyn BaseRpc + Send + Sync>)> {
+        m.iter().enumerate().map(|(i, m)| (format!("base_rpcs[{i}]"), m.clone() as Arc<dyn BaseRpc + Send + Sync>)).collect()
+    };
+    let mocks = |finalized: u64| -> Vec<Arc<Mock>> { (0..2).map(|_| Arc::new(Mock::new(honest_logs(), finalized, 2_500))).collect() };
+    // the first run: both endpoints read up to their finalized block 25 000, their states written
+    let first = mocks(25_000);
+    let scanner = Scanner::spawn_kept(rpcs(&first), cfg, keep()).unwrap();
+    let paths: Vec<std::path::PathBuf> = urls.iter().map(|u| state_path(dir.path(), u)).collect();
+    let saved = || paths.iter().all(|p| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<ScanStateFile>(&b).ok()).is_some_and(|f| f.state.next == 25_001));
+    let t0 = std::time::Instant::now();
+    while !saved() && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saved(), "{}", scanner.status());
+    for p in &paths {
+        assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600, "{}", p.display());
+    }
+    drop(scanner);
+    // the restart: Base final up to 32 000; a fresh scanner without state beside it
+    let (second, fresh_mocks) = (mocks(32_000), mocks(32_000));
+    let resumed = Scanner::spawn_kept(rpcs(&second), cfg, keep()).unwrap();
+    let fresh = Scanner::spawn(rpcs(&fresh_mocks), cfg).unwrap();
+    let t0 = std::time::Instant::now();
+    while !(resumed.reads_at(B).is_ok() && fresh.reads_at(B).is_ok()) && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let r = resumed.reads_at(B);
+    assert!(r.is_ok(), "{r:?} — {}", resumed.status());
+    assert_eq!(r, fresh.reads_at(B), "the resumed readings at B are a fresh scan's");
+    for m in &second {
+        let w = lock(&m.w).windows.clone();
+        assert_eq!(w, vec![(25_001 - OVERLAP, 32_000)], "only the overlap and the tail read");
+    }
+    for m in &fresh_mocks {
+        assert_eq!(lock(&m.w).windows.first().map(|w| w.0), Some(FROM), "a fresh scan reads from the first block");
+    }
+    assert!(lock(&RESTARTED_SAID).iter().any(|l| l.contains("base_rpcs[0]") && l.contains("resumed")), "{:?}", lock(&RESTARTED_SAID));
+}
