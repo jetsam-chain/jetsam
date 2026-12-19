@@ -275,8 +275,9 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     let named: Vec<(&str, &dyn BaseRpc)> = reads.iter().map(|r| (r.at.name.as_str(), r.rpc)).collect();
     let holders: Vec<[u8; 20]> = balances.keys().copied().collect();
     let code_at_b = contracts_at(&named, &holders, b)?;
-    for (k, (holder, amount)) in balances.iter().enumerate() {
-        let proof = crate::snapshot::proof_of(&leaves, k);
+    // every proof from one hashing of the tree (not a tree a holder: O(n²) on many holders)
+    let proofs = crate::snapshot::proofs_of(&leaves);
+    for ((k, (holder, amount)), proof) in balances.iter().enumerate().zip(proofs) {
         anyhow::ensure!(crate::snapshot::verify(&proof, &root, &leaves[k]), "the proof of 0x{} does not verify (no file written)", hex::encode(holder));
         let contract = code_at_b.contains(holder);
         if contract {

@@ -697,3 +697,49 @@ fn three_endpoints_one_that_disagrees_sign_nothing() {
     let why = a.refusal.unwrap_or_default();
     assert!(why.starts_with("MISMATCH") || (why.starts_with("NOT_READY") && why.contains("disagree") && why.contains("base_rpcs[1]")), "{why}");
 }
+
+/// n distinct leaves (the leaf of holder i + 1, amount i + 1).
+fn many_leaves(n: usize) -> Vec<[u8; 32]> {
+    (0..n as u32)
+        .map(|i| {
+            let mut h = [0u8; 20];
+            h[16..].copy_from_slice(&(i + 1).to_be_bytes());
+            leaf(&h, u128::from(i) + 1)
+        })
+        .collect()
+}
+
+/// The lead's decision (19/12, after the second review): every leaf's proof costs the tree once, not once a leaf
+/// (`proof_of` rebuilt every level for each holder: n × (n − 1) pairs, O(n²) for `jg-snapshot build`). A tree of n
+/// leaves has exactly n − 1 pairs (a promoted node hashes nothing).
+#[test]
+fn every_proof_of_a_tree_hashes_each_pair_once() {
+    for n in [1usize, 2, 3, 7, 100, 1_000, 4_097] {
+        let leaves = many_leaves(n);
+        PAIRS_HASHED.with(|c| c.set(0));
+        let proofs = proofs_of(&leaves);
+        let hashed = PAIRS_HASHED.with(|c| c.get());
+        assert_eq!(proofs.len(), n);
+        assert_eq!(hashed, n as u64 - 1, "{n} leaves: {hashed} pairs hashed for every proof, the tree has {}", n - 1);
+    }
+}
+
+/// Lock: `proofs_of` gives `proof_of` on trees of 1 to 1 000 leaves (every leaf up to 64 leaves; above, the first, the
+/// middle and the last), and every proof of every tree of 1 to 1 000 leaves verifies against its root.
+#[test]
+fn proofs_of_is_proof_of_on_trees_of_1_to_1000_leaves() {
+    let all = many_leaves(1_000);
+    for n in 1..=1_000usize {
+        let leaves = &all[..n];
+        let root = root_of(leaves).expect("a root");
+        let proofs = proofs_of(leaves);
+        assert_eq!(proofs.len(), n);
+        for (k, p) in proofs.iter().enumerate() {
+            assert!(verify(p, &root, &leaves[k]), "{n} leaves: the proof of {k} does not verify");
+        }
+        let ks: Vec<usize> = if n <= 64 { (0..n).collect() } else { vec![0, n / 2, n - 1] };
+        for k in ks {
+            assert_eq!(proofs[k], proof_of(leaves, k), "{n} leaves, leaf {k}");
+        }
+    }
+}

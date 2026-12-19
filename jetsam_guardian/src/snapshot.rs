@@ -82,8 +82,16 @@ pub fn leaf(holder: &[u8; 20], amount: u128) -> [u8; 32] {
     keccak256(&keccak256(&enc))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the pairs [`pair`] hashed on this thread, to bound what a tree costs.
+    pub(crate) static PAIRS_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// §16.4: the sorted pair, `keccak(min(x, y) ‖ max(x, y))` (words compared big-endian, byte by byte).
 pub fn pair(x: &[u8; 32], y: &[u8; 32]) -> [u8; 32] {
+    #[cfg(test)]
+    PAIRS_HASHED.with(|c| c.set(c.get() + 1));
     let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
     let mut buf = [0u8; 64];
     buf[..32].copy_from_slice(lo);
@@ -108,15 +116,27 @@ pub fn root_of(leaves: &[[u8; 32]]) -> Option<[u8; 32]> {
 
 /// §16.6: the proof of leaf `k`, from the bottom up (a promoted node adds nothing).
 pub fn proof_of(leaves: &[[u8; 32]], k: usize) -> Vec<[u8; 32]> {
+    proof_in(&levels(leaves), k)
+}
+
+/// §16.6: the proof of leaf `k` in the levels already hashed.
+fn proof_in(levels: &[Vec<[u8; 32]>], k: usize) -> Vec<[u8; 32]> {
     let mut proof = Vec::new();
     let mut k = k;
-    for level in levels(leaves).iter().filter(|l| l.len() > 1) {
+    for level in levels.iter().filter(|l| l.len() > 1) {
         if let Some(sibling) = level.get(k ^ 1) {
             proof.push(*sibling);
         }
         k >>= 1;
     }
     proof
+}
+
+/// §16.6: the proof of every leaf, in the leaves' order, the tree hashed once (n − 1 pairs; `proof_of` a leaf rehashes
+/// it: O(n²) for every holder's proof, the lead's decision 19/12).
+pub fn proofs_of(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
+    let levels = levels(leaves);
+    (0..leaves.len()).map(|k| proof_in(&levels, k)).collect()
 }
 
 /// §16.6: what `MerkleProof.verifyCalldata` accepts.

@@ -946,3 +946,39 @@ fn deposit_and_claim_stop_when_the_snapshotter_is_not_read_on_two_endpoints_that
         assert!(!minter_asked, "{cmd}, one endpoint: the file's minter was asked");
     }
 }
+
+/// A Base whose old wJTM has `n` holders (0x00…01, 0x00…02, …), each minted i + 1 µJTM before initGenesis.
+fn base_of_many(n: usize) -> Base {
+    let mut b = base(1);
+    let mut logs: Vec<(u64, Value)> = (0..n as u32)
+        .map(|i| {
+            let mut h = [0u8; 20];
+            h[16..].copy_from_slice(&(i + 1).to_be_bytes());
+            // 64 mints a block: up to 63 935 holders before initGenesis (G0)
+            let block = FROM + 1 + u64::from(i) / 64;
+            (block, transfer_log(block, u64::from(i % 64), [0; 20], h, u128::from(i) + 1))
+        })
+        .collect();
+    let supply: u128 = (1..=n as u128).sum();
+    logs.push((G0, genesis_log(G0)));
+    logs.push((RECORDED, record_log(RECORDED, supply, PAUSED_UNTIL)));
+    b.logs = logs;
+    b.total_supply = supply;
+    b
+}
+
+/// The lead's decision (19/12, after the second review): `build` writes every holder's proof at the cost of the tree,
+/// not of a tree a holder (O(n²): at 50 000 dust holders, billions of hashes inside the root's window). Bound for n
+/// holders: the root's check and the proofs (2 (n − 1)), each proof verified (n ⌈log2 n⌉), and room for the scan's
+/// own root on this thread (2 (n − 1)): n (⌈log2 n⌉ + 4).
+#[test]
+fn build_hashes_the_tree_a_bounded_number_of_times_for_a_thousand_holders() {
+    const N: usize = 1_000;
+    let (e0, e1) = (base_of_many(N), base_of_many(N));
+    crate::snapshot::PAIRS_HASHED.with(|c| c.set(0));
+    let f = build_on(&[&e0, &e1]).unwrap();
+    let hashed = crate::snapshot::PAIRS_HASHED.with(|c| c.get());
+    assert_eq!(f.leaves.len(), N);
+    let bound = (N * (N.next_power_of_two().trailing_zeros() as usize + 4)) as u64;
+    assert!(hashed <= bound, "{hashed} pairs hashed for {N} holders, bound {bound}");
+}
