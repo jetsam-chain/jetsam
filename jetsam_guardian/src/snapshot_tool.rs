@@ -51,8 +51,9 @@ pub const CLAIM_BATCH: usize = 50;
 const BUILD_WINDOW: u64 = 10_000;
 /// build: an endpoint whose scan fails this many times in a row is set aside.
 const BUILD_SCAN_TRIES: u64 = 6;
-/// `SnapshotMinter`'s custom errors (SnapshotMinter.sol:84-99, none with arguments), named in a dry run's revert.
-const MINTER_ERRORS: [&str; 16] = [
+/// `SnapshotMinter`'s custom errors (SnapshotMinter.sol:85-101 at contracts 9650f8c, none with arguments), named in a
+/// dry run's revert.
+const MINTER_ERRORS: [&str; 17] = [
     "SnapshotTaken",
     "SnapshotExpired",
     "NoQuorum",
@@ -63,6 +64,7 @@ const MINTER_ERRORS: [&str; 16] = [
     "BadSnapshot",
     "SupplyRose",
     "SupplyRoseSinceLastRecord",
+    "RecordedThisPause",
     "NoRoot",
     "AlreadyClaimed",
     "BadProof",
@@ -508,6 +510,44 @@ pub fn bridge_signers_agreed(endpoints: &[(String, &dyn BaseRpc)], chain_id: u64
     Ok(read.swap_remove(0).1)
 }
 
+/// N-13: the new bridge's minter, its `snapshotter()` (an immutable: the minter it created), by eth_call at block `b`.
+pub fn bridge_snapshotter_at(rpc: &dyn BaseRpc, bridge: &[u8; 20], b: u64) -> anyhow::Result<[u8; 20]> {
+    let v = rpc.rpc("eth_call", json!([{"to": hex0x(bridge), "data": hex0x(&crate::l1::selector("snapshotter()"))}, format!("0x{b:x}")]))?;
+    let w = hex::decode(v.as_str().unwrap_or_default().trim_start_matches("0x")).map_err(|e| anyhow::anyhow!("snapshotter() of the bridge {} at block {b}: {e}", hex0x(bridge)))?;
+    anyhow::ensure!(w.len() == 32 && w[..12] == [0u8; 12], "snapshotter() of the bridge {} at block {b} answered {}: not an address", hex0x(bridge), hex0x(&w));
+    Ok(w[12..].try_into().expect("20 bytes"))
+}
+
+/// N-13 (the lead's decision): [`bridge_snapshotter_at`] read on every endpoint as [`bridge_signers_agreed`] reads: one
+/// on another chain than `chain_id` stops the reading; one that does not answer is set aside; two at least must answer
+/// and all those that answer must agree, else the reading stops, the two endpoints named.
+pub fn bridge_snapshotter_agreed(endpoints: &[(String, &dyn BaseRpc)], chain_id: u64, bridge: &[u8; 20], b: u64) -> anyhow::Result<[u8; 20]> {
+    let mut readings = Vec::with_capacity(endpoints.len());
+    for (name, rpc) in endpoints {
+        let reading = match rpc.rpc("eth_chainId", json!([])).and_then(|v| crate::l1::hex_u64(&v)) {
+            Err(e) => Err(format!("{e:#}")),
+            Ok(c) => {
+                anyhow::ensure!(c == chain_id, "Base endpoint {name} is chain {c}, not the file's request chain {chain_id}");
+                bridge_snapshotter_at(*rpc, bridge, b).map_err(|e| format!("{e:#}"))
+            }
+        };
+        readings.push((name.clone(), reading));
+    }
+    let (mut read, _) =
+        crate::snapshot::read_through(readings, b).map_err(|r| anyhow::anyhow!("the bridge {}'s snapshotter() at block {b}: {}", hex0x(bridge), r.code()))?;
+    for (name, m) in &read[1..] {
+        anyhow::ensure!(
+            *m == read[0].1,
+            "the Base endpoints {} and {name} disagree on the bridge {}'s snapshotter() at block {b} ({} and {}, F-04): stopped",
+            read[0].0,
+            hex0x(bridge),
+            hex0x(&read[0].1),
+            hex0x(m)
+        );
+    }
+    Ok(read.swap_remove(0).1)
+}
+
 /// `depositRoot`'s call data: the snapshot `s` and the co-signatures `sigs` (65 bytes each, by signer ascending).
 pub fn deposit_root_call(s: &RootSnapshot, sigs: &[Vec<u8>]) -> Vec<u8> {
     use crate::checkpoint::w64;
@@ -698,6 +738,25 @@ fn bridge_signers_on(a: &Args, egress: crate::rpc::Egress, f: &SnapshotFile) -> 
     bridge_signers_agreed(&named, f.request.chain_id, &crate::fill::parse20(&f.request.bridge)?, f.request.base_block)
 }
 
+/// N-13: the file's minter is the new bridge's `snapshotter()` at the file's B, read on every `--base`
+/// ([`bridge_snapshotter_agreed`]); else deposit and claim stop before any simulation or send.
+fn minter_checked(a: &Args, egress: crate::rpc::Egress, f: &SnapshotFile) -> anyhow::Result<()> {
+    let urls = a.values("--base");
+    let bases: Vec<crate::l1::L1> = urls.iter().map(|u| crate::l1::L1::via(u, egress)).collect();
+    let named: Vec<(String, &dyn BaseRpc)> = urls.iter().zip(&bases).map(|(u, b)| (u.clone(), b as &dyn BaseRpc)).collect();
+    let snapshotter = bridge_snapshotter_agreed(&named, f.request.chain_id, &crate::fill::parse20(&f.request.bridge)?, f.request.base_block)?;
+    anyhow::ensure!(
+        snapshotter == f.minter,
+        "the file's minter {} is not the bridge {}'s snapshotter() {} at block {}: stopped, nothing simulated, nothing sent",
+        hex0x(&f.minter),
+        f.request.bridge,
+        hex0x(&snapshotter),
+        f.request.base_block
+    );
+    say(&format!("the bridge {}'s snapshotter() at block {}: {}, the file's minter", f.request.bridge, f.request.base_block, hex0x(&snapshotter)));
+    Ok(())
+}
+
 /// The sending key of `[signer]` (the robots' signer: its write-ahead in `--state-dir`).
 fn signer_of(a: &Args, chain_id: u64) -> anyhow::Result<crate::l1tx::L1Tx> {
     let cfg = read_config(&a.need("--config")?)?;
@@ -829,6 +888,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         ("deposit", Some(f)) => {
+            minter_checked(&a, egress, &f)?;
             // the signatures needed: the new bridge's QUORUM() at B, read as collect reads it
             let (_, quorum) = bridge_signers_on(&a, egress, &f)?;
             say(&format!("the bridge {} at block {}: QUORUM() {quorum}", f.request.bridge, f.request.base_block));
@@ -853,6 +913,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         }
         ("claim", Some(f)) => {
             f.snapshot()?;
+            minter_checked(&a, egress, &f)?;
             let base = base_of(&a, egress, f.request.chain_id)?;
             let batch = a.value("--batch").map(|b| b.parse::<usize>()).transpose().map_err(|_| anyhow::anyhow!("--batch: not a number"))?.unwrap_or(CLAIM_BATCH);
             let (batches, skipped) = claim_batches(&f, &base, batch)?;

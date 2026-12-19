@@ -71,6 +71,9 @@ struct Base {
     /// The new bridge's `signers()` and `QUORUM()` (read at B).
     bridge_signers: Vec<[u8; 20]>,
     quorum: u128,
+    /// N-13: the new bridge's `snapshotter()`, its minter; every eth_call's target and selector kept.
+    snapshotter: [u8; 20],
+    calls: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -91,6 +94,8 @@ fn base(n: usize) -> Base {
         revert: None,
         bridge_signers: listed(),
         quorum: 3,
+        snapshotter: MINTER,
+        calls: Mutex::new(Vec::new()),
         asked: Mutex::new(Vec::new()),
     }
 }
@@ -115,6 +120,7 @@ impl BaseRpc for Base {
                 let data = hex::decode(params[0]["data"].as_str().unwrap_or_default().trim_start_matches("0x"))?;
                 let sel: [u8; 4] = data[..4].try_into()?;
                 let is = |s: &str| sel == crate::l1::selector(s);
+                self.calls.lock().unwrap().push(format!("eth_call to {} 0x{}", hex0x(&to), hex::encode(sel)));
                 if to == MINTER && is("claimed(address)") {
                     let h: [u8; 20] = data[16..36].try_into()?;
                     return Ok(json!(word(u128::from(self.claimed.contains(&h)))));
@@ -128,6 +134,7 @@ impl BaseRpc for Base {
                 let v: u128 = match () {
                     _ if to == BRIDGE && is("signers()") => return Ok(json!(format!("0x{}", self.bridge_signers.iter().map(|a| topic(a)[2..].to_string()).collect::<String>()))),
                     _ if to == BRIDGE && is("QUORUM()") => self.quorum,
+                    _ if to == BRIDGE && is("snapshotter()") => return Ok(json!(topic(&self.snapshotter))),
                     _ if to == MINTER && is("oldToken()") => return Ok(json!(topic(&TOKEN))),
                     _ if to == MINTER && is("oldBridge()") => return Ok(json!(topic(&OLD_BRIDGE))),
                     _ if to == MINTER && is("snapshotBurnIndex()") => 0,
@@ -796,6 +803,17 @@ fn the_deposit_dry_run_says_the_revert_by_its_name() {
     assert_eq!(simulate(&ok, &MINTER, &deposit_root_call(&f.request.snapshot().unwrap(), &[])), Ok(()));
 }
 
+/// `RecordedThisPause()` (contracts 9650f8c, SnapshotMinter.sol:95) is said by its name in a dry run's revert;
+/// `cast sig "RecordedThisPause()"` (foundry 1.4.4, 19/12) = 0x17251b3a.
+#[test]
+fn a_recorded_this_pause_revert_is_said_by_its_name() {
+    assert_eq!(hex::encode(crate::l1::selector("RecordedThisPause()")), "17251b3a");
+    let f = file_of(3);
+    let e = Base { revert: Some("0x17251b3a"), ..base(3) };
+    let s = simulate(&e, &MINTER, &deposit_root_call(&f.request.snapshot().unwrap(), &[]));
+    assert!(matches!(&s, Err(why) if why.ends_with(": RecordedThisPause()")), "{s:?}");
+}
+
 /// `cast calldata "claimMany(address[],uint256[],bytes32[][])" "[0x11…11,0x22…22,0x33…33]" "[1,2,3]"
 /// "[[],[0xaa…aa],[0xbb…bb,0xcc…cc]]"` (foundry 1.4.4, 19/12): selector 0xbc4d5467, 676 bytes, `| cast keccak` =
 /// 0x38c5b9126a2147ddff153aabdf66506ffa6da54d9025d614b4516391eac84247.
@@ -873,4 +891,58 @@ fn deposit_and_claim_send_on_8453_without_mainnet_are_refused_before_any_signing
     }
     assert_eq!(connections, 0, "no request reached Base");
     assert!(!dir.path().join("state").exists(), "nothing written for a send");
+}
+
+// ---------------------------------------------------------------- N-13: the minter the file sends to
+
+/// `deposit` or `claim` (`cmd`, a dry run) of the signed file of three holders on the endpoints `bases` (served on
+/// loopback ports): its error, and whether any of them was asked an eth_call to the file's minter (a simulation, a
+/// `claimed` read).
+fn dry_run_on(cmd: &str, bases: Vec<Base>) -> (Option<String>, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snapshot.json");
+    std::fs::write(&file, serde_json::to_vec_pretty(&signed_file()).unwrap()).unwrap();
+    let served: Vec<(String, std::sync::Arc<Base>)> = bases.into_iter().map(served).collect();
+    let mut args: Vec<String> = [cmd, "--snapshot", &file.display().to_string()].iter().map(|a| a.to_string()).collect();
+    for (url, _) in &served {
+        args.extend(["--base".to_string(), url.clone()]);
+    }
+    let e = cli(&args).err().map(|e| format!("{e:#}"));
+    let to_minter = format!("eth_call to {}", hex0x(&MINTER));
+    let minter_asked = served.iter().any(|(_, b)| b.calls.lock().unwrap().iter().any(|a| a.starts_with(&to_minter)));
+    (e, minter_asked)
+}
+
+/// N-13 (the lead's decision): deposit and claim send to the file's minter only once the new bridge's `snapshotter()`,
+/// read on two Base endpoints that agree, is that minter: another one stops the command before any simulation or send,
+/// the dry run included, both named.
+#[test]
+fn deposit_and_claim_stop_when_the_files_minter_is_not_the_bridges_snapshotter() {
+    let other = [0x5e; 20];
+    for cmd in ["deposit", "claim"] {
+        let (e, minter_asked) = dry_run_on(cmd, vec![Base { snapshotter: other, ..base(3) }, Base { snapshotter: other, ..base(3) }]);
+        assert!(
+            e.as_deref().is_some_and(|e| e.contains("snapshotter()") && e.contains(&hex::encode(MINTER)) && e.contains(&hex::encode(other))),
+            "{cmd}: {e:?}"
+        );
+        assert!(!minter_asked, "{cmd}: the file's minter was asked before the check");
+        // the bridge's snapshotter() is the file's minter: the dry run goes on to the minter
+        let (e, minter_asked) = dry_run_on(cmd, vec![base(3), base(3)]);
+        assert!(e.is_none() && minter_asked, "{cmd}: {e:?}");
+    }
+}
+
+/// N-13: two Base endpoints that disagree on the bridge's `snapshotter()` stop deposit and claim (F-04), both named;
+/// one endpoint alone is not two that agree: stopped too (deposit already stopped there on QUORUM(), a lock; claim
+/// did not read Base twice).
+#[test]
+fn deposit_and_claim_stop_when_the_snapshotter_is_not_read_on_two_endpoints_that_agree() {
+    for cmd in ["deposit", "claim"] {
+        let (e, minter_asked) = dry_run_on(cmd, vec![base(3), Base { snapshotter: [0x5e; 20], ..base(3) }]);
+        assert!(e.as_deref().is_some_and(|e| e.contains("snapshotter()") && e.contains("disagree")), "{cmd}: {e:?}");
+        assert!(!minter_asked, "{cmd}: the file's minter was asked");
+        let (e, minter_asked) = dry_run_on(cmd, vec![base(3)]);
+        assert!(e.as_deref().is_some_and(|e| e.contains("two independent ones are needed")), "{cmd}, one endpoint: {e:?}");
+        assert!(!minter_asked, "{cmd}, one endpoint: the file's minter was asked");
+    }
 }
