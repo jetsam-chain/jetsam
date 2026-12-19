@@ -1131,3 +1131,20 @@ fn range_too_large_is_read_on_the_refusal_not_its_block_numbers() {
     assert!(!range_too_large(&e("eth_getLogs: rate limit exceeded, block range of 100")));
     assert!(!range_too_large(&e("eth_getLogs: connection refused")), "the context's 1413 is not a 413");
 }
+
+/// The lead's decision (19/12): with the body's excerpt in a non-200 error (rpc.rs), drpc's HTTP 400 "ranges over 100
+/// blocks" and base.org's 413 are read as a range too large (halved, not counted); a 429 "request limit reached"
+/// (mainnet.base.org over Tor) stays a failure.
+#[test]
+fn the_non_200_refusals_measured_over_tor_are_classified() {
+    let e = |m: &str| anyhow::anyhow!("{m}").context("eth_getLogs 72628608..=72638607: read again at the next pass, 5000 blocks a window now");
+    assert!(range_too_large(&e(
+        r#"HTTP error from https://base.drpc.org: http/1.1 400 bad request: {"message":"ranges over 100 blocks are not supported on free plan","code":35}"#
+    )));
+    assert!(range_too_large(&e(
+        r#"HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large: {"jsonrpc":"2.0","id":1,"error":{"code":-32614,"message":"eth_getLogs is limited to a 200 range"}}"#
+    )));
+    assert!(!range_too_large(&e(
+        r#"HTTP error from https://mainnet.base.org: http/1.1 429 too many requests: {"jsonrpc":"2.0","id":1,"error":{"code":-32011,"message":"request limit reached"}}"#
+    )));
+}

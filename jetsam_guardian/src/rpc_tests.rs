@@ -870,3 +870,42 @@ fn e2_an_answer_larger_than_the_cap_is_refused() {
         server.join().unwrap();
     }
 }
+
+/// A server on loopback that answers one request with `status` and `body` (Content-Length).
+fn answer_once(status: &'static str, body: Vec<u8>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = s.read(&mut buf).unwrap();
+        let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+        let _ = s.write_all(&body);
+    });
+    port
+}
+
+/// The lead's decision (19/12, the Base endpoints measured over Tor): an answer that is not HTTP 200 keeps a bounded,
+/// cleaned excerpt of its body in the error. It is what says why: drpc's 400 "ranges over 100 blocks", base.org's
+/// 413 -32614 "limited to a 200 range", a 429 "request limit reached". Never the whole body, never a control character.
+#[test]
+fn a_non_200_answer_keeps_a_bounded_clean_excerpt_of_its_body() {
+    let err = |status: &'static str, body: &[u8]| {
+        let port = answer_once(status, body.to_vec());
+        format!("{:#}", call(&format!("http://127.0.0.1:{port}"), "eth_getLogs", json!([]), Duration::from_secs(5)).unwrap_err())
+    };
+    let e = err("400 Bad Request", br#"{"message":"ranges over 100 blocks are not supported on free plan","code":35}"#);
+    assert!(e.contains("http/1.1 400") && e.contains("ranges over 100 blocks are not supported"), "{e}");
+    let e = err("413 Request Entity Too Large", br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32614,"message":"eth_getLogs is limited to a 200 range"}}"#);
+    assert!(e.contains("http/1.1 413") && e.contains("-32614") && e.contains("limited to a 200 range"), "{e}");
+    let e = err("429 Too Many Requests", br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32011,"message":"request limit reached"}}"#);
+    assert!(e.contains("http/1.1 429") && e.contains("request limit reached"), "{e}");
+    // a long body with control characters: at most ERROR_EXCERPT_BYTES of it, none of them a control character
+    let mut long = b"\x1b[31mred\x00\x07 ".to_vec();
+    long.extend(std::iter::repeat_n(b'x', 10_000));
+    let e = err("502 Bad Gateway", &long);
+    let excerpt = e.split("http/1.1 502 bad gateway").nth(1).unwrap_or_default();
+    assert!(excerpt.len() <= ERROR_EXCERPT_BYTES + 2, "{} bytes", excerpt.len());
+    assert!(!e.chars().any(|c| c.is_control()), "{e:?}");
+    assert!(e.contains("red"), "{e}");
+}

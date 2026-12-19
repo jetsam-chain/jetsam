@@ -637,6 +637,21 @@ pub fn post_json_bearer_via(egress: &Egress, url: &str, body: &[u8], timeout: Du
 
 /// POST `body` (JSON) to `url` by `egress`; the answer's JSON. E-2: within the call's deadline, and no more than
 /// [`MAX_ANSWER_BYTES`] read.
+/// The most bytes of a non-200 answer's body kept in its error (the lead, 19/12): enough for an endpoint's reason.
+pub const ERROR_EXCERPT_BYTES: usize = 300;
+
+/// `: <excerpt>` of a non-200 answer's `body`: its first [`ERROR_EXCERPT_BYTES`] bytes, every control character and run
+/// of white space made one space, trimmed; nothing for an empty one.
+fn error_excerpt(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&body[..body.len().min(ERROR_EXCERPT_BYTES)]);
+    let clean = text.split(|c: char| c.is_control() || c.is_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        String::new()
+    } else {
+        format!(": {clean}")
+    }
+}
+
 fn post_json(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer: Option<&str>) -> anyhow::Result<Value> {
     let deadline = call_deadline(timeout);
     let route = egress.route(url)?;
@@ -667,7 +682,17 @@ fn post_json(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer:
         raw.extend_from_slice(&buf[..n]);
         if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&raw[..i]).to_ascii_lowercase();
-            anyhow::ensure!(head.starts_with("http/1.1 200") || head.starts_with("http/1.0 200"), "HTTP error from {url}: {}", head.lines().next().unwrap_or(""));
+            if !(head.starts_with("http/1.1 200") || head.starts_with("http/1.0 200")) {
+                // the lead (19/12): the endpoint's reason, from the first ERROR_EXCERPT_BYTES of its body at most
+                let mut said = raw[i + 4..].to_vec();
+                while said.len() < ERROR_EXCERPT_BYTES {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => said.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                anyhow::bail!("HTTP error from {url}: {}{}", head.lines().next().unwrap_or(""), error_excerpt(&said));
+            }
             let chunked = head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked"));
             let length = head
                 .lines()
