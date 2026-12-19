@@ -1295,3 +1295,81 @@ fn a_state_whose_overlap_is_not_read_again_the_same_is_refused_and_every_block_r
     let (_, s) = kept_state(&state, "--base[0]");
     assert_eq!(s.state.transfers.iter().find(|t| t.block == 3_200).map(|t| t.value.as_str()), Some("5"), "the state kept is the one read again");
 }
+
+// ---------------------------------------------------------------- prescan (the lead, 20/12)
+
+/// `prescan` on two endpoints named --base[0] and --base[1] (no pause between tries): its result and what it said.
+fn prescan_said(e0: &Base, e1: &Base, w: &Wanted) -> (anyhow::Result<Vec<u64>>, Vec<String>) {
+    let named: Vec<(String, &(dyn BaseRpc + Sync))> = vec![("--base[0]".into(), e0), ("--base[1]".into(), e1)];
+    let said = Mutex::new(Vec::new());
+    let r = prescan(&named, w, std::time::Duration::ZERO, &|l: &str| said.lock().unwrap().push(l.to_string()));
+    (r, said.into_inner().unwrap())
+}
+
+/// The lead's decision (20/12): the bulk of the old wJTM's logs is read days before the pause, while the new minter
+/// and bridge are not deployed yet (every eth_call refused here). `prescan` reads only eth_chainId, the finalized
+/// block and eth_getLogs, bound to the contracts given (as build's state is: the minter names the same old wJTM and
+/// old bridge), and leaves each endpoint's state at its finalized block. Once the contracts are deployed, the build at
+/// B resumes it (the overlap and the tail: 21 eth_getLogs an endpoint) and writes the full build's file, byte for byte.
+#[test]
+fn a_prescan_before_the_minter_exists_leaves_the_state_build_resumes() {
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("scan");
+    let kept = Wanted { log_window: 100, scan_state: Some(state.clone()), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 3_900;
+        e.revert = Some("0x");
+    }
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![3_900, 3_900], "{said:?}");
+    for (name, e) in [("--base[0]", &e0), ("--base[1]", &e1)] {
+        let (_, s) = kept_state(&state, name);
+        assert_eq!((s.state.next, s.state.finalized), (3_901, 3_900), "{name}: {said:?}");
+        let methods: BTreeSet<String> = e.asked.lock().unwrap().iter().cloned().collect();
+        let read_only: BTreeSet<String> = ["eth_chainId", "eth_getBlockByNumber", "eth_getLogs"].map(String::from).into();
+        assert!(methods.is_subset(&read_only), "{name}: only reads of the chain, its finalized block and the logs: {methods:?}");
+        assert!(e.calls.lock().unwrap().is_empty(), "{name}: no eth_call");
+        e.ranges.lock().unwrap().clear();
+    }
+    for e in [&mut e0, &mut e1] {
+        e.finalized = FINAL;
+        e.revert = None;
+    }
+    let (resumed, said) = build_said(&e0, &e1, &kept);
+    let resumed = resumed.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    for e in [&e0, &e1] {
+        assert_eq!(logs_asked(e).len(), 21, "the overlap and the tail");
+    }
+    assert_eq!(serde_json::to_vec_pretty(&resumed).unwrap(), serde_json::to_vec_pretty(&full).unwrap(), "the full build's file, byte for byte");
+}
+
+/// The lead's decision (20/12): a prescan runs for days through Tor; an endpoint's failure is retried (the window a
+/// refusal of the range halves, as build), its state kept up to what was read; `--scan-state` is needed (a prescan
+/// that keeps nothing reads for nothing); an endpoint that never answers is given up after PRESCAN_TRIES failures in a
+/// row, said, while the other one is read to its finalized block.
+#[test]
+fn a_prescan_retries_halves_a_refused_range_and_needs_a_state_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 10_000, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    e0.max_logs_range = Some(200);
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 3_900;
+    }
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![3_900, 3_900]);
+    assert!(logs_asked(&e0).iter().filter(|(f, t)| t - f + 1 > 200).count() > 0, "refused above 200 blocks first");
+    assert_eq!(kept_state(dir.path().join("scan").as_path(), "--base[0]").1.state.next, 3_901);
+    let (r, _) = prescan_said(&e0, &e1, &Wanted { scan_state: None, ..kept.clone() });
+    assert!(format!("{:#}", r.unwrap_err()).contains("--scan-state"));
+    // an endpoint that never answers: given up after PRESCAN_TRIES failures in a row, the other one read through
+    let named: Vec<(String, &(dyn BaseRpc + Sync))> = vec![("--base[0]".into(), &e1), ("down".into(), &Down)];
+    let said = Mutex::new(Vec::new());
+    let r = prescan(&named, &kept, std::time::Duration::ZERO, &|l: &str| said.lock().unwrap().push(l.to_string()));
+    let said = said.into_inner().unwrap();
+    let e = format!("{:#}", r.unwrap_err());
+    assert!(e.contains("down") && e.contains(&format!("{PRESCAN_TRIES} failures in a row")), "{e}");
+    assert!(said.iter().any(|l| l.contains("--base[0]") && l.contains("3900")), "{said:?}");
+}

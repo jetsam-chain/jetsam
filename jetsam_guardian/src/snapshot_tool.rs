@@ -11,6 +11,10 @@
 //!   block and the endpoint's URL, sha256-sealed, finalized blocks only): the bulk of the logs is read days before the
 //!   pause, and the run after B reads again only the [`crate::snapshot::OVERLAP`] before the state's end (the same
 //!   logs, else the state is discarded and every block read again) and the tail; the checks at B are unchanged.
+//! * `prescan` (the lead, 20/12): build's scan alone, read up to each endpoint's finalized block into `--scan-state`,
+//!   with eth_chainId, the finalized block and eth_getLogs only (the new minter and bridge need not be deployed: the
+//!   state is bound to the contracts given, as the minter will name them), for the build at B to resume; an endpoint's
+//!   failure retried, given up after [`PRESCAN_TRIES`] in a row (its state kept). Run again, it reads the blocks since.
 //! * `collect`: the co-signers asked for that request until the new bridge's `QUORUM()` (3) of signatures of distinct
 //!   expected signers are held, each co-signer one of the bridge's `signers()` at B (read first on two Base endpoints
 //!   that agree; not: stopped before anyone is asked) (NOT_READY: asked again, with a bounded backoff, until the
@@ -263,6 +267,93 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
         Err(e) => return Ok(Err(format!("{e:#}"))),
     };
     Ok(Ok(Reading { rpc, scan, at: EndpointAtB { name: name.to_string(), finalized: fin, scan: scan_b, at } }))
+}
+
+/// A prescan endpoint given up after this many failures in a row (its state kept: a later run resumes it).
+pub const PRESCAN_TRIES: usize = 20;
+
+/// The pause before a prescan endpoint is asked again after a failure.
+pub const PRESCAN_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `prescan` (the lead, 20/12; see the module): each endpoint's scan of the old wJTM's logs read up to its finalized
+/// block into `--scan-state`, one thread an endpoint, before the new minter and bridge are deployed: only eth_chainId,
+/// the finalized block and eth_getLogs are asked, the state bound to the contracts given (`w.block` unused). The
+/// finalized block each endpoint was read to, or why not (an endpoint given up: its state kept, a later run resumes it).
+pub fn prescan(endpoints: &[(String, &(dyn BaseRpc + Sync))], w: &Wanted, pause: std::time::Duration, say: &(dyn Fn(&str) + Sync)) -> anyhow::Result<Vec<u64>> {
+    let dir = w.scan_state.as_deref().ok_or_else(|| anyhow::anyhow!("prescan needs --scan-state <dir>: a prescan that keeps nothing reads for nothing"))?;
+    crate::private_state_dir(dir, true).map_err(|e| anyhow::anyhow!("--scan-state: {e:#}"))?;
+    let read: Vec<anyhow::Result<u64>> = std::thread::scope(|s| {
+        let threads: Vec<_> = endpoints.iter().map(|(name, rpc)| s.spawn(move || prescan_endpoint(name, *rpc, w, dir, pause, say))).collect();
+        threads.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("its prescan thread panicked")))).collect()
+    });
+    let failed: Vec<String> = read.iter().filter_map(|r| r.as_ref().err().map(|e| format!("{e:#}"))).collect();
+    anyhow::ensure!(failed.is_empty(), "prescan: {}", failed.join("; "));
+    Ok(read.into_iter().filter_map(Result::ok).collect())
+}
+
+/// One endpoint of [`prescan`]: its chain checked, its finalized block read, its scan resumed from its state (or from
+/// the first block) and read to that block, kept after each batch of windows; a window the endpoint says is too large
+/// halved and asked again at once; another failure retried after `pause`, given up after [`PRESCAN_TRIES`] in a row.
+fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::Path, pause: std::time::Duration, say: &(dyn Fn(&str) + Sync)) -> anyhow::Result<u64> {
+    let tell = |l: &str| say(&format!("Base endpoint {name}: {l}"));
+    let failed = std::cell::Cell::new(0usize);
+    let failure = |e: anyhow::Error| -> anyhow::Result<()> {
+        failed.set(failed.get() + 1);
+        tell(&format!("failure {} in a row (of {PRESCAN_TRIES}): {e:#}", failed.get()));
+        anyhow::ensure!(failed.get() < PRESCAN_TRIES, "Base endpoint {name}: given up after {PRESCAN_TRIES} failures in a row, its state kept: {e:#}");
+        std::thread::sleep(pause);
+        Ok(())
+    };
+    let fin = loop {
+        match rpc.rpc("eth_chainId", json!([])).and_then(|v| crate::l1::hex_u64(&v)) {
+            Ok(c) => anyhow::ensure!(c == w.chain_id, "Base endpoint {name} is chain {c}, not {}", w.chain_id),
+            Err(e) => {
+                failure(e)?;
+                continue;
+            }
+        }
+        match crate::snapshot::finalized(rpc) {
+            Ok(f) => break f,
+            Err(e) => failure(e)?,
+        }
+    };
+    let watched = crate::snapshot::Watched { token: w.old_wjtm, old_bridge: w.old_bridge, minter: w.minter, bridge: w.bridge };
+    let mut file = StateFile::new(dir, ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() });
+    let mut first = file.start(w.log_window, Some(fin), &mut |l| tell(l));
+    first.finalized = Some(fin);
+    let scan = std::sync::Mutex::new(first);
+    let keep = |file: &mut StateFile| {
+        if let Err(e) = file.keep(&scan, &mut |l| tell(l)) {
+            tell(&format!("its scan state not written: {e:#}"));
+        }
+    };
+    loop {
+        let (next, window) = {
+            let s = scan.lock().unwrap_or_else(|p| p.into_inner());
+            (s.next, s.window)
+        };
+        if next > fin {
+            break;
+        }
+        match crate::snapshot::advance(&scan, rpc, fin, crate::snapshot::WINDOWS_PER_PASS) {
+            Ok(_) => {
+                failed.set(0);
+                keep(&mut file);
+                let s = scan.lock().unwrap_or_else(|p| p.into_inner());
+                tell(&format!("read up to block {} of {fin} ({} blocks a window, {} Transfer)", s.next - 1, s.window, s.transfers.len()));
+            }
+            Err(e) if range_too_large(&e) && window > crate::snapshot::LOGS_WINDOW_FLOOR => {
+                tell(&format!("a range too large: the window halved, not counted: {e:#}"));
+            }
+            Err(e) => {
+                keep(&mut file);
+                failure(e)?;
+            }
+        }
+    }
+    keep(&mut file);
+    tell(&format!("PRESCAN read up to its finalized block {fin}, its state kept"));
+    Ok(fin)
 }
 
 /// build's `--scan-state` of one endpoint written ([`StateFile::keep`]); not written: said, the scan goes on.
@@ -730,6 +821,11 @@ pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <ur
      [--scan-state <dir>, each endpoint's scan of the old wJTM's logs kept there (0700, a file 0600 an endpoint, finalized \
      blocks only): a later run reads again the 1000 blocks before it and the blocks after; the bulk can be read days \
      before the pause by a run with a --block already final (that run's file may be refused: its scan is kept all the same)]\n\
+     jg-snapshot prescan --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
+     --minter <0x…> --bridge <0x…> --from-block <n> --scan-state <dir> [--chain-id <id>] [--log-window <n>]: build's scan \
+     of the old wJTM's logs read up to each endpoint's finalized block into <dir> (eth_chainId, the finalized block and \
+     eth_getLogs only: the minter and the bridge need not be deployed yet), for the build at B to resume; never run while \
+     a build on the same <dir> runs\n\
      jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…, each on another host]\n\
      jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…, each on another host] [--send [--mainnet] \
      --config <jg-snapshot.toml> --state-dir <dir>]\n\
@@ -864,7 +960,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
     // the file and `--send` first: a send on Base mainnet without --mainnet is refused before anything else is read
     let file = match command {
         "collect" | "deposit" | "claim" => Some(read_file(&a.need("--snapshot")?)?),
-        "build" => None,
+        "build" | "prescan" => None,
         _ => anyhow::bail!("{USAGE}"),
     };
     let send = match &file {
@@ -898,6 +994,35 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("--base (checked as fast-run's): {e:#}"))?;
     }
     match (command, file) {
+        ("prescan", _) => {
+            let state = a.need("--scan-state")?;
+            let chain_id = match a.value("--chain-id") {
+                Some(c) => c.parse().map_err(|_| anyhow::anyhow!("--chain-id: not a number"))?,
+                None => jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.effective_at(u64::MAX).base_return.fast.base_chain_id,
+            };
+            let w = Wanted {
+                chain_id,
+                old_wjtm: a.address("--old-wjtm")?,
+                old_bridge: a.address("--old-bridge")?,
+                minter: a.address("--minter")?,
+                bridge: a.address("--bridge")?,
+                from_block: a.number("--from-block")?,
+                block: 0,
+                deadline: None,
+                code_batch: CODE_BATCH,
+                log_window: log_window(&a)?,
+                scan_state: Some(std::path::PathBuf::from(state)),
+            };
+            let urls = a.values("--base");
+            // F-04: the same endpoints as the build at B will read (the state is bound to each URL as given)
+            crate::fast_run::check_base_rpcs(&urls, &|u: &str| crate::l1::hex_u64(&crate::l1::L1::via(u, egress).rpc("eth_chainId", json!([]))?), chain_id)
+                .map_err(|e| anyhow::anyhow!("--base (checked as fast-run's): {e:#}"))?;
+            let bases: Vec<crate::l1::L1> = urls.iter().map(|u| crate::l1::L1::via(u, egress)).collect();
+            let named: Vec<(String, &(dyn BaseRpc + Sync))> = urls.iter().zip(&bases).map(|(u, b)| (u.clone(), b as &(dyn BaseRpc + Sync))).collect();
+            let read = prescan(&named, &w, PRESCAN_PAUSE, &|l: &str| say(l))?;
+            say(&format!("PRESCAN DONE: each endpoint read up to its finalized block ({read:?}); run it again to read the blocks since"));
+            Ok(())
+        }
         ("build", _) => {
             let out = a.need("--out")?;
             let chain_id = match a.value("--chain-id") {
