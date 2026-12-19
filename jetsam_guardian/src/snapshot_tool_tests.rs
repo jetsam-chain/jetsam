@@ -1,0 +1,582 @@
+use super::*;
+use crate::l1tx::HotKey;
+use crate::snapshot::{leaf, verify, BRIDGE_GENESIS_TOPIC, DEADLINE_MAX_SECS, GENESIS_SUPPLY_RECORDED_TOPIC, TRANSFER_TOPIC};
+use serde_json::Value;
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+// ---------------------------------------------------------------- a Base of the old wJTM (fixtures, test keys only)
+
+const TOKEN: [u8; 20] = [0x70; 20];
+const OLD_BRIDGE: [u8; 20] = [0x52; 20];
+const MINTER: [u8; 20] = [0x5d; 20];
+const BRIDGE: [u8; 20] = [0x2b; 20];
+const FROM: u64 = 1_000;
+const G0: u64 = 2_000;
+const RECORDED: u64 = 3_000;
+const B: u64 = 4_000;
+const FINAL: u64 = 5_000;
+const PAUSED_UNTIL: u64 = 1_800_172_800;
+const N_G: u64 = 7;
+const TIME_B: u64 = 1_800_000_000;
+const CHAIN: u64 = 8453;
+
+/// 0x1111…11, 0x2222…22, … (40 times the same digit), as the tree rule's vectors (§16.7).
+fn holder(d: u8) -> [u8; 20] {
+    [d * 0x11; 20]
+}
+
+/// §16.7's amounts, in the order of its holders.
+const AMOUNTS: [u128; 7] = [1_000_000_000, 2_632_393_019, 4_998_000_000, 7_000_000, 1, 123_456_789, 500_000_000];
+
+fn hex0x(a: &[u8]) -> String {
+    format!("0x{}", hex::encode(a))
+}
+
+fn word(x: u128) -> String {
+    format!("0x{x:064x}")
+}
+
+fn topic(a: &[u8; 20]) -> String {
+    format!("0x{}{}", "00".repeat(12), hex::encode(a))
+}
+
+fn transfer_log(block: u64, index: u64, from: [u8; 20], to: [u8; 20], value: u128) -> Value {
+    json!({"address": hex0x(&TOKEN), "topics": [TRANSFER_TOPIC, topic(&from), topic(&to)], "data": word(value),
+           "blockNumber": format!("0x{block:x}"), "logIndex": format!("0x{index:x}"), "removed": false})
+}
+
+fn record_log(block: u64, supply: u128, paused_until: u64) -> Value {
+    json!({"address": hex0x(&MINTER), "topics": [GENESIS_SUPPLY_RECORDED_TOPIC], "data": format!("{}{:064x}", word(supply), paused_until),
+           "blockNumber": format!("0x{block:x}"), "logIndex": "0x0", "removed": false})
+}
+
+fn genesis_log(block: u64) -> Value {
+    json!({"address": hex0x(&BRIDGE), "topics": [BRIDGE_GENESIS_TOPIC, format!("0x{}", "ab".repeat(32))], "data": format!("0x{}", "00".repeat(96)),
+           "blockNumber": format!("0x{block:x}"), "logIndex": "0x1", "removed": false})
+}
+
+/// One Base endpoint: its logs, its finalized block, the state at B, the code of some holders, the minter's
+/// `claimed`; every method asked kept.
+struct Base {
+    finalized: u64,
+    logs: Vec<(u64, Value)>,
+    total_supply: u128,
+    paused_until: u64,
+    code: BTreeMap<[u8; 20], &'static str>,
+    claimed: BTreeSet<[u8; 20]>,
+    /// eth_call answered with this revert (a custom error's selector), as an endpoint says it.
+    revert: Option<&'static str>,
+    asked: Mutex<Vec<String>>,
+}
+
+/// The first `n` holders of §16.7, each minted its amount before initGenesis; initGenesis at G0, the supply
+/// recorded at RECORDED during the pause in force at B.
+fn base(n: usize) -> Base {
+    let mut logs: Vec<(u64, Value)> = (1..=n).map(|d| (1_100 + d as u64, transfer_log(1_100 + d as u64, 0, [0; 20], holder(d as u8), AMOUNTS[d - 1]))).collect();
+    let supply: u128 = AMOUNTS[..n].iter().sum();
+    logs.push((G0, genesis_log(G0)));
+    logs.push((RECORDED, record_log(RECORDED, supply, PAUSED_UNTIL)));
+    Base {
+        finalized: FINAL,
+        logs,
+        total_supply: supply,
+        paused_until: PAUSED_UNTIL,
+        code: BTreeMap::new(),
+        claimed: BTreeSet::new(),
+        revert: None,
+        asked: Mutex::new(Vec::new()),
+    }
+}
+
+impl BaseRpc for Base {
+    fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.asked.lock().unwrap().push(method.to_string());
+        match method {
+            "eth_chainId" => Ok(json!(format!("0x{CHAIN:x}"))),
+            "eth_getBlockByNumber" => {
+                let tag = params[0].as_str().unwrap_or_default().to_string();
+                let n = if tag == "finalized" || tag == "latest" { self.finalized } else { crate::l1::hex_u64(&params[0])? };
+                Ok(json!({"number": format!("0x{n:x}"), "hash": format!("0x{:064x}", 0xbbu128 << 64 | n as u128), "timestamp": format!("0x{:x}", TIME_B + n - B.min(n))}))
+            }
+            "eth_getCode" => {
+                let a = crate::fill::parse20(params[0].as_str().unwrap_or_default())?;
+                assert_eq!(params[1], json!(format!("0x{B:x}")), "the code read at B");
+                Ok(json!(self.code.get(&a).copied().unwrap_or("0x")))
+            }
+            "eth_call" => {
+                let to = crate::fill::parse20(params[0]["to"].as_str().unwrap_or_default())?;
+                let data = hex::decode(params[0]["data"].as_str().unwrap_or_default().trim_start_matches("0x"))?;
+                let sel: [u8; 4] = data[..4].try_into()?;
+                let is = |s: &str| sel == crate::l1::selector(s);
+                if to == MINTER && is("claimed(address)") {
+                    let h: [u8; 20] = data[16..36].try_into()?;
+                    return Ok(json!(word(u128::from(self.claimed.contains(&h)))));
+                }
+                if let Some(r) = self.revert {
+                    anyhow::bail!("eth_call: execution reverted (data {r})");
+                }
+                let v: u128 = match () {
+                    _ if to == MINTER && is("oldToken()") => return Ok(json!(topic(&TOKEN))),
+                    _ if to == MINTER && is("oldBridge()") => return Ok(json!(topic(&OLD_BRIDGE))),
+                    _ if to == MINTER && is("snapshotBurnIndex()") => 0,
+                    _ if to == OLD_BRIDGE && is("paused()") => 1,
+                    _ if to == OLD_BRIDGE && is("pausedUntil()") => self.paused_until as u128,
+                    _ if to == OLD_BRIDGE && is("nextBurnIndex()") => N_G as u128,
+                    _ if to == TOKEN && is("totalSupply()") => self.total_supply,
+                    // depositRoot / claimMany simulated: they would pass
+                    _ if to == MINTER => return Ok(json!("0x")),
+                    _ => anyhow::bail!("eth_call not served: 0x{} {}", hex::encode(to), hex::encode(sel)),
+                };
+                Ok(json!(word(v)))
+            }
+            "eth_getLogs" => {
+                let from = crate::l1::hex_u64(&params[0]["fromBlock"])?;
+                let to = crate::l1::hex_u64(&params[0]["toBlock"])?;
+                Ok(Value::Array(self.logs.iter().filter(|(b, _)| (from..=to).contains(b)).map(|(_, l)| l.clone()).collect()))
+            }
+            other => anyhow::bail!("{other} not served"),
+        }
+    }
+}
+
+/// A Base endpoint that never answers.
+struct Down;
+
+impl BaseRpc for Down {
+    fn rpc(&self, method: &str, _: Value) -> anyhow::Result<Value> {
+        anyhow::bail!("{method}: connection refused")
+    }
+}
+
+fn wanted() -> Wanted {
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None }
+}
+
+fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
+    let named: Vec<(String, &dyn BaseRpc)> = endpoints.iter().enumerate().map(|(i, e)| (format!("--base[{i}]"), *e)).collect();
+    build(&named, &wanted(), &mut |_| {})
+}
+
+fn refusal(r: anyhow::Result<SnapshotFile>) -> String {
+    match r {
+        Ok(f) => panic!("built: root {}", hex::encode(f.request.root)),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+// ---------------------------------------------------------------- build
+
+/// §16.7: the file's root and proofs are the tree rule's vectors for the first 1, 2, 3, 5 and 7 holders (the same
+/// vectors as snapshot_tests.rs and the forge test test_p2_the_tree_rule_vectors_1_2_3_5_7): leaves by holder
+/// ascending, every proof verifies against the root, the request is what Base says at B.
+#[test]
+fn the_file_holds_the_tree_rules_vectors_of_1_2_3_5_7_holders() {
+    let vectors: [(usize, &str, &[usize]); 5] = [
+        (1, "aea1ef8f718b5a7158d5af18c0568238846d8b99e7a5557919f8e0e1ae153eec", &[0]),
+        (2, "f913cf0f6f9955eab74e6cd623dcec1c1b17713d96d3d5c81c356f8d034fd67b", &[1, 1]),
+        (3, "256cc26760d5b1bee0fabd6a1a1bd9ec7e4950a23568435858f55a9b17b4ff76", &[2, 2, 1]),
+        (5, "8c183b9863ca213e3bf43bd1b4dc74ecb14c36d68361fb5114c9a391fbe2b9e6", &[3, 3, 3, 3, 1]),
+        (7, "cf975793c0305dccb19c27ddfdc8c3cebbcc302435b4a4993fcaa32099070098", &[3, 3, 3, 3, 3, 3, 2]),
+    ];
+    for (n, root, lengths) in vectors {
+        let (e0, e1) = (base(n), base(n));
+        let built = build_on(&[&e0, &e1]);
+        assert!(built.is_ok(), "{n} holders: {built:?}");
+        let f = built.unwrap();
+        assert_eq!(hex::encode(f.request.root), root, "the root of {n} holders");
+        let total: u128 = AMOUNTS[..n].iter().sum();
+        let want = SnapshotRootRequest {
+            bridge: hex0x(&BRIDGE),
+            chain_id: CHAIN,
+            root: f.request.root,
+            base_block: B,
+            total: total.to_string(),
+            next_burn_index: N_G,
+            paused_until: PAUSED_UNTIL,
+            deadline: TIME_B + DEADLINE_MAX_SECS,
+        };
+        assert_eq!(f.request, want);
+        assert_eq!(f.digest, crate::snapshot::root_snapshot_digest(CHAIN, &BRIDGE, &want.snapshot().unwrap()));
+        assert_eq!((f.minter, f.old_wjtm, f.old_bridge, f.base_block_time), (MINTER, TOKEN, OLD_BRIDGE, TIME_B));
+        assert_eq!(f.leaves.len(), n);
+        let got: Vec<usize> = f.leaves.iter().map(|l| l.proof.len()).collect();
+        assert_eq!(got, lengths, "the proofs' lengths of {n} holders");
+        for (k, l) in f.leaves.iter().enumerate() {
+            assert_eq!(l.holder, holder(k as u8 + 1), "leaf {k}: by holder ascending");
+            assert_eq!(l.amount, AMOUNTS[k].to_string());
+            let proof: Vec<[u8; 32]> = l.proof.iter().map(|p| crate::parse32(p).unwrap()).collect();
+            assert!(verify(&proof, &f.request.root, &leaf(&l.holder, AMOUNTS[k])), "leaf {k} of {n}");
+            assert!(!l.contract);
+        }
+        assert!(f.contract_holders.is_empty() && f.signatures.is_empty());
+        assert_eq!(f.endpoints, vec!["--base[0]".to_string(), "--base[1]".to_string()]);
+        assert_eq!(f, file_of(n), "the whole file of {n} holders");
+    }
+}
+
+/// §11 (2): B at or below the finalized block of every endpoint read: one whose finalized block is below B, refused.
+#[test]
+fn b_above_the_finalized_block_of_an_endpoint_is_refused() {
+    let e0 = base(3);
+    let e1 = Base { finalized: B - 1, ..base(3) };
+    let why = refusal(build_on(&[&e0, &e1]));
+    assert!(why.contains("above the finalized block") && why.contains("--base[1]"), "{why}");
+    let e1 = Base { finalized: B, ..base(3) };
+    assert!(build_on(&[&e0, &e1]).is_ok(), "B = finalized");
+}
+
+/// F-04: two endpoints whose logs differ (one more Transfer before B): refused, nothing written.
+#[test]
+fn endpoints_that_disagree_are_refused() {
+    let e0 = base(3);
+    let mut e1 = base(3);
+    e1.logs.push((1_500, transfer_log(1_500, 0, holder(1), holder(2), 5)));
+    e1.logs.sort_by_key(|(b, _)| *b);
+    let why = refusal(build_on(&[&e0, &e1]));
+    assert!(why.contains("disagree") && why.contains("--base[0]") && why.contains("--base[1]"), "{why}");
+    // one endpoint alone is no second reading; one down of two neither
+    assert!(refusal(build_on(&[&e0])).contains("two independent"));
+    assert!(refusal(build_on(&[&e0, &Down])).contains("two independent"));
+    // one down of three: set aside, the two others read and agree
+    let e2 = base(3);
+    let f = build_on(&[&e0, &Down, &e2]).expect("two agree");
+    assert_eq!(f.endpoints, vec!["--base[0]".to_string(), "--base[2]".to_string()]);
+    assert!(f.set_aside.len() == 1 && f.set_aside[0].contains("--base[1]"), "{:?}", f.set_aside);
+}
+
+/// The lead's decision 2 (19/12): the last GenesisSupplyRecorded's pausedUntil must be the old bridge's at B
+/// (depositRoot reverts PauseChanged otherwise): a record made under an earlier pause, refused.
+#[test]
+fn a_record_whose_paused_until_is_not_the_one_at_b_is_refused() {
+    let earlier = || {
+        let mut e = base(3);
+        let supply: u128 = AMOUNTS[..3].iter().sum();
+        e.logs.retain(|(b, _)| *b != RECORDED);
+        e.logs.push((RECORDED, record_log(RECORDED, supply, PAUSED_UNTIL - 46 * 3600)));
+        e.logs.sort_by_key(|(b, _)| *b);
+        e
+    };
+    let (e0, e1) = (earlier(), earlier());
+    let why = refusal(build_on(&[&e0, &e1]));
+    assert!(why.contains("PauseChanged"), "{why}");
+}
+
+/// F-10.4: a holder that is a contract at B (its code not empty) is flagged in the file and said, never dropped: its
+/// leaf stays, and the root with it.
+#[test]
+fn a_contract_holder_is_flagged_and_kept() {
+    let mut e0 = base(3);
+    let mut e1 = base(3);
+    e0.code.insert(holder(2), "0x6080604052");
+    e1.code.insert(holder(2), "0x6080604052");
+    let named: Vec<(String, &dyn BaseRpc)> = vec![("--base[0]".into(), &e0), ("--base[1]".into(), &e1)];
+    let mut said = Vec::new();
+    let f = build(&named, &wanted(), &mut |l| said.push(l.to_string()));
+    assert!(f.is_ok(), "{f:?}");
+    let f = f.unwrap();
+    assert_eq!(hex::encode(f.request.root), "256cc26760d5b1bee0fabd6a1a1bd9ec7e4950a23568435858f55a9b17b4ff76", "the same root");
+    assert_eq!(f.leaves.len(), 3);
+    assert_eq!(f.leaves.iter().map(|l| l.contract).collect::<Vec<_>>(), vec![false, true, false]);
+    assert_eq!(f.contract_holders, vec![hex0x(&holder(2))]);
+    assert!(said.iter().any(|l| l.contains("F-10.4") && l.contains(&hex::encode(holder(2)))), "{said:?}");
+}
+
+// ---------------------------------------------------------------- collect
+
+fn keys() -> Vec<HotKey> {
+    [[0x11u8; 32], [0x22; 32], [0x33; 32]].iter().map(|k| HotKey::from_bytes(k).unwrap()).collect()
+}
+
+/// The file `build` writes for the first `n` holders of §16.7 on two endpoints that agree, made here by hand from
+/// the tree rule (so that collect, deposit and claim are tested apart from build).
+fn file_of(n: usize) -> SnapshotFile {
+    let balances: BTreeMap<[u8; 20], u128> = (1..=n).map(|d| (holder(d as u8), AMOUNTS[d - 1])).collect();
+    let leaves = crate::snapshot::leaves_of(&balances);
+    let root = crate::snapshot::root_of(&leaves).unwrap();
+    let request = SnapshotRootRequest {
+        bridge: hex0x(&BRIDGE),
+        chain_id: CHAIN,
+        root,
+        base_block: B,
+        total: AMOUNTS[..n].iter().sum::<u128>().to_string(),
+        next_burn_index: N_G,
+        paused_until: PAUSED_UNTIL,
+        deadline: TIME_B + DEADLINE_MAX_SECS,
+    };
+    SnapshotFile {
+        digest: crate::snapshot::root_snapshot_digest(CHAIN, &BRIDGE, &request.snapshot().unwrap()),
+        request,
+        minter: MINTER,
+        old_wjtm: TOKEN,
+        old_bridge: OLD_BRIDGE,
+        base_block_time: TIME_B,
+        endpoints: vec!["--base[0]".into(), "--base[1]".into()],
+        set_aside: Vec::new(),
+        leaves: balances
+            .iter()
+            .enumerate()
+            .map(|(k, (h, a))| Leaf {
+                holder: *h,
+                amount: a.to_string(),
+                proof: crate::snapshot::proof_of(&leaves, k).iter().map(|p| hex0x(p)).collect(),
+                contract: false,
+            })
+            .collect(),
+        contract_holders: Vec::new(),
+        signatures: Vec::new(),
+    }
+}
+
+fn signed_by(key: &HotKey, digest: &[u8; 32]) -> Response {
+    Response { signer: Some(hex0x(&key.address())), signature: Some(hex0x(&crate::cosign::sign(key, digest))), refusal: None }
+}
+
+fn refused(code: &str) -> Response {
+    Response { signer: None, signature: None, refusal: Some(code.into()) }
+}
+
+/// What a collection did: the asks of each co-signer, the waits, its result.
+struct Collected {
+    asked: Vec<usize>,
+    waits: usize,
+    result: anyhow::Result<()>,
+}
+
+fn collect_with(f: &mut SnapshotFile, answer: &mut dyn FnMut(usize, usize) -> anyhow::Result<Response>) -> Collected {
+    let names: Vec<String> = (0..3).map(|i| format!("c{i}")).collect();
+    let signers: Vec<[u8; 20]> = keys().iter().map(|k| k.address()).collect();
+    let clock = Cell::new(TIME_B + 600);
+    let mut asked = vec![0usize; 3];
+    let mut waits = 0;
+    let result = collect(
+        f,
+        &names,
+        &signers,
+        &mut |i| {
+            asked[i] += 1;
+            answer(i, asked[i])
+        },
+        &mut |d| {
+            waits += 1;
+            clock.set(clock.get() + d.as_secs());
+        },
+        &|| clock.get(),
+        &mut |_| {},
+    );
+    Collected { asked, waits, result }
+}
+
+/// Collect: two co-signers sign at once, the third is NOT_READY then signs at the next round: done, the three
+/// signatures written, by signer ascending, each its signer's over the file's digest.
+#[test]
+fn collect_two_signatures_and_one_not_ready_then_signed() {
+    let mut f = file_of(3);
+    let digest = f.digest;
+    let k = keys();
+    let c = collect_with(&mut f, &mut |i, n| match (i, n) {
+        (1, 1) => Ok(refused("NOT_READY before R: this node's tip 73000 is below the switch height 73920")),
+        _ => Ok(signed_by(&k[i], &digest)),
+    });
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(c.asked, vec![1, 2, 1]);
+    assert_eq!(c.waits, 1);
+    let mut want: Vec<[u8; 20]> = k.iter().map(|k| k.address()).collect();
+    want.sort();
+    assert_eq!(f.signatures.iter().map(|s| s.signer).collect::<Vec<_>>(), want, "by signer ascending (the contract's rule)");
+    for s in &f.signatures {
+        let sig: [u8; 65] = hex::decode(s.signature.trim_start_matches("0x")).unwrap().try_into().unwrap();
+        assert_eq!(crate::cosign::signer_of(&digest, &sig).unwrap(), s.signer);
+    }
+    // the file then gives depositRoot's call data
+    let data = deposit_calldata(&f).expect("three signatures");
+    assert_eq!(data[..4], crate::l1::selector(DEPOSIT_ROOT_SIGNATURE));
+}
+
+/// Collect: a co-signer NOT_READY round after round is asked again after 15 s, then twice as long each round, 300 s at
+/// most, never later than 600 s before the deadline: then the collection fails, its refusal said, nothing written.
+#[test]
+fn collect_asks_again_with_a_bounded_backoff_until_near_the_deadline() {
+    let mut f = file_of(3);
+    let digest = f.digest;
+    let k = keys();
+    let names: Vec<String> = (0..3).map(|i| format!("c{i}")).collect();
+    let signers: Vec<[u8; 20]> = k.iter().map(|k| k.address()).collect();
+    let clock = Cell::new(TIME_B + 600);
+    let mut asked = vec![0usize; 3];
+    let mut waits = Vec::new();
+    let result = collect(
+        &mut f,
+        &names,
+        &signers,
+        &mut |i| {
+            asked[i] += 1;
+            Ok(if i == 1 { refused("NOT_READY Base endpoint base_rpcs[0]: the scan read up to block 3990") } else { signed_by(&k[i], &digest) })
+        },
+        &mut |d| {
+            waits.push(d.as_secs());
+            clock.set(clock.get() + d.as_secs());
+        },
+        &|| clock.get(),
+        &mut |_| {},
+    );
+    let e = match result {
+        Ok(()) => panic!("collected"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(e.contains("deadline") && e.contains("c1 refused: NOT_READY"), "{e}");
+    assert_eq!(waits[..6], [15, 30, 60, 120, 240, 300]);
+    assert!(waits.iter().all(|w| *w <= COLLECT_BACKOFF_MAX_SECS));
+    let stop_at = f.request.deadline - COLLECT_DEADLINE_MARGIN_SECS;
+    assert!(clock.get() <= stop_at && clock.get() + COLLECT_BACKOFF_MAX_SECS > stop_at, "asked again up to near the deadline");
+    assert_eq!(asked, vec![1, waits.len() + 1, 1]);
+    assert!(f.signatures.is_empty());
+}
+
+/// Collect: a signature that recovers to another key than the co-signer's: refused, never written; short of three
+/// valid ones, the collection fails (and says why).
+#[test]
+fn a_signature_of_an_unexpected_key_is_refused() {
+    let mut f = file_of(3);
+    let digest = f.digest;
+    let k = keys();
+    let other = HotKey::from_bytes(&[0x44; 32]).unwrap();
+    let c = collect_with(&mut f, &mut |i, _| Ok(if i == 1 { signed_by(&other, &digest) } else { signed_by(&k[i], &digest) }));
+    let e = match c.result {
+        Ok(()) => panic!("collected: {:?}", f.signatures),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(e.contains("not its signer") && e.contains(&hex::encode(other.address())), "{e}");
+    assert!(f.signatures.is_empty(), "nothing written short of the quorum");
+    // a signature over another digest is refused alike
+    let mut g = file_of(3);
+    let c = collect_with(&mut g, &mut |i, _| Ok(if i == 1 { signed_by(&k[1], &[0x99; 32]) } else { signed_by(&k[i], &digest) }));
+    assert!(c.result.is_err() && g.signatures.is_empty());
+}
+
+/// Collect: a MISMATCH (the request is not what that co-signer's Base says at B) stops the collection at once: the
+/// field said, no other co-signer asked after it, no wait, nothing written.
+#[test]
+fn a_mismatch_stops_the_collection() {
+    let mut f = file_of(3);
+    let digest = f.digest;
+    let k = keys();
+    let c = collect_with(&mut f, &mut |i, _| Ok(if i == 1 { refused("MISMATCH root: not the tree of the holders at baseBlock") } else { signed_by(&k[i], &digest) }));
+    let e = match c.result {
+        Ok(()) => panic!("collected"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(e.contains("MISMATCH root: not the tree of the holders at baseBlock") && e.contains("c1"), "{e}");
+    assert_eq!(c.asked, vec![1, 1, 0], "no co-signer asked after the MISMATCH");
+    assert_eq!(c.waits, 0);
+    assert!(f.signatures.is_empty());
+}
+
+// ---------------------------------------------------------------- deposit and claim
+
+/// `cast sig "depositRoot(bytes32,uint64,uint256,uint64,uint48,uint64,bytes[])"` (foundry 1.4.4, 19/12) = 0x9debc1b6,
+/// the exact signature of SnapshotMinter.sol:124 (contracts 20c1759); `cast calldata` of root 0x11…11, B 4000, total
+/// 2500, N_G 7, pausedUntil 1800172800, deadline 1800003600 and the signatures 0xaa…aa, 0xbb…bb, 0xcc…cc (65 bytes
+/// each): 740 bytes, `| cast keccak` = 0x267293644c76114a3c3457425f6b6bd168ea5e854cd1ecbbcb876f6f9a2ee896.
+#[test]
+fn deposit_root_call_data_is_casts() {
+    assert_eq!(hex::encode(crate::l1::selector(DEPOSIT_ROOT_SIGNATURE)), "9debc1b6");
+    let s = RootSnapshot { root: [0x11; 32], base_block: 4_000, total: 2_500, next_burn_index: 7, paused_until: 1_800_172_800, deadline: 1_800_003_600 };
+    let data = deposit_root_call(&s, &[vec![0xaa; 65], vec![0xbb; 65], vec![0xcc; 65]]);
+    assert_eq!(data.len(), 740);
+    assert_eq!(hex::encode(crate::keccak256(&data)), "267293644c76114a3c3457425f6b6bd168ea5e854cd1ecbbcb876f6f9a2ee896");
+    // a file short of three signatures gives no call data
+    assert!(deposit_calldata(&file_of(3)).is_err());
+}
+
+/// The dry run of depositRoot: its call data (the selector of cast above) simulated by eth_call on Base; a revert is
+/// said by its error's name.
+#[test]
+fn the_deposit_dry_run_says_the_revert_by_its_name() {
+    let f = file_of(3);
+    let e = Base { revert: Some("0xe1966bdb"), ..base(3) };
+    let s = simulate(&e, &MINTER, &deposit_root_call(&f.request.snapshot().unwrap(), &[]));
+    assert!(matches!(&s, Err(why) if why.contains("SnapshotExpired()")), "{s:?}");
+    let ok = base(3);
+    assert_eq!(simulate(&ok, &MINTER, &deposit_root_call(&f.request.snapshot().unwrap(), &[])), Ok(()));
+}
+
+/// `cast calldata "claimMany(address[],uint256[],bytes32[][])" "[0x11…11,0x22…22,0x33…33]" "[1,2,3]"
+/// "[[],[0xaa…aa],[0xbb…bb,0xcc…cc]]"` (foundry 1.4.4, 19/12): selector 0xbc4d5467, 676 bytes, `| cast keccak` =
+/// 0x38c5b9126a2147ddff153aabdf66506ffa6da54d9025d614b4516391eac84247.
+#[test]
+fn claim_many_call_data_is_casts() {
+    assert_eq!(hex::encode(crate::l1::selector(CLAIM_MANY_SIGNATURE)), "bc4d5467");
+    let data = claim_many_call(&[(holder(1), 1, vec![]), (holder(2), 2, vec![[0xaa; 32]]), (holder(3), 3, vec![[0xbb; 32], [0xcc; 32]])]);
+    assert_eq!(data.len(), 676);
+    assert_eq!(hex::encode(crate::keccak256(&data)), "38c5b9126a2147ddff153aabdf66506ffa6da54d9025d614b4516391eac84247");
+}
+
+/// claim: a holder already claimed (`claimed(holder)` true) is skipped; the others go in batches of the size asked.
+#[test]
+fn claim_skips_the_holders_already_claimed() {
+    let f = file_of(3);
+    let mut e = base(3);
+    e.claimed.insert(holder(2));
+    let (batches, skipped) = claim_batches(&f, &e, 1).expect("read");
+    assert_eq!(skipped, vec![holder(2)]);
+    assert_eq!(batches.iter().map(|b| b.holders.clone()).collect::<Vec<_>>(), vec![vec![holder(1)], vec![holder(3)]]);
+    let proof_of = |k: usize| f.leaves[k].proof.iter().map(|p| crate::parse32(p).unwrap()).collect::<Vec<_>>();
+    assert_eq!(batches[1].data, claim_many_call(&[(holder(3), AMOUNTS[2], proof_of(2))]));
+    let (batches, _) = claim_batches(&f, &e, 20).expect("read");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].data, claim_many_call(&[(holder(1), AMOUNTS[0], proof_of(0)), (holder(3), AMOUNTS[2], proof_of(2))]));
+    // everyone claimed: nothing to send
+    e.claimed.extend([holder(1), holder(3)]);
+    let (batches, skipped) = claim_batches(&f, &e, 20).expect("read");
+    assert!(batches.is_empty() && skipped.len() == 3);
+}
+
+/// The runbook ties a send on Base mainnet to the user's GO: `--send` on chain 8453 needs `--mainnet` too; elsewhere
+/// `--send` sends; without `--send`, a dry run.
+#[test]
+fn send_on_base_mainnet_needs_mainnet_too() {
+    let refused = may_send(8453, true, false);
+    assert!(matches!(&refused, Err(e) if e.to_string().contains("--mainnet")), "{refused:?}");
+    assert!(matches!(may_send(8453, true, true), Ok(true)));
+    assert!(matches!(may_send(84532, true, false), Ok(true)));
+    assert!(matches!(may_send(8453, false, false), Ok(false)));
+}
+
+/// `deposit --send` and `claim --send` on a file of chain 8453 without `--mainnet`: refused before any key is read
+/// (the key file named does not exist) and before any request to Base (the endpoint counts them: none).
+#[test]
+fn deposit_and_claim_send_on_8453_without_mainnet_are_refused_before_any_signing() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = file_of(3);
+    f.signatures = keys().iter().map(|k| CoSignature { signer: k.address(), signature: hex0x(&crate::cosign::sign(k, &f.digest)) }).collect();
+    f.signatures.sort_by_key(|s| s.signer);
+    let file = dir.path().join("snapshot.json");
+    std::fs::write(&file, serde_json::to_vec_pretty(&f).unwrap()).unwrap();
+    let config = dir.path().join("snapshot.toml");
+    std::fs::write(&config, format!("[signer]\nkey_file = \"{}\"\npriority_fee_wei = 1000000\n", dir.path().join("missing.key").display())).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    for cmd in ["deposit", "claim"] {
+        let args: Vec<String> = [cmd, "--snapshot", &file.display().to_string(), "--base", &url, "--send", "--config", &config.display().to_string(), "--state-dir", &dir.path().join("state").display().to_string()]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let e = match cli(&args) {
+            Ok(()) => panic!("{cmd} --send ran on chain 8453 without --mainnet"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(e.contains("--mainnet") && !e.contains("missing.key"), "{cmd}: {e}");
+    }
+    let mut connections = 0;
+    while let Ok((mut s, _)) = listener.accept() {
+        let mut buf = [0u8; 16];
+        let _ = s.read(&mut buf);
+        connections += 1;
+    }
+    assert_eq!(connections, 0, "no request reached Base");
+    assert!(!dir.path().join("state").exists(), "nothing written for a send");
+}

@@ -484,11 +484,60 @@ pub fn call_via_bearer(
         // "execution reverted" (jg-basezk tells a race from a refused proof by it)
         if let Some(data) = e.get("data").and_then(Value::as_str).filter(|d| d.starts_with("0x")) {
             let data: String = data.chars().take(522).collect();
-            anyhow::bail!("{method}: {message} (data {data})");
+            return Err(RpcErrorAnswer(format!("{method}: {message} (data {data})")).into());
         }
-        anyhow::bail!("{method}: {message}");
+        return Err(RpcErrorAnswer(format!("{method}: {message}")).into());
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// F-04: a JSON-RPC answer that holds an `error` (a revert, a block the endpoint does not serve): the endpoint's
+/// ANSWER, said as before ([`call_via_bearer`]); [`answered`] tells it from a failure to reach the endpoint.
+#[derive(Debug)]
+pub struct RpcErrorAnswer(pub String);
+
+impl std::fmt::Display for RpcErrorAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcErrorAnswer {}
+
+/// F-04: the endpoint answered (a JSON-RPC error: another endpoint would say the same), as opposed to an endpoint that
+/// cannot be reached, times out, answers an HTTP error (429: over its quota) or no JSON.
+pub fn answered(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RpcErrorAnswer>().is_some()
+}
+
+/// F-04 (the user's GO, 18/12): one call asked of several endpoints of one source (`names`, several `--l1` or
+/// `--beacon`) in turn: `ask(i)` of the one that answered last (`at`) first; an error that is an answer (`is_answer`)
+/// is returned as it is, any other passes on to the next endpoint. The endpoint that answered is the one asked first
+/// from then on. Every one failed: an error that says each one's failure.
+pub fn in_turn<T>(
+    names: &[&str],
+    at: &std::sync::atomic::AtomicUsize,
+    is_answer: impl Fn(&anyhow::Error) -> bool,
+    mut ask: impl FnMut(usize) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use std::sync::atomic::Ordering;
+    let n = names.len();
+    let first = at.load(Ordering::SeqCst) % n.max(1);
+    let mut failed = Vec::with_capacity(n);
+    for k in 0..n {
+        let i = (first + k) % n;
+        match ask(i) {
+            Err(e) if !is_answer(&e) => {
+                let why = format!("{e:#}");
+                failed.push(if why.contains(names[i]) { why } else { format!("{}: {why}", names[i]) });
+            }
+            answer => {
+                at.store(i, Ordering::SeqCst);
+                return answer;
+            }
+        }
+    }
+    anyhow::bail!("none of the {n} endpoints answered: {}", failed.join("; "))
 }
 
 /// Several JSON-RPC calls to `url` by `egress` in ONE request (a JSON-RPC

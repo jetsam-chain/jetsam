@@ -60,6 +60,7 @@ pub mod seal;
 pub mod signer;
 pub mod slow_release;
 pub mod snapshot;
+pub mod snapshot_tool;
 #[doc(hidden)]
 pub mod testkit;
 pub mod threshold;

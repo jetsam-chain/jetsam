@@ -566,3 +566,143 @@ fn fr9_the_gloas_epoch_is_sepolias_only_on_sepolia_and_a_gloas_object_without_on
     let want = if built == L1_SEPOLIA { SEPOLIA_GLOAS_FORK_EPOCH } else { GLOAS_EPOCH_UNKNOWN };
     assert_eq!(gloas_epoch_of(None, &built).unwrap(), want);
 }
+
+// ---------------------------------------------------------------------------
+// F-04 (the user's GO, 18/12): several --l1 and several --beacon, asked in turn
+// ---------------------------------------------------------------------------
+
+/// A local server: its URL and the first line of every request it was asked.
+type Served = (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+/// A local HTTP server on 127.0.0.1: every request's first line kept, each answered whole by `answer(first line,
+/// body)` (status line, head and body).
+fn http_server(answer: impl Fn(&str, &[u8]) -> String + Send + Sync + 'static) -> Served {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let (line, body) = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break (String::new(), Vec::new());
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let head = String::from_utf8_lossy(&raw[..i]).to_string();
+                let len: usize = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                    .unwrap_or(0);
+                if raw.len() >= i + 4 + len {
+                    break (head.lines().next().unwrap_or_default().to_string(), raw[i + 4..i + 4 + len].to_vec());
+                }
+            };
+            kept.lock().unwrap().push(line.clone());
+            let _ = s.write_all(answer(&line, &body).as_bytes());
+        }
+    });
+    (url, seen)
+}
+
+fn http_200(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+/// An endpoint over its quota: every request answered HTTP 429.
+fn busy() -> Served {
+    http_server(|_, _| "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string())
+}
+
+/// The L1 RPC of the finality fixture (its finalized block two above the header the update names) and the beacon
+/// node that serves the update.
+fn l1_and_beacon() -> (Served, Served) {
+    let header = fixture("sepolia_el_block_12106382.json")["result"].clone();
+    let number = crate::l1::hex_u64(&header["number"]).unwrap();
+    let mut above = header.clone();
+    above["number"] = json!(format!("0x{:x}", number + 2));
+    above["hash"] = json!(format!("0x{}", "ab".repeat(32)));
+    let mut above2 = header.clone();
+    above2["number"] = json!(format!("0x{:x}", number + 1));
+    above2["hash"] = json!(format!("0x{}", "cd".repeat(32)));
+    let blocks = [above, above2, header];
+    let l1 = http_server(move |_, body| {
+        let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let tag = req["params"][0].as_str().unwrap_or_default().to_string();
+        let top = crate::l1::hex_u64(&blocks[0]["number"]).unwrap();
+        let n = if tag == "finalized" { top } else { u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap_or(0) };
+        let block = blocks.iter().find(|b| crate::l1::hex_u64(&b["number"]).unwrap() == n).cloned().unwrap_or(Value::Null);
+        http_200(&json!({"jsonrpc": "2.0", "id": 1, "result": block}).to_string())
+    });
+    let update = fixture("sepolia_finality_update.lodestar.json").to_string();
+    let beacon = http_server(move |line, _| {
+        assert!(line.starts_with("GET /eth/v1/beacon/light_client/finality_update"), "{line}");
+        http_200(&update)
+    });
+    (l1, beacon)
+}
+
+/// F-04 (a): step 1 of a pass of fast-run (and of fast-release): the finality update from the beacon nodes, its
+/// block from the L1 RPCs, that block checked on the L1 RPC (M-7). The first --l1 and the first --beacon answer HTTP
+/// 429: each next one is asked, the step succeeds, and the endpoint that answered is the one asked from then on.
+#[test]
+fn f04_the_first_l1_and_beacon_answer_429_the_second_ones_serve_the_pass() {
+    let (busy_l1, busy_l1_seen) = busy();
+    let (busy_beacon, busy_beacon_seen) = busy();
+    let ((l1_url, l1_seen), (beacon_url, beacon_seen)) = l1_and_beacon();
+    let egress = crate::rpc::Egress::Clearnet;
+    let l1 = crate::l1::L1::via_any(&[busy_l1.clone(), l1_url], egress).expect("two --l1");
+    let beacon = HttpBeacons::new(vec![busy_beacon.clone(), beacon_url], egress).expect("two --beacon");
+    let payload = fetch_finality(&beacon, &l1, SEPOLIA_GLOAS_FORK_EPOCH);
+    assert!(payload.is_ok(), "the pass with the second --l1 and --beacon: {payload:?}");
+    let fu = LightClientFinalityUpdate::decode_payload(&payload.unwrap()).expect("decodes");
+    let block = finalized_execution(&fu).expect("names");
+    assert_eq!(block.block_number, 12_106_382);
+    let checked = crate::fast_run::check_l1_block(&l1, block.block_number, &block.state_root);
+    assert!(checked.is_ok(), "{checked:?}");
+    assert!(!busy_l1_seen.lock().unwrap().is_empty() && !busy_beacon_seen.lock().unwrap().is_empty(), "the first ones were asked first");
+    assert!(!l1_seen.lock().unwrap().is_empty() && !beacon_seen.lock().unwrap().is_empty(), "the second ones served the pass");
+    // the next pass: straight to the endpoints that answered
+    let (b_l1, b_beacon) = (busy_l1_seen.lock().unwrap().len(), busy_beacon_seen.lock().unwrap().len());
+    assert!(fetch_finality(&beacon, &l1, SEPOLIA_GLOAS_FORK_EPOCH).is_ok());
+    assert_eq!((busy_l1_seen.lock().unwrap().len(), busy_beacon_seen.lock().unwrap().len()), (b_l1, b_beacon), "the 429 ones not asked again");
+}
+
+/// F-04 (b): every --l1 (or every --beacon) fails: each one is asked, and the step fails as it did with one (an error,
+/// the pass's alert path), every endpoint's failure said.
+#[test]
+fn f04_all_l1_or_all_beacons_failing_fail_the_step_as_before() {
+    let (busy_1, seen_1) = busy();
+    let (busy_2, seen_2) = busy();
+    let ((l1_url, _), (beacon_url, _)) = l1_and_beacon();
+    let egress = crate::rpc::Egress::Clearnet;
+    // every beacon node over its quota
+    let beacon = HttpBeacons::new(vec![busy_1.clone(), busy_2.clone()], egress).unwrap();
+    let l1 = crate::l1::L1::via_any(std::slice::from_ref(&l1_url), egress).unwrap();
+    let e = format!("{:#}", fetch_finality(&beacon, &l1, SEPOLIA_GLOAS_FORK_EPOCH).unwrap_err());
+    assert!(e.contains("429") && e.contains(&busy_1) && e.contains(&busy_2), "{e}");
+    assert_eq!((seen_1.lock().unwrap().len(), seen_2.lock().unwrap().len()), (1, 1), "each beacon asked once");
+    // every L1 RPC over its quota
+    let beacon = HttpBeacons::new(vec![beacon_url], egress).unwrap();
+    let l1 = crate::l1::L1::via_any(&[busy_1.clone(), busy_2.clone()], egress).unwrap();
+    let e = format!("{:#}", fetch_finality(&beacon, &l1, SEPOLIA_GLOAS_FORK_EPOCH).unwrap_err());
+    assert!(e.contains("429") && e.contains(&busy_1) && e.contains(&busy_2), "{e}");
+    assert_eq!((seen_1.lock().unwrap().len(), seen_2.lock().unwrap().len()), (2, 2), "each L1 RPC asked once");
+    // one --l1, one --beacon: as before (the endpoint's own error, nothing added)
+    let one = crate::l1::L1::via_any(std::slice::from_ref(&busy_1), egress).unwrap();
+    let alone = crate::l1::L1::via(&busy_1, egress);
+    assert_eq!(
+        format!("{:#}", one.rpc("eth_chainId", json!([])).unwrap_err()),
+        format!("{:#}", alone.rpc("eth_chainId", json!([])).unwrap_err())
+    );
+    let one = HttpBeacons::new(vec![busy_1.clone()], egress).unwrap();
+    let alone = HttpBeacon { url: busy_1.clone(), egress };
+    assert_eq!(format!("{:#}", one.get("/x").unwrap_err()), format!("{:#}", alone.get("/x").unwrap_err()));
+    assert!(crate::l1::L1::via_any(&[], egress).is_none() && HttpBeacons::new(vec![], egress).is_none(), "none given: the usage");
+}

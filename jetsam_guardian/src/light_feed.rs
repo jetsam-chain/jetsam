@@ -408,6 +408,35 @@ impl Beacon for HttpBeacon {
     }
 }
 
+/// F-04 (the user's GO, 18/12): the beacon nodes of several `--beacon`, asked in turn ([`crate::rpc::in_turn`]): the
+/// one that answered last first; on an error (HTTP 429, a timeout, no JSON) the next one. One: [`HttpBeacon`] as before.
+pub struct HttpBeacons {
+    beacons: Vec<HttpBeacon>,
+    at: std::sync::atomic::AtomicUsize,
+}
+
+impl HttpBeacons {
+    /// None given: `None`.
+    pub fn new(urls: Vec<String>, egress: crate::rpc::Egress) -> Option<Self> {
+        let beacons: Vec<HttpBeacon> = urls.into_iter().map(|url| HttpBeacon { url, egress }).collect();
+        (!beacons.is_empty()).then(|| HttpBeacons { beacons, at: 0.into() })
+    }
+}
+
+impl Beacon for HttpBeacons {
+    fn get(&self, path: &str) -> anyhow::Result<Value> {
+        if let [one] = self.beacons.as_slice() {
+            return one.get(path);
+        }
+        let names: Vec<&str> = self.beacons.iter().map(|b| b.url.as_str()).collect();
+        crate::rpc::in_turn(&names, &self.at, |_| false, |i| self.beacons[i].get(path))
+    }
+    fn name(&self) -> String {
+        let i = self.at.load(std::sync::atomic::Ordering::SeqCst);
+        self.beacons.get(i).unwrap_or(&self.beacons[0]).name()
+    }
+}
+
 /// The period of the beacon chain's head as `beacon` serves it.
 pub fn head_period(beacon: &dyn Beacon) -> anyhow::Result<u64> {
     let v = beacon.get("/eth/v1/beacon/headers/head")?;

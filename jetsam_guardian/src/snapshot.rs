@@ -365,9 +365,10 @@ impl LogScan {
         self.next = to + 1;
     }
 
-    /// The balances at the end of block `b`, from the `Transfer` logs alone (§16.1), their tree, and what F-03 reads; the
-    /// scan must have read through `b` (else NOT_READY).
-    pub fn at(&self, b: u64) -> Result<ScanAtB, Refusal> {
+    /// F-04: the balances at the end of block `b`, from the `Transfer` logs alone (§16.1): the map [`LogScan::at`] builds
+    /// its leaves from (jg-snapshot builds the file's leaves and proofs from it). The scan must have read through `b`
+    /// (else NOT_READY).
+    pub fn balances_at(&self, b: u64) -> Result<BTreeMap<[u8; 20], u128>, Refusal> {
         if self.next <= b {
             return Err(Refusal::NotReady(format!(
                 "the scan of the old wJTM's logs read up to block {}, not yet baseBlock {b}",
@@ -375,11 +376,8 @@ impl LogScan {
             )));
         }
         let mut balances: BTreeMap<[u8; 20], u128> = BTreeMap::new();
-        let mut mints = Vec::new();
         for t in self.transfers.iter().take_while(|t| t.block <= b) {
-            if t.from == ZERO {
-                mints.push(*t);
-            } else {
+            if t.from != ZERO {
                 let have = balances.get(&t.from).copied().unwrap_or(0);
                 let left = have.checked_sub(t.value).ok_or_else(|| {
                     Refusal::NotReady(format!(
@@ -400,6 +398,14 @@ impl LogScan {
                 *e = e.checked_add(t.value).ok_or_else(|| Refusal::NotReady("the Transfer logs read add up above 2^128".into()))?;
             }
         }
+        Ok(balances)
+    }
+
+    /// The balances at the end of block `b` ([`LogScan::balances_at`]), their tree, and what F-03 reads; the scan must
+    /// have read through `b` (else NOT_READY).
+    pub fn at(&self, b: u64) -> Result<ScanAtB, Refusal> {
+        let balances = self.balances_at(b)?;
+        let mints = self.transfers.iter().take_while(|t| t.block <= b).filter(|t| t.from == ZERO).copied().collect();
         let sum = balances.values().try_fold(0u128, |s, v| s.checked_add(*v)).ok_or_else(|| Refusal::NotReady("the balances add up above 2^128".into()))?;
         let leaves = leaves_of(&balances);
         Ok(ScanAtB {
@@ -655,12 +661,38 @@ pub fn no_mint_since_genesis(scan: &LogScan, b: u64) -> Result<(), String> {
 /// least) agree at `b` as [`verdict`] compares them, none of them disagreeing; one not started, behind or in error is
 /// set aside (with two endpoints, both are needed); then [`no_mint_since_genesis`]. The reason otherwise.
 pub fn no_mint_since_genesis_on(scans: &[(&str, Option<&LogScan>)], b: u64) -> Result<(), String> {
+    let readings = scans
+        .iter()
+        .map(|(name, scan)| {
+            let reading = match scan.map(|s| (s, s.at(b))) {
+                None => Err("its scan of the old wJTM's logs has not started".to_string()),
+                Some((_, Err(why))) => Err(why.code()),
+                Some((s, Ok(at))) => Ok((s, at)),
+            };
+            (name.to_string(), reading)
+        })
+        .collect();
+    let (read, _) = read_through(readings, b).map_err(|r| r.code())?;
+    for (name, (_, at)) in &read[1..] {
+        if let Some(what) = scan_disagreement(&read[0].1 .1, at) {
+            return Err(Refusal::NotReady(format!("the Base endpoints {} and {name} disagree through block {b}: {what} (F-04)", read[0].0)).code());
+        }
+    }
+    no_mint_since_genesis(read[0].1 .0, b)
+}
+
+/// F-04: the readings kept by [`read_through`] (each endpoint's name and its reading) and the endpoints set aside (said).
+pub(crate) type ReadThrough<T> = (Vec<(String, T)>, Vec<String>);
+
+/// F-04 (the lead's decisions 4 and F, 19/12): the readings (each endpoint's name and its reading, or why it has none)
+/// of the endpoints that read through `b`, and those set aside (one not started, behind or in error, said); two at
+/// least are needed (with two endpoints, both). Whether those read agree is the caller's ([`scan_disagreement`]).
+pub(crate) fn read_through<T>(readings: Vec<(String, Result<T, String>)>, b: u64) -> Result<ReadThrough<T>, Refusal> {
     let (mut read, mut aside) = (Vec::new(), Vec::new());
-    for (name, scan) in scans {
-        match scan.map(|s| (s, s.at(b))) {
-            None => aside.push(format!("Base endpoint {name}: its scan of the old wJTM's logs has not started")),
-            Some((_, Err(why))) => aside.push(format!("Base endpoint {name}: {}", why.code())),
-            Some((s, Ok(at))) => read.push((*name, s, at)),
+    for (name, reading) in readings {
+        match reading {
+            Ok(r) => read.push((name, r)),
+            Err(why) => aside.push(format!("Base endpoint {name}: {why}")),
         }
     }
     if read.len() < 2 {
@@ -668,15 +700,9 @@ pub fn no_mint_since_genesis_on(scans: &[(&str, Option<&LogScan>)], b: u64) -> R
             "{} Base endpoint(s) read through block {b}: two independent ones are needed (F-04){}",
             read.len(),
             aside.iter().map(|a| format!("; {a}")).collect::<String>()
-        ))
-        .code());
+        )));
     }
-    for (name, _, at) in &read[1..] {
-        if let Some(what) = scan_disagreement(&read[0].2, at) {
-            return Err(Refusal::NotReady(format!("the Base endpoints {} and {name} disagree through block {b}: {what} (F-04)", read[0].0)).code());
-        }
-    }
-    no_mint_since_genesis(read[0].1, b)
+    Ok((read, aside))
 }
 
 // ---------------------------------------------------------------- the scanner (its own threads)
@@ -810,17 +836,18 @@ impl Scanner {
             .join(" | ")
     }
 
-    /// Every endpoint's reading for a request at B: its scan at B (what it has read, never waited for) and its few
-    /// `eth_call` at B; a root already deposited is a MISMATCH (the contract refuses it: `SnapshotTaken`).
+    /// The readings for a request at B of the endpoints that read through B: each one's scan at B (what it has read,
+    /// never waited for) and its few `eth_call` at B. F-04 (item 4 of the lead, 19/12): as fast-run takes Base, an
+    /// endpoint not started, behind B, in error or whose finalized block is below B is set aside; two at least are
+    /// needed (with two endpoints, both); [`verdict`] then compares those read, none may disagree. A root already
+    /// deposited is a MISMATCH (the contract refuses it: `SnapshotTaken`).
     pub fn reads_at(&self, b: u64) -> Result<Vec<EndpointAtB>, Refusal> {
-        let mut out = Vec::with_capacity(self.endpoints.len());
+        let mut readings = Vec::with_capacity(self.endpoints.len());
         for e in &self.endpoints {
             let Some(scan) = e.scan.get() else {
-                return Err(Refusal::NotReady(format!(
-                    "Base endpoint {}: its scan has not started ({})",
-                    e.name,
-                    lock(&e.last_error).clone().unwrap_or_else(|| "starting".into())
-                )));
+                let why = format!("its scan has not started ({})", lock(&e.last_error).clone().unwrap_or_else(|| "starting".into()));
+                readings.push((e.name.clone(), Err(why)));
+                continue;
             };
             let (watched, scan_b) = {
                 let s = lock(scan);
@@ -829,15 +856,18 @@ impl Scanner {
                 }
                 (s.watched, s.at(b))
             };
-            let scan_b = scan_b.map_err(|r| match r {
-                Refusal::NotReady(why) => Refusal::NotReady(format!("Base endpoint {}: {why}", e.name)),
-                other => other,
-            })?;
-            let read = || -> anyhow::Result<(u64, AtB)> { Ok((finalized(&*e.rpc)?, read_at_b(&*e.rpc, &watched, b)?)) };
-            let (finalized, at) = read().map_err(|x| Refusal::NotReady(format!("Base endpoint {}: {x:#}", e.name)))?;
-            out.push(EndpointAtB { name: e.name.clone(), finalized, scan: scan_b, at });
+            let reading = match scan_b {
+                Err(Refusal::NotReady(why)) => Err(why),
+                Err(other) => return Err(other),
+                Ok(scan_b) => match finalized(&*e.rpc).and_then(|f| Ok((f, read_at_b(&*e.rpc, &watched, b)?))) {
+                    Err(x) => Err(format!("{x:#}")),
+                    Ok((finalized, _)) if finalized < b => Err(format!("baseBlock {b} is above its finalized block {finalized}")),
+                    Ok((finalized, at)) => Ok(EndpointAtB { name: e.name.clone(), finalized, scan: scan_b, at }),
+                },
+            };
+            readings.push((e.name.clone(), reading));
         }
-        Ok(out)
+        Ok(read_through(readings, b)?.0.into_iter().map(|(_, r)| r).collect())
     }
 }
 

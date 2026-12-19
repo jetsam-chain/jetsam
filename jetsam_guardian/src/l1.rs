@@ -34,6 +34,10 @@ pub enum Arg<'a> {
     U64s(&'a [u64]),
     /// `bytes[]`: dynamic (its length, the offsets of its elements from after the length, then each `bytes`).
     BytesList(&'a [Vec<u8>]),
+    /// F-04: a list of static words (`address[]`, `uint256[]`, `bytes32[]`): dynamic (its length, then its words).
+    WordList(&'a [[u8; 32]]),
+    /// F-04: `bytes32[][]`: dynamic (its length, the offsets of its lists from after the length, then each list).
+    WordLists(&'a [Vec<[u8; 32]>]),
 }
 
 /// `bytes` in a tail: its length, then its bytes padded to a word.
@@ -49,7 +53,7 @@ pub fn encode_call(signature: &str, args: &[Arg<'_>]) -> Vec<u8> {
         .iter()
         .map(|a| match a {
             Arg::Words(w) => w.len(),
-            Arg::Bytes(_) | Arg::U64s(_) | Arg::BytesList(_) => 1,
+            Arg::Bytes(_) | Arg::U64s(_) | Arg::BytesList(_) | Arg::WordList(_) | Arg::WordLists(_) => 1,
         })
         .sum();
     let mut head: Vec<[u8; 32]> = Vec::with_capacity(head_words);
@@ -77,6 +81,26 @@ pub fn encode_call(signature: &str, args: &[Arg<'_>]) -> Vec<u8> {
                 for x in *xs {
                     tail.extend_from_slice(&crate::checkpoint::w64(*x));
                 }
+            }
+            Arg::WordList(xs) => {
+                head.push(crate::checkpoint::w64((head_words * 32 + tail.len()) as u64));
+                tail.extend_from_slice(&crate::checkpoint::w64(xs.len() as u64));
+                for x in *xs {
+                    tail.extend_from_slice(x);
+                }
+            }
+            Arg::WordLists(xs) => {
+                head.push(crate::checkpoint::w64((head_words * 32 + tail.len()) as u64));
+                tail.extend_from_slice(&crate::checkpoint::w64(xs.len() as u64));
+                let mut lists = Vec::new();
+                for x in *xs {
+                    tail.extend_from_slice(&crate::checkpoint::w64((xs.len() * 32 + lists.len()) as u64));
+                    lists.extend_from_slice(&crate::checkpoint::w64(x.len() as u64));
+                    for word in x {
+                        lists.extend_from_slice(word);
+                    }
+                }
+                tail.extend_from_slice(&lists);
             }
         }
     }
@@ -287,6 +311,14 @@ pub struct L1 {
     pub timeout: Duration,
     /// How the endpoint is reached (`jg-aggregate`: its configured egress, D66).
     pub egress: crate::rpc::Egress,
+    /// F-04 (the user's GO, 18/12): the other endpoints of the same chain (several `--l1`), asked in turn after `url`
+    /// ([`crate::rpc::in_turn`]); none: `url` alone, as before.
+    more: Vec<String>,
+    /// F-04: the endpoint asked first (0: `url`, i: `more[i − 1]`), the one that answered last.
+    at: std::sync::atomic::AtomicUsize,
+    /// F-04 with M-7: with several endpoints, each one is used only once it said this chain (`eth_chainId`, asked of
+    /// it alone): one that has not (silent, or another chain) is passed over.
+    chain: Option<(u64, Vec<std::sync::atomic::AtomicBool>)>,
 }
 
 /// A mined transaction.
@@ -308,11 +340,64 @@ impl L1 {
 
     /// Reached by `egress`.
     pub fn via(url: &str, egress: crate::rpc::Egress) -> Self {
-        Self { url: url.to_string(), timeout: Duration::from_secs(60), egress }
+        Self { url: url.to_string(), timeout: Duration::from_secs(60), egress, more: Vec::new(), at: 0.into(), chain: None }
+    }
+
+    /// F-04 (the user's GO, 18/12): the endpoints `urls` of one L1 (several `--l1`), asked in turn: the one that
+    /// answered last first; one that cannot be reached, times out or answers an HTTP error (429) is passed over for the
+    /// next (a JSON-RPC error is an answer: returned as it is). One URL: [`L1::via`]. None: `None`.
+    pub fn via_any(urls: &[String], egress: crate::rpc::Egress) -> Option<Self> {
+        let (first, more) = urls.split_first()?;
+        Some(Self { more: more.to_vec(), ..Self::via(first, egress) })
+    }
+
+    /// F-04 with M-7: with several endpoints, each one used only once it said `chain_id` itself (`eth_chainId`). One
+    /// endpoint: unchanged (its chain is its caller's to check, as before).
+    pub fn with_chain(self, chain_id: u64) -> Self {
+        if self.more.is_empty() {
+            return self;
+        }
+        let checked = (0..=self.more.len()).map(|_| false.into()).collect();
+        Self { chain: Some((chain_id, checked)), ..self }
+    }
+
+    /// Several JSON-RPC calls in one batch ([`crate::rpc::call_batch_via`]); F-04: with several endpoints, to the one
+    /// that answered last (a batch that fails is asked again call by call by its caller, those in turn).
+    pub fn batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
+        let i = self.at.load(std::sync::atomic::Ordering::SeqCst);
+        let url = if i == 0 { &self.url } else { self.more.get(i - 1).unwrap_or(&self.url) };
+        self.chain_said(i, url)?;
+        crate::rpc::call_batch_via(&self.egress, url, calls, self.timeout)
     }
 
     pub fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        crate::rpc::call_via(&self.egress, &self.url, method, params, self.timeout)
+        if self.more.is_empty() {
+            return crate::rpc::call_via(&self.egress, &self.url, method, params, self.timeout);
+        }
+        let urls: Vec<&str> = std::iter::once(self.url.as_str()).chain(self.more.iter().map(String::as_str)).collect();
+        crate::rpc::in_turn(&urls, &self.at, crate::rpc::answered, |i| {
+            self.chain_said(i, urls[i])?;
+            crate::rpc::call_via(&self.egress, urls[i], method, params.clone(), self.timeout)
+        })
+    }
+
+    /// M-7 for endpoint `i` (`url`) of several: it said the chain wanted (asked once, until it does). Not said: an
+    /// error that is no answer (the next endpoint is asked).
+    fn chain_said(&self, i: usize, url: &str) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let Some((want, checked)) = &self.chain else { return Ok(()) };
+        if checked[i].load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let said = crate::rpc::call_via(&self.egress, url, "eth_chainId", json!([]), self.timeout).and_then(|v| hex_u64(&v));
+        match said {
+            Ok(id) if id == *want => {
+                checked[i].store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Ok(id) => anyhow::bail!("{url}: it is chain {id} (eth_chainId), not {want}: not used"),
+            Err(e) => anyhow::bail!("{url}: its chain not read (eth_chainId: {e:#}): not used before it says {want}"),
+        }
     }
 
     /// `eth_call` of `data` at `to`.

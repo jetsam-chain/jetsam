@@ -1679,7 +1679,8 @@ fn source_host(url: &str) -> String {
 pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let usage = || {
         anyhow!(
-            "fast-run (--key <relay secret> | --no-fast) --l1 <url> --base <url> --base <url> [--base <url>…] --beacon <url> \
+            "fast-run (--key <relay secret> | --no-fast) --l1 <url> [--l1 <url>…] --base <url> --base <url> [--base <url>…] \
+             --beacon <url> [--beacon <url>…] \
              --node <url> --node-cookie <rpc.cookie> --state-dir <dir> --from-block <Base block of the bridge's deployment> \
              [--slow-release off|dry-run|send, dry-run] [--interval <s>, 60] [--once] [--gloas-epoch <e>] \
              [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050] \
@@ -1739,15 +1740,15 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
         Some(_) => crate::slow_release::SlowConfig { mode: crate::slow_release::SlowMode::Off, ..slow },
         None => slow,
     };
-    let l1 = crate::l1::L1::via(&flag(args, "--l1").ok_or_else(usage)?, egress);
+    // F-04 (the user's GO, 18/12): several --l1 and several --beacon, asked in turn (the next on a 429, a timeout, an
+    // endpoint that cannot be reached); each --l1 used only once it said the L1's chain (M-7)
+    let l1_urls = flags(args, "--l1");
+    let l1 = crate::l1::L1::via_any(&l1_urls, egress).ok_or_else(usage)?.with_chain(rules.base_return.fast.l1_chain_id);
     let base_urls = flags(args, "--base");
     let bases: Vec<crate::l1::L1> = base_urls.iter().map(|u| crate::l1::L1::via(u, egress)).collect();
     anyhow::ensure!(!bases.is_empty(), "{}", usage());
 
-    let beacon = crate::light_feed::HttpBeacon {
-        url: flag(args, "--beacon").ok_or_else(usage)?,
-        egress,
-    };
+    let beacon = crate::light_feed::HttpBeacons::new(flags(args, "--beacon"), egress).ok_or_else(usage)?;
     let node_url = flag(args, "--node").ok_or_else(usage)?;
     let node = crate::light_feed::RelayNode {
         client: crate::rpc::NodeClient::fast_release(&node_url, egress),
@@ -1770,6 +1771,17 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
         say(&format!("ALERT FAST BASE_RPC {u}: its chain not read at the start (eth_chainId): no root read from it before it says {base_chain_id}"));
     }
     let l1_chain_id = rules.base_return.fast.l1_chain_id;
+    // F-04 with M-7: several --l1, each one's chain read apart: one on another chain and fast-run does not start; one
+    // silent is said (not used before it said its chain)
+    if l1_urls.len() > 1 {
+        for u in &l1_urls {
+            match base_chain(chain_of(&crate::l1::L1::via(u, egress)), l1_chain_id) {
+                Ok(true) => {}
+                Ok(false) => say(&format!("ALERT FAST the L1 RPC {u} did not say its chain at the start (eth_chainId): not used before it does")),
+                Err(e) => bail!("the L1 RPC {u}: {e:#}: fast-run does not start"),
+            }
+        }
+    }
     // M-7: an L1 RPC silent at the start is asked again before each pass, never used before it said its chain
     let mut l1_checked = match base_chain(chain_of(&l1), l1_chain_id) {
         Ok(true) => true,

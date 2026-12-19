@@ -1,0 +1,783 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 the Jetsam developers.
+
+//! F-04 (audit v1.7.4): `jg-snapshot`, the one-shot tool of the snapshot's day (F02-P2-DESIGN.md §9, §11, §15).
+//!
+//! * `build`: the old wJTM's holders at Base block B, read from two Base endpoints at least with the co-signer's own
+//!   code ([`crate::snapshot`]: the same scan, the same endpoint selection, the same signing rule, the same tree of
+//!   §16), into ONE file: the request the co-signers are asked, its digest, every leaf with its proof; a holder that is
+//!   a contract at B is flagged (F-10.4), never dropped.
+//! * `collect`: the co-signers asked for that request until three signatures of three distinct expected signers are
+//!   held (NOT_READY: asked again, with a bounded backoff, until the deadline; MISMATCH: stopped at once).
+//! * `deposit`: `depositRoot` of the file, a dry run by default (the call data and its `eth_call` on Base).
+//! * `claim`: `claimMany` for the holders not claimed yet, in batches, a dry run by default.
+//!
+//! `--send` signs and sends with the robots' signer ([`crate::l1tx`]); on Base mainnet (chain 8453) it needs
+//! `--mainnet` as well, checked before anything is read.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::base_capture::BaseRpc;
+use crate::cosign::{Refusal, Response, SnapshotRootRequest};
+use crate::snapshot::{EndpointAtB, LogScan, RootSnapshot, DEADLINE_MAX_SECS};
+
+#[cfg(test)]
+#[path = "snapshot_tool_tests.rs"]
+mod tests;
+
+/// `SnapshotMinter.depositRoot` (contracts 20c1759, SnapshotMinter.sol:124).
+pub const DEPOSIT_ROOT_SIGNATURE: &str = "depositRoot(bytes32,uint64,uint256,uint64,uint48,uint64,bytes[])";
+/// `SnapshotMinter.claimMany` (SnapshotMinter.sol:163): a holder already claimed is skipped (`ClaimSkipped`).
+pub const CLAIM_MANY_SIGNATURE: &str = "claimMany(address[],uint256[],bytes32[][])";
+const CLAIMED_SIGNATURE: &str = "claimed(address)";
+/// The chain id of Base mainnet: `--send` there needs `--mainnet` too.
+pub const BASE_MAINNET: u64 = 8453;
+/// collect: the first wait before the co-signers that did not sign are asked again; doubled at each round, at most
+/// [`COLLECT_BACKOFF_MAX_SECS`].
+pub const COLLECT_BACKOFF_START_SECS: u64 = 15;
+pub const COLLECT_BACKOFF_MAX_SECS: u64 = 300;
+/// collect: no co-signer is asked again later than this before the request's deadline (`depositRoot` must be mined
+/// before it).
+pub const COLLECT_DEADLINE_MARGIN_SECS: u64 = 600;
+/// The default batch of `claim`.
+pub const CLAIM_BATCH: usize = 50;
+/// build: blocks per `eth_getLogs` at the start (halved on an error, as the co-signer's scan).
+const BUILD_WINDOW: u64 = 10_000;
+/// build: an endpoint whose scan fails this many times in a row is set aside.
+const BUILD_SCAN_TRIES: u64 = 6;
+/// `SnapshotMinter`'s custom errors (SnapshotMinter.sol:84-99, none with arguments), named in a dry run's revert.
+const MINTER_ERRORS: [&str; 16] = [
+    "SnapshotTaken",
+    "SnapshotExpired",
+    "NoQuorum",
+    "BadCosignature",
+    "OldBridgeNotPaused",
+    "NotRecorded",
+    "PauseChanged",
+    "BadSnapshot",
+    "SupplyRose",
+    "SupplyRoseSinceLastRecord",
+    "NoRoot",
+    "AlreadyClaimed",
+    "BadProof",
+    "ZeroAmount",
+    "ClaimedAboveTotal",
+    "LengthMismatch",
+];
+
+fn hex0x(a: &[u8]) -> String {
+    format!("0x{}", hex::encode(a))
+}
+
+fn word_of(x: u128) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[16..].copy_from_slice(&x.to_be_bytes());
+    w
+}
+
+fn address_word(a: &[u8; 20]) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[12..].copy_from_slice(a);
+    w
+}
+
+/// What `build` is asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wanted {
+    /// Base's chain id (each endpoint must say it).
+    pub chain_id: u64,
+    pub old_wjtm: [u8; 20],
+    pub old_bridge: [u8; 20],
+    pub minter: [u8; 20],
+    /// The new bridge (the request names it; the digest is under its domain).
+    pub bridge: [u8; 20],
+    /// The old wJTM's first block (the co-signers' `old_wjtm_from_block`).
+    pub from_block: u64,
+    /// B.
+    pub block: u64,
+    /// None: block B's time + 6 h ([`DEADLINE_MAX_SECS`], the latest the co-signers sign).
+    pub deadline: Option<u64>,
+}
+
+/// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leaf {
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub holder: [u8; 20],
+    pub amount: String,
+    pub proof: Vec<String>,
+    pub contract: bool,
+}
+
+/// A co-signature held: its signer and its 65 bytes (hex).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoSignature {
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub signer: [u8; 20],
+    pub signature: String,
+}
+
+/// The file `build` writes and the other commands read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotFile {
+    /// What the co-signers are asked (their `SnapshotRootRequest`, the same fields).
+    pub request: SnapshotRootRequest,
+    /// What they sign ([`crate::snapshot::root_snapshot_digest`]).
+    #[serde(with = "crate::checkpoint::hex32")]
+    pub digest: [u8; 32],
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub minter: [u8; 20],
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub old_wjtm: [u8; 20],
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub old_bridge: [u8; 20],
+    /// Block B's time (the deadline is at most 6 h after it).
+    pub base_block_time: u64,
+    /// The endpoints that read through B and agree.
+    pub endpoints: Vec<String>,
+    /// The endpoints set aside, and why.
+    pub set_aside: Vec<String>,
+    /// By holder ascending (the leaves of §16).
+    pub leaves: Vec<Leaf>,
+    /// F-10.4: the holders that are contracts at B (their leaves kept).
+    pub contract_holders: Vec<String>,
+    /// By signer ascending (`depositRoot`'s rule), once collected.
+    pub signatures: Vec<CoSignature>,
+}
+
+impl SnapshotFile {
+    /// The request's snapshot, and its digest checked against the file's (a file changed by hand is refused).
+    fn snapshot(&self) -> anyhow::Result<RootSnapshot> {
+        let s = self.request.snapshot().map_err(|why| anyhow::anyhow!("the file's request: {why}"))?;
+        let bridge = crate::fill::parse20(&self.request.bridge)?;
+        anyhow::ensure!(
+            crate::snapshot::root_snapshot_digest(self.request.chain_id, &bridge, &s) == self.digest,
+            "the file's digest is not its request's: the file was changed after build"
+        );
+        Ok(s)
+    }
+}
+
+/// One endpoint read for `build`: its scan and its reading at B.
+struct Reading<'a> {
+    rpc: &'a dyn BaseRpc,
+    scan: LogScan,
+    at: EndpointAtB,
+}
+
+/// One endpoint's reading through B. `Ok(Err(why))`: set aside (it cannot be read now); `Err`: a refusal of the whole
+/// build (another chain, another old wJTM or old bridge, B above its finalized block, the root already deposited).
+fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn FnMut(&str)) -> anyhow::Result<Result<Reading<'a>, String>> {
+    let b = w.block;
+    let chain = match rpc.rpc("eth_chainId", json!([])).and_then(|v| crate::l1::hex_u64(&v)) {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(format!("{e:#}"))),
+    };
+    anyhow::ensure!(chain == w.chain_id, "Base endpoint {name} is chain {chain}, not {}", w.chain_id);
+    let watched = match crate::snapshot::watched_of(rpc, w.chain_id, &w.minter, &w.bridge) {
+        Ok(x) => x,
+        Err(e) => return Ok(Err(format!("{e:#}"))),
+    };
+    anyhow::ensure!(
+        watched.token == w.old_wjtm && watched.old_bridge == w.old_bridge,
+        "Base endpoint {name}: the minter 0x{} names the old wJTM 0x{} and the old bridge 0x{}, not --old-wjtm 0x{} and --old-bridge 0x{}",
+        hex::encode(w.minter),
+        hex::encode(watched.token),
+        hex::encode(watched.old_bridge),
+        hex::encode(w.old_wjtm),
+        hex::encode(w.old_bridge)
+    );
+    match crate::snapshot::snapshot_burn_index(rpc, &w.minter) {
+        Ok(0) => {}
+        Ok(_) => anyhow::bail!("Base endpoint {name}: the minter's snapshotBurnIndex is not 0: the root is already deposited"),
+        Err(e) => return Ok(Err(format!("{e:#}"))),
+    }
+    // §11 (2): B at or below the finalized block of every endpoint read
+    let fin = match crate::snapshot::finalized(rpc) {
+        Ok(f) => f,
+        Err(e) => return Ok(Err(format!("{e:#}"))),
+    };
+    anyhow::ensure!(b <= fin, "baseBlock {b} is above the finalized block {fin} of Base endpoint {name}: wait until B is final on every endpoint");
+    // the co-signer's scan, read up to the finalized block (a record after B is seen, as the co-signer sees it)
+    let scan = std::sync::Mutex::new(LogScan::new(watched, w.from_block, BUILD_WINDOW));
+    let mut failed = 0;
+    while scan.lock().unwrap_or_else(|p| p.into_inner()).next <= fin {
+        match crate::snapshot::advance(&scan, rpc, fin, usize::MAX) {
+            Ok(_) => failed = 0,
+            Err(e) if failed + 1 >= BUILD_SCAN_TRIES => {
+                return Ok(Err(format!("its scan of the old wJTM's logs failed {BUILD_SCAN_TRIES} times in a row: {e:#}")))
+            }
+            Err(e) => {
+                failed += 1;
+                say(&format!("Base endpoint {name}: {e:#} (asked again)"));
+                std::thread::sleep(Duration::from_secs(2 * failed));
+            }
+        }
+    }
+    let scan = scan.into_inner().unwrap_or_else(|p| p.into_inner());
+    let scan_b = match scan.at(b) {
+        Ok(s) => s,
+        Err(r) => return Ok(Err(r.code())),
+    };
+    let at = match crate::snapshot::read_at_b(rpc, &scan.watched, b) {
+        Ok(a) => a,
+        Err(e) => return Ok(Err(format!("{e:#}"))),
+    };
+    Ok(Ok(Reading { rpc, scan, at: EndpointAtB { name: name.to_string(), finalized: fin, scan: scan_b, at } }))
+}
+
+/// `build` (see the module): the file, or why not. `endpoints`: each Base endpoint's name and its RPC.
+pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnMut(&str)) -> anyhow::Result<SnapshotFile> {
+    let b = w.block;
+    let mut readings = Vec::with_capacity(endpoints.len());
+    for (name, rpc) in endpoints {
+        let r = read_endpoint(name, *rpc, w, say)?;
+        if let Err(why) = &r {
+            say(&format!("Base endpoint {name} set aside: {why}"));
+        }
+        readings.push((name.clone(), r));
+    }
+    // F-04: two endpoints at least read through B (the co-signer's own selection)
+    let (read, set_aside) = crate::snapshot::read_through(readings, b).map_err(|r| anyhow::anyhow!("{}", r.code()))?;
+    let reads: Vec<Reading> = read.into_iter().map(|(_, r)| r).collect();
+    let eps: Vec<EndpointAtB> = reads.iter().map(|r| r.at.clone()).collect();
+    let first = &reads[0];
+    let at = &first.at.at;
+    let root = first.at.scan.root.ok_or_else(|| anyhow::anyhow!("no holder of old wJTM at block {b}"))?;
+    let s = RootSnapshot {
+        root,
+        base_block: b,
+        total: at.total_supply,
+        next_burn_index: at.next_burn_index,
+        paused_until: at.paused_until,
+        deadline: w.deadline.unwrap_or(at.time.saturating_add(DEADLINE_MAX_SECS)),
+    };
+    // the co-signer's own signing rule (§6, §11): what each of them checks, checked first
+    crate::snapshot::verdict(&s, &eps).map_err(|r| anyhow::anyhow!("{}: the co-signers would refuse it, no file written", r.code()))?;
+    // the leaves and their proofs, from the scan's own balances at B (§16)
+    let balances = first.scan.balances_at(b).map_err(|r: Refusal| anyhow::anyhow!("{}", r.code()))?;
+    let leaves = crate::snapshot::leaves_of(&balances);
+    anyhow::ensure!(crate::snapshot::root_of(&leaves) == Some(root), "the leaves do not give the scan's root (no file written)");
+    let mut out = Vec::with_capacity(leaves.len());
+    let mut contracts = Vec::new();
+    for (k, (holder, amount)) in balances.iter().enumerate() {
+        let proof = crate::snapshot::proof_of(&leaves, k);
+        anyhow::ensure!(crate::snapshot::verify(&proof, &root, &leaves[k]), "the proof of 0x{} does not verify (no file written)", hex::encode(holder));
+        let contract = is_contract_at(&reads, holder, b)?;
+        if contract {
+            say(&format!(
+                "F-10.4 0x{} holds {amount} µJTM at block {b} and is a CONTRACT (its code is not empty): its leaf is kept; \
+                 see that it can use what claimMany sends it",
+                hex::encode(holder)
+            ));
+            contracts.push(hex0x(holder));
+        }
+        out.push(Leaf { holder: *holder, amount: amount.to_string(), proof: proof.iter().map(|p| hex0x(p)).collect(), contract });
+    }
+    let request = SnapshotRootRequest {
+        bridge: hex0x(&w.bridge),
+        chain_id: w.chain_id,
+        root,
+        base_block: b,
+        total: s.total.to_string(),
+        next_burn_index: s.next_burn_index,
+        paused_until: s.paused_until,
+        deadline: s.deadline,
+    };
+    Ok(SnapshotFile {
+        digest: crate::snapshot::root_snapshot_digest(w.chain_id, &w.bridge, &s),
+        request,
+        minter: w.minter,
+        old_wjtm: w.old_wjtm,
+        old_bridge: w.old_bridge,
+        base_block_time: at.time,
+        endpoints: eps.iter().map(|e| e.name.clone()).collect(),
+        set_aside,
+        leaves: out,
+        contract_holders: contracts,
+        signatures: Vec::new(),
+    })
+}
+
+/// F-10.4: `holder`'s code at block `b` is not empty on an endpoint read (each one asked; none answering: an error).
+fn is_contract_at(reads: &[Reading], holder: &[u8; 20], b: u64) -> anyhow::Result<bool> {
+    let mut answered = false;
+    let mut why = Vec::new();
+    for r in reads {
+        match r.rpc.rpc("eth_getCode", json!([hex0x(holder), format!("0x{b:x}")])) {
+            Ok(v) => {
+                answered = true;
+                if v.as_str().is_some_and(|c| !c.trim_start_matches("0x").is_empty()) {
+                    return Ok(true);
+                }
+            }
+            Err(e) => why.push(format!("{}: {e:#}", r.at.name)),
+        }
+    }
+    anyhow::ensure!(answered, "the code of 0x{} at block {b}: no endpoint answered ({})", hex::encode(holder), why.join("; "));
+    Ok(false)
+}
+
+/// `collect` (see the module): asks co-signer `i` (`names[i]`, expected to sign as `signers[i]`) with `ask(i)`, round
+/// after round, until three signatures of three distinct expected signers over the file's digest are held; written
+/// into `f` (by signer ascending). NOT_READY, or a co-signer that does not answer: asked again after `wait` (15 s,
+/// doubled, at most 300 s) up to [`COLLECT_DEADLINE_MARGIN_SECS`] before the deadline (`now()`); MISMATCH: stopped at
+/// once (the field said); a signature that is not its signer's over the digest: that co-signer set aside.
+pub fn collect(
+    f: &mut SnapshotFile,
+    names: &[String],
+    signers: &[[u8; 20]],
+    ask: &mut dyn FnMut(usize) -> anyhow::Result<Response>,
+    wait: &mut dyn FnMut(Duration),
+    now: &dyn Fn() -> u64,
+    say: &mut dyn FnMut(&str),
+) -> anyhow::Result<()> {
+    use crate::quorum::QUORUM;
+    f.snapshot()?;
+    anyhow::ensure!(names.len() == signers.len(), "{} co-signer names for {} signers", names.len(), signers.len());
+    let mut distinct = signers.to_vec();
+    distinct.sort();
+    distinct.dedup();
+    anyhow::ensure!(distinct.len() == signers.len(), "a signer is listed twice: {QUORUM} DISTINCT signers are needed");
+    anyhow::ensure!(signers.len() >= QUORUM, "{} co-signers listed: {QUORUM} signatures are needed", signers.len());
+    let digest = f.digest;
+    let stop_at = f.request.deadline.saturating_sub(COLLECT_DEADLINE_MARGIN_SECS);
+    let mut held: BTreeMap<[u8; 20], Vec<u8>> = BTreeMap::new();
+    let mut aside = vec![false; signers.len()];
+    let mut last = vec![String::new(); signers.len()];
+    let mut backoff = COLLECT_BACKOFF_START_SECS;
+    loop {
+        for (i, signer) in signers.iter().enumerate() {
+            if held.len() >= QUORUM {
+                break;
+            }
+            if held.contains_key(signer) || aside[i] {
+                continue;
+            }
+            let answer = match ask(i) {
+                Ok(a) => a,
+                Err(e) => {
+                    last[i] = format!("{}: {e:#}", names[i]);
+                    say(&format!("{} (asked again)", last[i]));
+                    continue;
+                }
+            };
+            match &answer.refusal {
+                Some(r) if r.starts_with("MISMATCH") => {
+                    anyhow::bail!("{} refused: {r}: the request is not what its Base says at block {}: collection stopped", names[i], f.request.base_block)
+                }
+                Some(r) => {
+                    last[i] = format!("{} refused: {r}", names[i]);
+                    say(&format!("{} (asked again)", last[i]));
+                    continue;
+                }
+                None => {}
+            }
+            match crate::quorum::checked(&names[i], signer, &digest, &answer) {
+                Ok(sig) => {
+                    say(&format!("{} signed (0x{})", names[i], hex::encode(signer)));
+                    held.insert(*signer, sig);
+                }
+                Err(why) => {
+                    say(&format!("{why}: {} set aside", names[i]));
+                    last[i] = why;
+                    aside[i] = true;
+                }
+            }
+        }
+        if held.len() >= QUORUM {
+            f.signatures = held.into_iter().map(|(signer, sig)| CoSignature { signer, signature: hex0x(&sig) }).collect();
+            return Ok(());
+        }
+        let missing = format!("{} signature(s) of {QUORUM}: {}", held.len(), last.iter().filter(|l| !l.is_empty()).cloned().collect::<Vec<_>>().join("; "));
+        let open = (0..signers.len()).filter(|i| !aside[*i] && !held.contains_key(&signers[*i])).count();
+        anyhow::ensure!(held.len() + open >= QUORUM, "{missing}: not enough co-signers left to ask");
+        anyhow::ensure!(
+            now().saturating_add(backoff) <= stop_at,
+            "{missing}: the deadline {} is near (no co-signer is asked later than {COLLECT_DEADLINE_MARGIN_SECS} s before it)",
+            f.request.deadline
+        );
+        wait(Duration::from_secs(backoff));
+        backoff = (backoff * 2).min(COLLECT_BACKOFF_MAX_SECS);
+    }
+}
+
+/// `depositRoot`'s call data: the snapshot `s` and the co-signatures `sigs` (65 bytes each, by signer ascending).
+pub fn deposit_root_call(s: &RootSnapshot, sigs: &[Vec<u8>]) -> Vec<u8> {
+    use crate::checkpoint::w64;
+    use crate::l1::Arg;
+    crate::l1::encode_call(
+        DEPOSIT_ROOT_SIGNATURE,
+        &[
+            Arg::Words(vec![s.root, w64(s.base_block), word_of(s.total), w64(s.next_burn_index), w64(s.paused_until), w64(s.deadline)]),
+            Arg::BytesList(sigs),
+        ],
+    )
+}
+
+/// The file's `depositRoot` call data, its signatures checked first: three to five, each its signer's over the file's
+/// digest, by signer strictly ascending (the contract's rule).
+pub fn deposit_calldata(f: &SnapshotFile) -> anyhow::Result<Vec<u8>> {
+    let s = f.snapshot()?;
+    anyhow::ensure!(
+        f.signatures.len() >= crate::quorum::QUORUM && f.signatures.len() <= crate::cosign::SIGNERS,
+        "{} signature(s) in the file: {} to {} are needed (jg-snapshot collect)",
+        f.signatures.len(),
+        crate::quorum::QUORUM,
+        crate::cosign::SIGNERS
+    );
+    anyhow::ensure!(f.signatures.windows(2).all(|p| p[0].signer < p[1].signer), "the signatures are not by signer strictly ascending");
+    let mut sigs = Vec::with_capacity(f.signatures.len());
+    for c in &f.signatures {
+        let sig: [u8; 65] = hex::decode(c.signature.trim_start_matches("0x"))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("the signature of 0x{}: not 65 bytes", hex::encode(c.signer)))?;
+        let by = crate::cosign::signer_of(&f.digest, &sig)?;
+        anyhow::ensure!(by == c.signer, "the signature listed for 0x{} is 0x{}'s", hex::encode(c.signer), hex::encode(by));
+        sigs.push(sig.to_vec());
+    }
+    Ok(deposit_root_call(&s, &sigs))
+}
+
+/// `eth_call` of `data` to `to` on Base (the latest block): it would pass, or why not (a revert of the minter named
+/// by its error).
+pub fn simulate(rpc: &dyn BaseRpc, to: &[u8; 20], data: &[u8]) -> Result<(), String> {
+    match rpc.rpc("eth_call", json!([{"to": hex0x(to), "data": hex0x(data)}, "latest"])) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let text = format!("{e:#}");
+            let named = text
+                .split("(data 0x")
+                .nth(1)
+                .and_then(|d| d.get(..8))
+                .and_then(|sel| MINTER_ERRORS.iter().find(|n| hex::encode(crate::l1::selector(&format!("{n}()"))) == sel.to_ascii_lowercase()));
+            Err(match named {
+                Some(n) => format!("{text}: {n}()"),
+                None => text,
+            })
+        }
+    }
+}
+
+/// One holder's claim: its address, its amount (µJTM), its proof.
+pub type ClaimEntry = ([u8; 20], u128, Vec<[u8; 32]>);
+
+/// `claimMany`'s call data for `entries`.
+pub fn claim_many_call(entries: &[ClaimEntry]) -> Vec<u8> {
+    use crate::l1::Arg;
+    let holders: Vec<[u8; 32]> = entries.iter().map(|(h, _, _)| address_word(h)).collect();
+    let amounts: Vec<[u8; 32]> = entries.iter().map(|(_, a, _)| word_of(*a)).collect();
+    let proofs: Vec<Vec<[u8; 32]>> = entries.iter().map(|(_, _, p)| p.clone()).collect();
+    crate::l1::encode_call(CLAIM_MANY_SIGNATURE, &[Arg::WordList(&holders), Arg::WordList(&amounts), Arg::WordLists(&proofs)])
+}
+
+/// One `claimMany` of a batch of holders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimBatch {
+    pub holders: Vec<[u8; 20]>,
+    pub data: Vec<u8>,
+}
+
+/// `claim`'s batches: the file's holders not claimed yet (`claimed(holder)` read on Base), `batch` at most a call; and
+/// the holders already claimed (skipped).
+pub fn claim_batches(f: &SnapshotFile, rpc: &dyn BaseRpc, batch: usize) -> anyhow::Result<(Vec<ClaimBatch>, Vec<[u8; 20]>)> {
+    let mut todo = Vec::new();
+    let mut skipped = Vec::new();
+    for l in &f.leaves {
+        let mut data = crate::l1::selector(CLAIMED_SIGNATURE).to_vec();
+        data.extend_from_slice(&address_word(&l.holder));
+        let v = rpc.rpc("eth_call", json!([{"to": hex0x(&f.minter), "data": hex0x(&data)}, "latest"]))?;
+        let word = crate::parse32(v.as_str().unwrap_or_default()).map_err(|e| anyhow::anyhow!("claimed(0x{}): {e:#}", hex::encode(l.holder)))?;
+        if word != [0u8; 32] {
+            skipped.push(l.holder);
+            continue;
+        }
+        let amount: u128 = l.amount.parse().map_err(|_| anyhow::anyhow!("the amount of 0x{}: not a decimal amount", hex::encode(l.holder)))?;
+        let proof = l.proof.iter().map(|p| crate::parse32(p)).collect::<anyhow::Result<Vec<_>>>()?;
+        todo.push((l.holder, amount, proof));
+    }
+    let batches = todo
+        .chunks(batch.max(1))
+        .map(|c| ClaimBatch { holders: c.iter().map(|(h, _, _)| *h).collect(), data: claim_many_call(c) })
+        .collect();
+    Ok((batches, skipped))
+}
+
+/// `--send` (`send`) sends, on Base mainnet only with `--mainnet` as well (`mainnet`); without `--send`, a dry run
+/// (false). Checked before any key or endpoint is read.
+pub fn may_send(chain_id: u64, send: bool, mainnet: bool) -> anyhow::Result<bool> {
+    if !send {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        chain_id != BASE_MAINNET || mainnet,
+        "--send on Base mainnet (chain {BASE_MAINNET}) needs --mainnet as well: nothing read, nothing signed, nothing sent"
+    );
+    Ok(true)
+}
+
+// ---------------------------------------------------------------- the command line
+
+/// `jg-snapshot.toml`: the co-signers (`[[quorum.cosigners]]`, as `relay.toml`'s) and the sending key (`[signer]`, as
+/// `jg-relay`'s and `jg-fill`'s).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolConfig {
+    #[serde(default)]
+    pub quorum: Option<crate::quorum::QuorumConfig>,
+    #[serde(default)]
+    pub signer: Option<crate::l1tx::SignerConfig>,
+}
+
+pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…] --old-wjtm <0x…> --old-bridge <0x…> \
+     --minter <0x…> --bridge <0x…> --from-block <n> --block <B> --out <file> [--chain-id <id>, this build's Base] \
+     [--deadline <unix time>]\n\
+     jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml>\n\
+     jg-snapshot deposit --snapshot <file> --base <url> [--base <url>…] [--send [--mainnet] --config <jg-snapshot.toml> --state-dir <dir>]\n\
+     jg-snapshot claim --snapshot <file> --base <url> [--base <url>…] [--batch <n>, 50] [--send [--mainnet] --config <jg-snapshot.toml> \
+     --state-dir <dir>]\n\
+     every command: [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050]";
+
+struct Args<'a>(&'a [String]);
+
+impl Args<'_> {
+    fn value(&self, name: &str) -> Option<String> {
+        self.0.iter().position(|a| a == name).and_then(|i| self.0.get(i + 1)).cloned()
+    }
+    fn values(&self, name: &str) -> Vec<String> {
+        self.0.iter().zip(self.0.iter().skip(1)).filter(|(a, _)| *a == name).map(|(_, v)| v.clone()).collect()
+    }
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|a| a == name)
+    }
+    fn need(&self, name: &str) -> anyhow::Result<String> {
+        self.value(name).ok_or_else(|| anyhow::anyhow!("{name} is missing\n{USAGE}"))
+    }
+    fn address(&self, name: &str) -> anyhow::Result<[u8; 20]> {
+        crate::fill::parse20(&self.need(name)?).map_err(|e| anyhow::anyhow!("{name}: {e:#}"))
+    }
+    fn number(&self, name: &str) -> anyhow::Result<u64> {
+        self.need(name)?.parse().map_err(|_| anyhow::anyhow!("{name}: not a number"))
+    }
+}
+
+fn say(line: &str) {
+    println!("{} jg-snapshot {line}", crate::now_unix());
+}
+
+fn read_file(path: &str) -> anyhow::Result<SnapshotFile> {
+    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("{path}: {e}"))
+}
+
+fn read_config(path: &str) -> anyhow::Result<ToolConfig> {
+    let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    toml::from_str(&text).map_err(|e| anyhow::anyhow!("{path}: {e}"))
+}
+
+/// Base, from several `--base` asked in turn, each one used only once it said `chain_id`.
+fn base_of(a: &Args, egress: crate::rpc::Egress, chain_id: u64) -> anyhow::Result<crate::l1::L1> {
+    let base = crate::l1::L1::via_any(&a.values("--base"), egress).ok_or_else(|| anyhow::anyhow!("--base is missing\n{USAGE}"))?.with_chain(chain_id);
+    let said = crate::l1::hex_u64(&base.rpc("eth_chainId", json!([]))?)?;
+    anyhow::ensure!(said == chain_id, "--base is chain {said}, not the file's request chain {chain_id}");
+    Ok(base)
+}
+
+/// The sending key of `[signer]` (the robots' signer: its write-ahead in `--state-dir`).
+fn signer_of(a: &Args, chain_id: u64) -> anyhow::Result<crate::l1tx::L1Tx> {
+    let cfg = read_config(&a.need("--config")?)?;
+    let signer = cfg.signer.ok_or_else(|| anyhow::anyhow!("--send needs [signer] in --config"))?;
+    let dir = std::path::PathBuf::from(a.need("--state-dir")?);
+    let profile = crate::Profile::of(&crate::config::robot_domain());
+    crate::private_state_dir(&dir, profile.strict())?;
+    signer.open(profile, chain_id, None, &dir)
+}
+
+/// `jg-snapshot <command> …` (see the module). The binary hardens the process first when `--send` is given.
+pub fn cli(args: &[String]) -> anyhow::Result<()> {
+    let a = Args(args);
+    let command = args.first().map(String::as_str).unwrap_or_default();
+    // the file and `--send` first: a send on Base mainnet without --mainnet is refused before anything else is read
+    let file = match command {
+        "collect" | "deposit" | "claim" => Some(read_file(&a.need("--snapshot")?)?),
+        "build" => None,
+        _ => anyhow::bail!("{USAGE}"),
+    };
+    let send = match &file {
+        Some(f) if command != "collect" => may_send(f.request.chain_id, a.has("--send"), a.has("--mainnet"))?,
+        _ => false,
+    };
+    let config = match command {
+        "collect" => Some(read_config(&a.need("--config")?)?),
+        _ => None,
+    };
+    let cosigners = config.and_then(|c| c.quorum);
+    // AN-1: every source through the robots' egress, checked before any socket (Base and the co-signers on the network)
+    let mut sources: Vec<(String, &str)> = a.0.iter().zip(a.0.iter().skip(1)).filter(|(f, _)| *f == "--base").map(|(f, u)| (f.clone(), u.as_str())).collect();
+    if let Some(q) = &cosigners {
+        sources.extend(
+            q.cosigners
+                .iter()
+                .filter(|c| crate::quorum::manual_dir(&c.url).is_none())
+                .map(|c| (format!("[[quorum.cosigners]] {}", c.name), c.url.as_str())),
+        );
+    }
+    let egress = crate::config::robot_egress(args, sources)?;
+    match (command, file) {
+        ("build", _) => {
+            let out = a.need("--out")?;
+            let chain_id = match a.value("--chain-id") {
+                Some(c) => c.parse().map_err(|_| anyhow::anyhow!("--chain-id: not a number"))?,
+                None => jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.effective_at(u64::MAX).base_return.fast.base_chain_id,
+            };
+            let w = Wanted {
+                chain_id,
+                old_wjtm: a.address("--old-wjtm")?,
+                old_bridge: a.address("--old-bridge")?,
+                minter: a.address("--minter")?,
+                bridge: a.address("--bridge")?,
+                from_block: a.number("--from-block")?,
+                block: a.number("--block")?,
+                deadline: a.value("--deadline").map(|d| d.parse()).transpose().map_err(|_| anyhow::anyhow!("--deadline: not a number"))?,
+            };
+            let urls = a.values("--base");
+            let bases: Vec<crate::l1::L1> = urls.iter().map(|u| crate::l1::L1::via(u, egress)).collect();
+            let named: Vec<(String, &dyn BaseRpc)> = urls.iter().zip(&bases).map(|(u, b)| (u.clone(), b as &dyn BaseRpc)).collect();
+            let f = build(&named, &w, &mut |l| say(l))?;
+            let mut file =
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&out).map_err(|e| anyhow::anyhow!("--out {out}: {e} (an existing file is never overwritten)"))?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&f)?)?;
+            file.sync_all()?;
+            say(&format!(
+                "WROTE {out}: root 0x{} at Base block {} ({} holders, {} µJTM), digest 0x{}, deadline {}, read from {} (set aside: {})",
+                hex::encode(f.request.root),
+                f.request.base_block,
+                f.leaves.len(),
+                f.request.total,
+                hex::encode(f.digest),
+                f.request.deadline,
+                f.endpoints.join(", "),
+                if f.set_aside.is_empty() { "none".to_string() } else { f.set_aside.join("; ") }
+            ));
+            for c in &f.contract_holders {
+                say(&format!("F-10.4 contract holder {c} (kept)"));
+            }
+            Ok(())
+        }
+        ("collect", Some(mut f)) => {
+            let path = a.need("--snapshot")?;
+            let q = cosigners.ok_or_else(|| anyhow::anyhow!("collect needs [[quorum.cosigners]] in --config"))?;
+            q.check_manual()?;
+            let names: Vec<String> = q.cosigners.iter().map(|c| c.name.clone()).collect();
+            let signers = q.signers()?;
+            let tokens = q
+                .cosigners
+                .iter()
+                .map(|c| c.token_file.as_deref().map(crate::cosign_net::load_token).transpose().map_err(|e| anyhow::anyhow!("[[quorum.cosigners]] {}: {e:#}", c.name)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let req = f.request.clone();
+            let digest = f.digest;
+            collect(
+                &mut f,
+                &names,
+                &signers,
+                &mut |i| match crate::quorum::manual_dir(&q.cosigners[i].url) {
+                    Some(dir) => {
+                        if crate::quorum::write_manual_request(dir, &digest, &req)? {
+                            say(&format!("the cold key: sign {} on epyc1 (jg-relay cosign --manual)", crate::quorum::manual_paths(dir, &digest).0.display()));
+                        }
+                        crate::quorum::read_manual_signature(dir, &digest)
+                    }
+                    None => crate::quorum::ask_http(&egress, &q.cosigners[i].url, &req, Duration::from_secs(60), tokens[i].as_deref().map(|t| t.as_str())),
+                },
+                &mut std::thread::sleep,
+                &crate::now_unix,
+                &mut |l| say(l),
+            )?;
+            crate::write_atomic(std::path::Path::new(&path), &serde_json::to_vec_pretty(&f)?)?;
+            say(&format!("WROTE {path}: {} signatures ({})", f.signatures.len(), f.signatures.iter().map(|s| hex0x(&s.signer)).collect::<Vec<_>>().join(", ")));
+            Ok(())
+        }
+        ("deposit", Some(f)) => {
+            let data = deposit_calldata(&f)?;
+            let base = base_of(&a, egress, f.request.chain_id)?;
+            say(&format!("depositRoot to the minter 0x{}: call data {}", hex::encode(f.minter), hex0x(&data)));
+            let sim = simulate(&base, &f.minter, &data);
+            match &sim {
+                Ok(()) => say("simulation (eth_call on Base, the latest block): it passes"),
+                Err(why) => say(&format!("simulation (eth_call on Base, the latest block): it REVERTS: {why}")),
+            }
+            if !send {
+                say("DRY RUN: nothing signed, nothing sent (--send sends it)");
+                return sim.map_err(|why| anyhow::anyhow!("depositRoot would revert: {why}"));
+            }
+            sim.map_err(|why| anyhow::anyhow!("depositRoot would revert: {why}: not sent"))?;
+            let tx = signer_of(&a, f.request.chain_id)?;
+            let r = tx.send(&base, &hex0x(&f.minter), &data, "depositRoot")?;
+            say(&format!("SENT depositRoot: {} mined in block {}, status {}", r.tx_hash, r.block_number, if r.status { "success" } else { "REVERTED" }));
+            anyhow::ensure!(r.status, "depositRoot reverted ({})", r.tx_hash);
+            Ok(())
+        }
+        ("claim", Some(f)) => {
+            f.snapshot()?;
+            let base = base_of(&a, egress, f.request.chain_id)?;
+            let batch = a.value("--batch").map(|b| b.parse::<usize>()).transpose().map_err(|_| anyhow::anyhow!("--batch: not a number"))?.unwrap_or(CLAIM_BATCH);
+            let (batches, skipped) = claim_batches(&f, &base, batch)?;
+            say(&format!(
+                "{} holders, {} already claimed (skipped), {} to claim in {} call(s)",
+                f.leaves.len(),
+                skipped.len(),
+                f.leaves.len() - skipped.len(),
+                batches.len()
+            ));
+            for h in &skipped {
+                say(&format!("already claimed: {}", hex0x(h)));
+            }
+            for c in &f.contract_holders {
+                say(&format!("F-10.4 contract holder {c}: its leaf is claimed as any other"));
+            }
+            let tx = if send { Some(signer_of(&a, f.request.chain_id)?) } else { None };
+            let minted_topic = crate::keccak256(b"SnapshotMinted(address,uint256)");
+            let skipped_topic = crate::keccak256(b"ClaimSkipped(address)");
+            let topic0 = |l: &serde_json::Value| l["topics"][0].as_str().and_then(|t| crate::parse32(t).ok());
+            for (k, b) in batches.iter().enumerate() {
+                let sim = simulate(&base, &f.minter, &b.data);
+                say(&format!(
+                    "claimMany {}/{} ({} holders, from {}): simulation {}",
+                    k + 1,
+                    batches.len(),
+                    b.holders.len(),
+                    hex0x(&b.holders[0]),
+                    match &sim {
+                        Ok(()) => "passes".to_string(),
+                        Err(why) => format!("REVERTS: {why}"),
+                    }
+                ));
+                let Some(tx) = &tx else {
+                    say(&format!("DRY RUN call data {}", hex0x(&b.data)));
+                    continue;
+                };
+                sim.map_err(|why| anyhow::anyhow!("claimMany {} would revert: {why}: not sent", k + 1))?;
+                let r = tx.send(&base, &hex0x(&f.minter), &b.data, &format!("claimMany-{}", k + 1))?;
+                anyhow::ensure!(r.status, "claimMany {} reverted ({})", k + 1, r.tx_hash);
+                let minted = r.logs.iter().filter(|l| topic0(l) == Some(minted_topic)).count();
+                let skipped_logs: Vec<&serde_json::Value> = r.logs.iter().filter(|l| topic0(l) == Some(skipped_topic)).collect();
+                say(&format!("SENT claimMany {}: {} mined in block {}: {minted} SnapshotMinted, {} ClaimSkipped", k + 1, r.tx_hash, r.block_number, skipped_logs.len()));
+                for l in skipped_logs {
+                    say(&format!("ClaimSkipped {}", l["topics"][1].as_str().unwrap_or_default()));
+                }
+            }
+            if !send {
+                say("DRY RUN: nothing signed, nothing sent (--send sends them)");
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!("{USAGE}"),
+    }
+}

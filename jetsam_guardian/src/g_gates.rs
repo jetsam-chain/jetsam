@@ -876,8 +876,9 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
     Ok(Gates { a, b, r, root, l_old, h_cut })
 }
 
-/// The co-signer's gate A is read again this long after each read ends (a read is minutes of L1 logs and node headers).
-pub const GATE_A_EVERY_SECS: u64 = 600;
+/// The co-signer's gate A is read again this long after each read ends (a read is minutes of L1 logs and node headers:
+/// 705 s in the rehearsal of 16/12); with the read after it, it stays below [`GATE_A_MAX_AGE_SECS`] (the lead, 19/12).
+pub const GATE_A_EVERY_SECS: u64 = 1800;
 /// The co-signer takes gate A's last verdict only this long after its read ended (older: NOT_READY).
 pub const GATE_A_MAX_AGE_SECS: u64 = 3600;
 

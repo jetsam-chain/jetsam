@@ -986,7 +986,7 @@ pub fn journal_line(
 pub fn dry_run_cli(args: &[String]) -> anyhow::Result<()> {
     let usage = || {
         anyhow!(
-            "fast-dry-run --l1 <url> --base <url> --base <url> [--base <url>…] --bridge <0x…20> --journal <file> \
+            "fast-dry-run --l1 <url> [--l1 <url>…] --base <url> --base <url> [--base <url>…] --bridge <0x…20> --journal <file> \
              [--games <n newest, 3>] [--key-label <label>] [--watch-seconds <s>] [--capture-dir <dir> --proposal-anchor <L2 block>] \
              [--parents <file: the ancestors' parents, kept>]"
         )
@@ -1004,7 +1004,10 @@ pub fn dry_run_cli(args: &[String]) -> anyhow::Result<()> {
             .filter_map(|(i, _)| args.get(i + 1).cloned())
             .collect()
     };
-    let l1 = crate::l1::L1::new(&value("--l1").ok_or_else(usage)?);
+    // F-04 (the user's GO, 18/12): several --l1 asked in turn, each used only once it said the L1's chain (M-7)
+    let l1 = crate::l1::L1::via_any(&values("--l1"), crate::rpc::Egress::Clearnet)
+        .ok_or_else(usage)?
+        .with_chain(jetsam_chain::consensus::destination::fast::FastLaneRules::CONSENSUS.l1_chain_id);
     let bases: Vec<crate::l1::L1> = values("--base")
         .iter()
         .map(|u| crate::l1::L1::new(u))

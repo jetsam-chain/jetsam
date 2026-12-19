@@ -298,3 +298,63 @@ fn newest_logs_reads_bounded_windows_from_the_latest_down() {
     assert!(l1.newest_logs("0xee", json!([TOPIC_ADVANCE_REPAID]), 20_000).unwrap().is_empty());
     assert!(seen.lock().unwrap().iter().all(|r| r["method"] != "eth_getLogs"));
 }
+
+/// F-04: several endpoints of one L1, asked in turn: a JSON-RPC error is the endpoint's ANSWER (a revert: another
+/// endpoint would say the same), never a reason to ask the next one; an endpoint that cannot be reached is one.
+#[test]
+fn f04_a_json_rpc_error_is_an_answer_and_an_unreachable_endpoint_is_passed_over() {
+    use std::io::Write;
+    // an endpoint that answers every call with a JSON-RPC error (HTTP 200)
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let reverting = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { continue };
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0xe1966bdb"}}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    let (good, seen) = endpoint(|_, _| json!("0x2105"));
+    let l1 = L1::via_any(&[reverting.clone(), good.url.clone()], crate::rpc::Egress::Clearnet).unwrap();
+    let e = format!("{:#}", l1.rpc("eth_call", json!([{"to": "0x01"}, "latest"])).unwrap_err());
+    assert!(e.contains("execution reverted") && e.contains("0xe1966bdb"), "{e}");
+    assert!(seen.lock().unwrap().is_empty(), "a revert is an answer: the next endpoint not asked");
+    // a closed port: passed over, the next one answers and is kept
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let l1 = L1::via_any(&[format!("http://{closed}"), good.url.clone()], crate::rpc::Egress::Clearnet).unwrap();
+    let first = l1.rpc("eth_chainId", json!([]));
+    assert!(matches!(&first, Ok(v) if *v == json!("0x2105")), "the closed port passed over: {first:?}");
+    assert_eq!(l1.rpc("eth_chainId", json!([])).unwrap(), json!("0x2105"));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// F-04 with M-7: several endpoints of one L1, each used only once it said the L1's chain itself: one on another chain
+/// (a URL of another network given by mistake) is passed over and never asked anything else; one endpoint alone is as
+/// before (no eth_chainId added: its caller checks it).
+#[test]
+fn f04_with_several_l1_one_on_another_chain_is_never_used() {
+    let chain = |id: &'static str| move |m: &str, _: &Value| if m == "eth_chainId" { json!(id) } else { json!("0x64") };
+    let (other, other_seen) = endpoint(chain("0x1"));
+    let (good, good_seen) = endpoint(chain("0xaa36a7"));
+    let l1 = L1::via_any(&[other.url.clone(), good.url.clone()], crate::rpc::Egress::Clearnet).unwrap().with_chain(11_155_111);
+    assert_eq!(l1.rpc("eth_blockNumber", json!([])).unwrap(), json!("0x64"));
+    assert_eq!(l1.rpc("eth_blockNumber", json!([])).unwrap(), json!("0x64"));
+    let methods = |seen: &std::sync::Mutex<Vec<Value>>| seen.lock().unwrap().iter().map(|r| r["method"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+    assert_eq!(methods(&other_seen), vec!["eth_chainId"], "the other chain's endpoint asked its chain only");
+    assert_eq!(methods(&good_seen), vec!["eth_chainId", "eth_blockNumber", "eth_blockNumber"], "its chain asked once");
+    // every endpoint on another chain: no answer, each one's reason said
+    let l1 = L1::via_any(&[other.url.clone(), other.url.clone()], crate::rpc::Egress::Clearnet).unwrap().with_chain(11_155_111);
+    let e = format!("{:#}", l1.rpc("eth_blockNumber", json!([])).unwrap_err());
+    assert!(e.contains("it is chain 1 (eth_chainId), not 11155111"), "{e}");
+    // one endpoint: as before
+    good_seen.lock().unwrap().clear();
+    let one = L1::via_any(std::slice::from_ref(&good.url), crate::rpc::Egress::Clearnet).unwrap().with_chain(1);
+    assert_eq!(one.rpc("eth_blockNumber", json!([])).unwrap(), json!("0x64"));
+    assert_eq!(methods(&good_seen), vec!["eth_blockNumber"]);
+}

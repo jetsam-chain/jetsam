@@ -597,3 +597,103 @@ fn three_hundred_dust_and_fifty_thousand_receivers_need_no_eth_call_per_address_
         m.release();
     }
 }
+
+// ---------------------------------------------------------------- F-04: the balances at B, for jg-snapshot
+
+/// F-04 (jg-snapshot builds its leaves with the co-signer's own functions): the balances at the end of block B are
+/// the scan's (the map [`LogScan::at`] builds its leaves from): the same leaves, root and sum; a scan not read through
+/// B is NOT_READY.
+#[test]
+fn the_balances_at_b_are_the_scans_own_and_give_its_root() {
+    let scan = scan_of(honest_events(), FINAL);
+    let at = scan.at(B).expect("read through B");
+    let balances = scan.balances_at(B);
+    assert_eq!(balances, Ok(BTreeMap::from([(A, 700), (H, 1_500), (C, 300)])));
+    let balances = balances.unwrap();
+    assert_eq!(root_of(&leaves_of(&balances)), at.root);
+    assert_eq!(balances.values().sum::<u128>(), at.sum);
+    // after the two mints, before the payment and the burn
+    assert_eq!(scan.balances_at(1_250), Ok(BTreeMap::from([(A, 1_000), (H, 2_000)])));
+    assert!(matches!(scan_of(honest_events(), B - 1).balances_at(B), Err(Refusal::NotReady(_))));
+}
+
+// ---------------------------------------------------------------- the lead's item 4 (19/12): the co-signer's endpoints
+
+/// A Base endpoint that never answers (down): its scan never starts.
+struct Down;
+
+impl BaseRpc for Down {
+    fn rpc(&self, method: &str, _: Value) -> anyhow::Result<Value> {
+        anyhow::bail!("{method}: connection refused")
+    }
+}
+
+fn rpc_of<T: BaseRpc + Send + Sync + 'static>(r: Arc<T>) -> Arc<dyn BaseRpc + Send + Sync> {
+    r
+}
+
+fn scanner_on(rpcs: Vec<(&str, Arc<dyn BaseRpc + Send + Sync>)>) -> Scanner {
+    let cfg = ScanConfig { chain_id: 8453, minter: MINTER, bridge: BRIDGE, from: FROM, window: 10_000, pause: Duration::from_millis(20) };
+    Scanner::spawn(rpcs.into_iter().map(|(n, r)| (n.to_string(), r)).collect(), cfg).unwrap()
+}
+
+/// Until the endpoints `live` (their indices) read through B.
+fn wait_through_b(scanner: &Scanner, live: &[usize]) {
+    let t0 = std::time::Instant::now();
+    while !live.iter().all(|i| scanner.read_to()[*i].is_some_and(|r| r >= B)) && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(live.iter().all(|i| scanner.read_to()[*i].is_some_and(|r| r >= B)), "{}", scanner.status());
+}
+
+/// The co-signer's answer to the honest root at B (its node past R, gate A GREEN), on `scanner`'s reading.
+fn answer_on(scanner: &Scanner) -> crate::cosign::Response {
+    let key = crate::l1tx::HotKey::from_bytes(&[0x42; 32]).unwrap();
+    let s = honest_request();
+    let req = crate::cosign::SnapshotRootRequest {
+        bridge: hex0x(&BRIDGE),
+        chain_id: 8453,
+        root: s.root,
+        base_block: s.base_block,
+        total: s.total.to_string(),
+        next_burn_index: s.next_burn_index,
+        paused_until: s.paused_until,
+        deadline: s.deadline,
+    };
+    let r = 73_920;
+    crate::cosign::answer_root(&key, 8453, &BRIDGE, r, Some(r), true, &req, &mut || Ok(crate::g_gates::Gate { name: "A", ..Default::default() }), &mut |at| scanner.reads_at(at))
+}
+
+/// Item 4 (the lead, 19/12): the co-signer takes Base as fast-run does: two endpoints at least read through B and
+/// agree, none disagrees; one down (its scan never started) is set aside: 3 endpoints, 1 down, 2 that agree: signed.
+/// With exactly 2 endpoints both are still needed: 1 down of 2, not signed (NOT_READY).
+#[test]
+fn three_endpoints_one_down_and_two_that_agree_sign() {
+    let live: Vec<Arc<Mock>> = (0..2).map(|_| Arc::new(Mock::new(honest_logs(), 25_000, 2_500))).collect();
+    let scanner = scanner_on(vec![("base_rpcs[0]", rpc_of(live[0].clone())), ("base_rpcs[1]", rpc_of(Arc::new(Down))), ("base_rpcs[2]", rpc_of(live[1].clone()))]);
+    wait_through_b(&scanner, &[0, 2]);
+    let a = answer_on(&scanner);
+    assert!(a.signature.is_some(), "{a:?} — {}", scanner.status());
+    let two = scanner_on(vec![("base_rpcs[0]", rpc_of(live[0].clone())), ("base_rpcs[1]", rpc_of(Arc::new(Down)))]);
+    wait_through_b(&two, &[0]);
+    let a = answer_on(&two);
+    assert!(a.signature.is_none(), "{a:?}");
+    let why = a.refusal.unwrap_or_default();
+    assert!(why.starts_with("NOT_READY") && why.contains("two independent") && why.contains("base_rpcs[1]"), "{why}");
+}
+
+/// Item 4: 3 endpoints, 1 that disagrees (another Transfer before B): nothing signed (NOT_READY, the two named).
+#[test]
+fn three_endpoints_one_that_disagrees_sign_nothing() {
+    let live: Vec<Arc<Mock>> = (0..2).map(|_| Arc::new(Mock::new(honest_logs(), 25_000, 2_500))).collect();
+    let mut other = (*honest_logs()).clone();
+    other.push((1_350, transfer_log(1_350, 0, C, D, 1)));
+    other.sort_by_key(|(b, _)| *b);
+    let other = Arc::new(Mock::new(Arc::new(other), 25_000, 2_500));
+    let scanner = scanner_on(vec![("base_rpcs[0]", rpc_of(live[0].clone())), ("base_rpcs[1]", rpc_of(other)), ("base_rpcs[2]", rpc_of(live[1].clone()))]);
+    wait_through_b(&scanner, &[0, 1, 2]);
+    let a = answer_on(&scanner);
+    assert!(a.signature.is_none(), "{a:?}");
+    let why = a.refusal.unwrap_or_default();
+    assert!(why.starts_with("MISMATCH") || (why.starts_with("NOT_READY") && why.contains("disagree") && why.contains("base_rpcs[1]")), "{why}");
+}

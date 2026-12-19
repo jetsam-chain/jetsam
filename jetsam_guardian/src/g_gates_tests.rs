@@ -610,3 +610,22 @@ fn the_last_line_says_g0_is_postponed_before_g0_and_the_alert_after() {
     let line = last_line(&gates(red("A", "deposit not minted"), Gate::named("R"), Gate::named("ROOT")), now, G0);
     assert!(line.starts_with("G0 IS POSTPONED"), "A RED, ROOT GREEN: {line}");
 }
+
+/// The measured length of one read of gate A by `g-gates` on the mainnet-sized rehearsal: its first line at
+/// 1797424632, its verdict at 1797425337, 705 s (/opt/jetsam-v17-logs/V174E1/gates-1.log, 16/12; mostly the node
+/// headers of mseed1, mseed4, mseed2).
+const GATE_A_READ_SECS_MEASURED: u64 = 705;
+
+/// The lead's decision (19/12): gate A is read again 1 800 s after the previous read ENDS; its verdict is taken up to
+/// GATE_A_MAX_AGE_SECS after a read ended, so the next read (1 800 s later, then a read as long as the measured one)
+/// must end within that age: a co-signer is never left without a fresh gate A between two reads.
+#[test]
+#[allow(clippy::assertions_on_constants)] // the relation between the constants is what is locked
+fn gate_a_is_read_every_1800_s_and_the_next_read_ends_before_the_last_is_too_old() {
+    assert_eq!(GATE_A_EVERY_SECS, 1_800);
+    assert_eq!(GATE_A_MAX_AGE_SECS, 3_600);
+    assert!(
+        GATE_A_EVERY_SECS + GATE_A_READ_SECS_MEASURED < GATE_A_MAX_AGE_SECS,
+        "{GATE_A_EVERY_SECS} s + a read of {GATE_A_READ_SECS_MEASURED} s is not within {GATE_A_MAX_AGE_SECS} s"
+    );
+}

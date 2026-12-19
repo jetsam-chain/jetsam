@@ -88,7 +88,7 @@ impl BaseRpc for crate::l1::L1 {
     }
 
     fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
-        crate::rpc::call_batch_via(&self.egress, &self.url, calls, self.timeout)
+        crate::l1::L1::batch(self, calls)
     }
 }
 

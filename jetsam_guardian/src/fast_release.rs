@@ -807,8 +807,8 @@ fn read_node(
 pub fn fast_release_cli(args: &[String]) -> anyhow::Result<()> {
     let usage = || {
         anyhow!(
-            "fast-release --key <secret file> --l1 <url> --base <url> --base <url> [--base <url>…] --node <url> \
-             (--finality <file: hex of the finality update's payload> | --beacon <url>) --game-index <i> --n <n> --owner <address> \
+            "fast-release --key <secret file> --l1 <url> [--l1 <url>…] --base <url> --base <url> [--base <url>…] --node <url> \
+             (--finality <file: hex of the finality update's payload> | --beacon <url> [--beacon <url>…]) --game-index <i> --n <n> --owner <address> \
              --amount <µJTM> [--capture-dir <dir>] [--dry-run --out <file>] [--gloas-epoch <e>] \
              [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050]"
         )
@@ -867,7 +867,9 @@ pub fn fast_release_cli(args: &[String]) -> anyhow::Result<()> {
             ))
         }
     }
-    let l1 = crate::l1::L1::via(&value("--l1").ok_or_else(usage)?, egress);
+    // F-04 (the user's GO, 18/12): several --l1 (and --beacon) asked in turn; with several, each --l1 used only once it
+    // said the L1's chain (M-7)
+    let l1 = crate::l1::L1::via_any(&values("--l1"), egress).ok_or_else(usage)?.with_chain(rules.base_return.fast.l1_chain_id);
     let bases: Vec<crate::l1::L1> = values("--base")
         .iter()
         .map(|u| crate::l1::L1::via(u, egress))
@@ -887,14 +889,10 @@ pub fn fast_release_cli(args: &[String]) -> anyhow::Result<()> {
         bridge: bridge.address,
     };
     // 1. The L1 block: the one the finality update names (the node verifies its signature).
-    let finality = match (value("--finality"), value("--beacon")) {
+    let finality = match (value("--finality"), crate::light_feed::HttpBeacons::new(values("--beacon"), egress)) {
         (Some(path), _) => crate::base_capture::hex_bytes(std::fs::read_to_string(&path)?.trim())?,
-        (None, Some(url)) => crate::light_feed::fetch_finality(
-            &crate::light_feed::HttpBeacon { url, egress },
-            &l1,
-            gloas,
-        )
-        .map_err(|e| alert(format!("no finality update: {e:#}")))?,
+        (None, Some(beacons)) => crate::light_feed::fetch_finality(&beacons, &l1, gloas)
+            .map_err(|e| alert(format!("no finality update: {e:#}")))?,
         (None, None) => return Err(usage()),
     };
     let update = LightClientFinalityUpdate::decode_payload(&finality)
