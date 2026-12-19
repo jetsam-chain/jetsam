@@ -291,23 +291,22 @@ fn h_at_a_time_is_the_highest_block_stamped_at_or_before_it() {
     assert_eq!(height_at_time(&hs, 999), None);
 }
 
-/// v1.7.4, final order G0 <= R <= G <= G0 + 95 h 50: R (at the pace slowed by 30 %) comes before G0 + 95 h 50, so that
-/// the snapshot (G, after R) is taken while the old bridge is still paused (its budget: 2 x 48 h from G0).
+/// v1.7.4, F02-P2-DESIGN.md §15: R (at the pace slowed by 30 %) comes before G0 + 85 h, so that the root (after R) is
+/// deposited while the old bridge is still paused (pause n° 2 ends near G0 + 94 h).
 #[test]
 fn gate_r_slows_the_measured_pace_by_30_percent() {
-    assert_eq!(SNAPSHOT_DEADLINE_SECS, 95 * 3600 + 50 * 60);
     // 481 blocks 180 s apart: 480 blocks in 86 400 s
     let recent: Vec<(u64, u64)> = (0..=480).map(|i| (70_000 + i, 1_000_000 + 180 * i)).collect();
     let (tip, now) = (70_480, 1_086_400);
     // R 1 000 blocks ahead: 180 000 s at 180 s, 257 142 s at 30 % slower
     let r = tip + 1_000;
     let slowed = now + 1_000 * 180 * 10 / 7;
-    let g0_ok = slowed - R_DEADLINE_SECS + 1; // limit = G0 + 90 h just above the slowed ETA
+    let g0_ok = slowed - R_DEADLINE_SECS + 1; // limit = G0 + 85 h just above the slowed ETA
     assert!(gate_r(&recent, r, g0_ok).green(), "{}", gate_r(&recent, r, g0_ok).report());
     let g0_red = slowed - R_DEADLINE_SECS;
     let red = gate_r(&recent, r, g0_red);
     assert!(!red.green(), "the ETA at the limit is RED");
-    assert!(red.red[0].contains("G0 + 90 h"), "{}", red.red[0]);
+    assert!(red.red[0].contains("G0 + 85 h"), "{}", red.red[0]);
     // at the measured pace (not slowed) this G0 would pass: the 30 % matters
     assert!(now + 1_000 * 180 < g0_red + R_DEADLINE_SECS);
     // the old limit (G0 + 120 h) would have passed it: the deadline is the pause's
@@ -316,24 +315,96 @@ fn gate_r_slows_the_measured_pace_by_30_percent() {
     assert!(!gate_r(&[], r, g0_ok).green());
 }
 
-/// F1 (security review, 17/12): R by G0 + 90 h (the lead's margin, V174_PLAN Q8.5 (e)): the snapshot after R needs
-/// the co-signers (from R on) and the old bridge still paused (G0 + 96 h at most): 6 h left for G. An R expected one
-/// block past G0 + 90 h is RED even though G0 + 95 h 50 would take it; just below is green.
+/// F1 (security review, 17/12), then §15 (the lead's decision 3 (a), 19/12): R by G0 + 85 h at the pace slowed by
+/// 30 %: the root after R needs the co-signers (from R on) and the old bridge still paused (pause n° 2 ends near
+/// G0 + 94 h). An R expected one (slowed) block past G0 + 85 h is RED even though G0 + 94 h would take it; just below
+/// is green.
 #[test]
-fn gate_r_wants_r_by_g0_plus_90_hours() {
-    assert_eq!(R_DEADLINE_SECS, 90 * 3600);
+fn gate_r_wants_r_by_g0_plus_85_hours() {
+    assert_eq!(R_DEADLINE_SECS, 85 * 3600);
     let recent: Vec<(u64, u64)> = (0..=480).map(|i| (70_000 + i, 1_000_000 + 180 * i)).collect();
     let (tip, now) = (70_480, 1_086_400);
     let r = tip + 1_000;
     let slowed = now + 1_000 * 180 * 10 / 7;
     let block = 180 * 10 / 7;
-    let g0_red = slowed - block - R_DEADLINE_SECS; // R expected one (slowed) block past G0 + 90 h
+    let g0_red = slowed - block - R_DEADLINE_SECS; // R expected one (slowed) block past G0 + 85 h
     let red = gate_r(&recent, r, g0_red);
     assert!(!red.green(), "{}", red.report());
-    assert!(red.red[0].contains("G0 + 90 h"), "{}", red.red[0]);
-    assert!(slowed < g0_red + SNAPSHOT_DEADLINE_SECS, "the old limit (G0 + 95 h 50) would have taken it");
-    let g0_ok = slowed - R_DEADLINE_SECS + 1; // just below G0 + 90 h
+    assert!(red.red[0].contains("G0 + 85 h"), "{}", red.red[0]);
+    assert!(slowed < g0_red + ROOT_SAFETY_BOUND_SECS, "the root's bound (G0 + 94 h) would have taken it");
+    let g0_ok = slowed - R_DEADLINE_SECS + 1; // just below G0 + 85 h
     assert!(gate_r(&recent, r, g0_ok).green(), "{}", gate_r(&recent, r, g0_ok).report());
+}
+
+/// §15 (the lead's decision 3 (a)): R expected at G0 + 86 h at the slowed pace is RED, and the gate says it is meant:
+/// G0 waits, nothing breaks; R expected just below G0 + 85 h is green.
+#[test]
+fn gate_r_red_at_g0_plus_86_hours_says_g0_waits() {
+    let recent: Vec<(u64, u64)> = (0..=480).map(|i| (70_000 + i, 1_000_000 + 180 * i)).collect();
+    let r = 70_480 + 1_000;
+    let slowed = 1_086_400 + 1_000 * 180 * 10 / 7;
+    let red = gate_r(&recent, r, slowed - 86 * 3600);
+    assert!(!red.green(), "R expected at G0 + 86 h: {}", red.report());
+    assert!(red.red[0].contains("G0 waits") && red.red[0].contains("nothing breaks"), "{}", red.red[0]);
+    assert!(gate_r(&recent, r, slowed - 85 * 3600 + 1).green(), "R expected just below G0 + 85 h");
+}
+
+/// §15 (the lead's decision 3 (b), 19/12): the snapshot's root is deposited before min(the old bridge's pausedUntil read
+/// now − 1 h, G0 + 94 h); past that with no root: RED, the ALERT (no root can be deposited once the old bridge's pause
+/// is over). A root deposited: GREEN whatever the time. Before G0 (g-gates decides G0): no pause of the snapshot's yet.
+#[test]
+fn gate_root_alerts_when_no_root_is_deposited_by_its_deadline() {
+    assert_eq!((ROOT_SAFETY_BOUND_SECS, ROOT_BEFORE_PAUSE_END_SECS), (94 * 3600, 3600));
+    const G0: u64 = 1_800_000_000;
+    let p1 = G0 + 48 * 3600; // pause n° 1 only
+    let g = gate_root(p1 - 1_800, G0, p1, Some(false));
+    assert!(!g.green(), "no root 30 min before the end of the pause: {}", g.report());
+    assert!(g.red[0].starts_with("ALERT") && g.red[0].contains("stop everything") && g.red[0].contains("OldBridgeNotPaused"), "{}", g.red[0]);
+    assert!(gate_root(p1 - 3_601, G0, p1, Some(false)).green(), "before the deadline, no root yet");
+    assert!(!gate_root(p1 - 3_600, G0, p1, Some(false)).green(), "at the deadline");
+    assert!(gate_root(p1 + 10 * 3600, G0, p1, Some(true)).green(), "a root deposited: GREEN even after the deadline");
+    // pause n° 2: pausedUntil − 1 h later than G0 + 94 h, min() takes G0 + 94 h
+    let p2 = G0 + 96 * 3600;
+    assert!(gate_root(G0 + 94 * 3600 - 1, G0, p2, Some(false)).green());
+    let g = gate_root(G0 + 94 * 3600, G0, p2, Some(false));
+    assert!(!g.green() && g.red[0].starts_with("ALERT"), "G0 + 94 h, before pausedUntil − 1 h: {}", g.report());
+    // whether a root is deposited not read (no new_bridge, or its genesis not installed): RED past the deadline only
+    assert!(!gate_root(p1, G0, p1, None).green());
+    assert!(gate_root(G0 + 3600, G0, p1, None).green());
+    // before G0: the old bridge never paused, or a pause that ended before G0, is not the snapshot's: G0 + 94 h
+    assert!(gate_root(G0 - 3600, G0, 0, None).green(), "{}", gate_root(G0 - 3600, G0, 0, None).report());
+    assert!(gate_root(G0 - 3600, G0, G0 - 7 * 24 * 3600, None).green());
+}
+
+/// The lead's decision 1 (19/12): the co-signer's gate A is `read` again in its own thread; its last verdict is given
+/// as it is (GREEN or RED) only while fresh; not read yet, a read that failed, or too old: NOT_READY.
+#[test]
+fn gate_a_is_read_again_in_its_own_thread_and_taken_only_fresh() {
+    use crate::cosign::Refusal;
+    let wait = |w: &GateAWatch| {
+        let t0 = std::time::Instant::now();
+        while !w.done() && t0.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let red = Gate { name: "A", red: vec!["deposit 0x03 at 22: NOT minted".into()], ..Default::default() };
+    let w = GateAWatch::spawn(move || Ok(red.clone()), std::time::Duration::from_millis(20)).unwrap();
+    wait(&w);
+    let now = crate::now_unix();
+    assert!(matches!(w.current(now), Ok(g) if g.red == vec!["deposit 0x03 at 22: NOT minted".to_string()]), "{:?}", w.current(now));
+    assert!(matches!(w.current(now + GATE_A_MAX_AGE_SECS + 60), Err(Refusal::NotReady(why)) if why.contains("too old")), "{:?}", w.current(now + GATE_A_MAX_AGE_SECS + 60));
+    let failing = GateAWatch::spawn(|| anyhow::bail!("the L1 endpoint is down"), std::time::Duration::from_millis(20)).unwrap();
+    wait(&failing);
+    assert!(matches!(failing.current(now), Err(Refusal::NotReady(why)) if why.contains("the L1 endpoint is down")), "{:?}", failing.current(now));
+    // before its first read ends
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = std::sync::Mutex::new(rx);
+    let slow = GateAWatch::spawn(move || {
+        let _ = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+        anyhow::bail!("ended")
+    }, std::time::Duration::from_millis(20)).unwrap();
+    assert!(matches!(slow.current(now), Err(Refusal::NotReady(why)) if why.contains("not read yet")), "{:?}", slow.current(now));
+    drop(tx);
 }
 
 /// The lead's rule (15/12): the old wJTM's supply is exactly the real deposits minted less the burns; one wJTM more

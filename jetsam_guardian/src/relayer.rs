@@ -2165,6 +2165,11 @@ pub struct CosignConfig {
     /// [`crate::snapshot::DEFAULT_LOGS_WINDOW`].
     #[serde(default)]
     pub logs_window: Option<u64>,
+    /// v1.7.4 P2 (§6 (7), the lead's decision 1, 19/12): the `gates.toml` of `g-gates` (its old bridge, its archive, its
+    /// nodes): gate A is read with it as `g-gates` reads it, again and again in its own thread, and a snapshot root is
+    /// signed only with gate A GREEN. Without it, no snapshot root is signed.
+    #[serde(default)]
+    pub gates_config: Option<PathBuf>,
 }
 
 /// A loopback node URL (`http://127.0.0.1:…`, `http://localhost:…`, `http://[::1]:…`): a co-signer's own node.

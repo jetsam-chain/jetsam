@@ -354,6 +354,67 @@ fn base_at(b: u64) -> Result<Vec<EndpointAtB>, Refusal> {
     Ok((0..2).map(|i| EndpointAtB { name: format!("base_rpcs[{i}]"), finalized: b + 100, scan: scan.clone(), at }).collect())
 }
 
+/// Gate A GREEN (§6 (7)).
+fn green_a() -> Result<crate::g_gates::Gate, Refusal> {
+    Ok(crate::g_gates::Gate { name: "A", ..Default::default() })
+}
+
+/// Gate A as `g-gates` judges it (`g_gates::gate_a`), its other inputs green, for the minter's last record `recorded`.
+fn gate_a_with(recorded: Option<crate::g_gates::Recorded>) -> crate::g_gates::Gate {
+    use crate::g_gates::{gate_a, Supply};
+    let supply = Supply { total_supply: 0, burned: 0, burns: 0, first_burn_index: 1, next_burn_index: 1, recorded };
+    gate_a(&BTreeMap::new(), 0, 0, true, &std::collections::BTreeSet::new(), &[], &[], Some(supply), Some(0), &|_| Ok(true))
+}
+
+/// §6 (7), the lead's decision 1 (19/12): the root is signed only with gate A GREEN as `g-gates` judges it (the same
+/// `g_gates::gate_a`), asked once point 7 holds and before Base is read. Recorded under a pause the old bridge has since
+/// rewritten (pause n° 2): RED, refused. Not recorded: gate A stays GREEN (g-gates runs before the record, §15), and
+/// the verdict refuses the root (no GenesisSupplyRecorded at or before B).
+#[test]
+fn the_root_is_signed_only_with_gate_a_green() {
+    use crate::g_gates::Recorded;
+    let key = HotKey::from_bytes(&rep(0x42)).unwrap();
+    let bridge = [0x11u8; 20];
+    let req = root_req();
+    let r = 73_920;
+    let asked = std::cell::Cell::new(0);
+    let mut base = |b: u64| {
+        asked.set(asked.get() + 1);
+        base_at(b)
+    };
+    let gates = std::cell::Cell::new(0);
+    let stale = gate_a_with(Some(Recorded { supply: 0, paused_until: PAUSED_UNTIL - 46 * 3600, old_paused_until: PAUSED_UNTIL }));
+    assert!(!stale.green(), "{}", stale.report());
+    let before = answer_root(&key, 8453, &bridge, r - 1, Some(r), true, &req, &mut || { gates.set(gates.get() + 1); Ok(stale.clone()) }, &mut base);
+    assert!(before.refusal.unwrap().contains("before R"));
+    assert_eq!(gates.get(), 0, "gate A asked only once point 7 holds");
+    let red = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut || Ok(stale.clone()), &mut base);
+    assert_eq!(red.signature, None, "gate A RED: nothing signed");
+    let why = red.refusal.unwrap();
+    assert!(why.starts_with("NOT_READY gate A is RED") && why.contains("recordGenesisSupply again"), "{why}");
+    assert_eq!(asked.get(), 0, "Base not read with gate A RED");
+    // gate A not read (no [cosign] gates_config, its read failed, or too old): refused
+    let unread = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut || Err(Refusal::NotReady("gate A not read".into())), &mut base);
+    assert_eq!((unread.signature, unread.refusal.as_deref()), (None, Some("NOT_READY gate A not read")));
+    // not recorded: gate A GREEN, the root refused by the verdict
+    let unrecorded = gate_a_with(None);
+    assert!(unrecorded.green(), "{}", unrecorded.report());
+    let mut no_record = |b: u64| {
+        base_at(b).map(|mut eps| {
+            for e in &mut eps {
+                e.scan.record = None;
+            }
+            eps
+        })
+    };
+    let a = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut || Ok(unrecorded.clone()), &mut no_record);
+    assert_eq!((a.signature, a.refusal.as_deref()), (None, Some("MISMATCH baseBlock: no GenesisSupplyRecorded at or before it")));
+    // recorded under the pause in force: GREEN, signed
+    let fresh = gate_a_with(Some(Recorded { supply: 0, paused_until: PAUSED_UNTIL, old_paused_until: PAUSED_UNTIL }));
+    assert!(fresh.green(), "{}", fresh.report());
+    assert!(answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut || Ok(fresh.clone()), &mut base).signature.is_some());
+}
+
 /// §6 (7): the co-signer signs the root only at or above R (its own node's tip), caught up; Base is read only then.
 #[test]
 fn the_root_is_signed_only_from_r_on() {
@@ -366,18 +427,18 @@ fn the_root_is_signed_only_from_r_on() {
         asked.set(asked.get() + 1);
         base_at(b)
     };
-    let before = answer_root(&key, 8453, &bridge, r - 1, Some(r), true, &req, &mut base);
+    let before = answer_root(&key, 8453, &bridge, r - 1, Some(r), true, &req, &mut green_a, &mut base);
     assert_eq!(before.signature, None);
     assert!(before.refusal.as_deref().unwrap().starts_with("NOT_READY before R"), "{before:?}");
-    let behind = answer_root(&key, 8453, &bridge, r, Some(r), false, &req, &mut base);
+    let behind = answer_root(&key, 8453, &bridge, r, Some(r), false, &req, &mut green_a, &mut base);
     assert!(behind.refusal.as_deref().unwrap().starts_with("NOT_READY"));
     assert_eq!(asked.get(), 0, "Base not read before R or while the chain is read");
-    let at = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut base);
+    let at = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut green_a, &mut base);
     let sig: [u8; 65] = hex::decode(at.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
     assert_eq!(signer_of(&root_snapshot_digest(8453, &bridge, &req.snapshot().unwrap()), &sig).unwrap(), key.address());
     assert_eq!(asked.get(), 1);
-    assert!(answer_root(&key, 8453, &bridge, r + 10_000, Some(r), true, &req, &mut base).signature.is_some());
-    let unread = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut |_| Err(Refusal::NotReady("eth_call failed".into())));
+    assert!(answer_root(&key, 8453, &bridge, r + 10_000, Some(r), true, &req, &mut green_a, &mut base).signature.is_some());
+    let unread = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut green_a, &mut |_| Err(Refusal::NotReady("eth_call failed".into())));
     assert!(unread.signature.is_none() && unread.refusal.unwrap().starts_with("NOT_READY"), "Base not read: no signature");
 }
 
@@ -387,7 +448,7 @@ fn the_root_is_signed_only_from_r_on() {
 fn a_root_request_the_contract_would_refuse_is_never_signed() {
     let key = HotKey::from_bytes(&rep(0x42)).unwrap();
     let bridge = [0x11u8; 20];
-    let refused = |tip, r, req: &SnapshotRootRequest| answer_root(&key, 8453, &bridge, tip, r, true, req, &mut base_at).refusal;
+    let refused = |tip, r, req: &SnapshotRootRequest| answer_root(&key, 8453, &bridge, tip, r, true, req, &mut green_a, &mut base_at).refusal;
     let ok = root_req();
     assert!(refused(100, None, &ok).unwrap().contains("switches to no snapshot"), "no R in this build for this bridge");
     assert!(refused(100, Some(50), &SnapshotRootRequest { chain_id: 1, ..ok.clone() }).unwrap().contains("bridge or chain id"));
@@ -438,22 +499,22 @@ fn the_cold_key_signs_by_hand_only_its_chains_point_and_only_when_confirmed() {
     let cp = honest_at(&c, &index, 60);
     let req = ManualRequest::Checkpoint(request(cp));
     let shown = RefCell::new(Vec::<String>::new());
-    let no = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut unread, &mut FakeNode::v174(), &mut |s| { shown.borrow_mut().push(s.to_string()); false });
+    let no = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut green_a, &mut unread, &mut FakeNode::v174(), &mut |s| { shown.borrow_mut().push(s.to_string()); false });
     assert!(no.signature.is_none() && no.refusal.as_deref().unwrap().contains("did not confirm"), "{no:?}");
     assert_eq!(shown.borrow().len(), 1);
     let s = &shown.borrow()[0];
     assert!(s.contains("Point de contrôle") && s.contains(&format!("hauteur {}", cp.height)) && s.contains(&format!("hauteur verrouillée {}", cp.locked_height)), "{s}");
     assert!(s.contains(&hex::encode(manual_digest(&req).unwrap())), "the digest shown: {s}");
-    let yes = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut unread, &mut FakeNode::v174(), &mut |_| true);
+    let yes = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &req, &mut green_a, &mut unread, &mut FakeNode::v174(), &mut |_| true);
     let sig: [u8; 65] = hex::decode(yes.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
     assert_eq!(signer_of(&manual_digest(&req).unwrap(), &sig).unwrap(), key.address());
     let mut bad = cp;
     bad.deposit_root = [9; 32];
     let asked = std::cell::Cell::new(false);
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &ManualRequest::Checkpoint(request(bad)), &mut unread, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, None, &ManualRequest::Checkpoint(request(bad)), &mut green_a, &mut unread, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert_eq!(r.refusal.as_deref(), Some("MISMATCH depositRoot"));
     assert!(!asked.get(), "never shown to the operator");
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, None, &req, &mut unread, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), false, None, &req, &mut green_a, &mut unread, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(r.refusal.unwrap().starts_with("NOT_READY") && !asked.get(), "its chain still read");
 }
 
@@ -468,7 +529,7 @@ fn the_cold_key_signs_the_snapshot_root_by_hand_from_r_on() {
     sr.bridge = format!("0x{}", hex::encode(BRIDGE));
     let req = ManualRequest::Snapshot(sr.clone());
     let asked = std::cell::Cell::new(false);
-    let early = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip + 1), &req, &mut base_at, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
+    let early = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip + 1), &req, &mut green_a, &mut base_at, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(early.refusal.unwrap().contains("before R") && !asked.get());
     let mut not_paused = |b: u64| {
         base_at(b).map(|mut eps| {
@@ -478,10 +539,14 @@ fn the_cold_key_signs_the_snapshot_root_by_hand_from_r_on() {
             eps
         })
     };
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut not_paused, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut green_a, &mut not_paused, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(r.refusal.unwrap().contains("not paused") && !asked.get(), "Base's checks come before the operator");
+    // the lead's decision 1: gate A RED (as g-gates judges it) refuses by hand too, the operator never asked
+    let stale = gate_a_with(Some(crate::g_gates::Recorded { supply: 0, paused_until: PAUSED_UNTIL - 46 * 3600, old_paused_until: PAUSED_UNTIL }));
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut || Ok(stale.clone()), &mut base_at, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
+    assert!(r.signature.is_none() && !asked.get(), "gate A RED: refused before the operator: {r:?}");
     let shown = RefCell::new(String::new());
-    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut base_at, &mut FakeNode::v174(), &mut |s| { *shown.borrow_mut() = s.to_string(); true });
+    let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut green_a, &mut base_at, &mut FakeNode::v174(), &mut |s| { *shown.borrow_mut() = s.to_string(); true });
     assert!(r.signature.is_some(), "{r:?}");
     let s = shown.borrow();
     assert!(s.contains("Racine de l'ancien wJTM") && s.contains(&format!("bloc Base B {B_BLOCK}")) && s.contains("total 2500 µJTM") && s.contains(&hex::encode(ROOT)), "{s}");

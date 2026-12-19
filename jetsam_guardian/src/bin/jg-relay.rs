@@ -228,6 +228,9 @@ struct CosignService {
     old_wjtm_from: Option<u64>,
     scanner: Option<snapshot::Scanner>,
     scan_logged: (u64, String),
+    /// P2 (§6 (7), the lead's decision 1): gate A read as `g-gates` reads it (`[cosign] gates_config`), in its own
+    /// thread (None: not configured, no snapshot root is signed).
+    gate_a: Option<jetsam_guardian::g_gates::GateAWatch>,
     /// I1 (17/12): R, its crossing pins once declared, and the block at R last found tagged.
     past_r: cosign::PastR,
     chain_id: u64,
@@ -248,6 +251,14 @@ impl CosignService {
             (None, _) => Err(cosign::Refusal::NotReady("[cosign] old_wjtm_from_block is not configured: no snapshot root is signed".into())),
             (_, None) => Err(cosign::Refusal::NotReady("no scan of the old wJTM: this build has no snapshot minter for this bridge".into())),
             (_, Some(s)) => s.reads_at(b),
+        }
+    }
+
+    /// P2 (§6 (7)): gate A now, as its thread last read it, or why not.
+    fn gate_a_now(&self) -> Result<jetsam_guardian::g_gates::Gate, cosign::Refusal> {
+        match &self.gate_a {
+            None => Err(cosign::Refusal::NotReady("[cosign] gates_config is not configured: gate A is not read, no snapshot root is signed".into())),
+            Some(w) => w.current(now_unix()),
         }
     }
 }
@@ -1271,7 +1282,7 @@ impl Relay {
                 let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
                 let r = cosign::switch_height(rotations, &c.bridge);
                 let tip = self.chain.tip_height();
-                let a = cosign::answer_root(&c.key, c.chain_id, &c.bridge, tip, r, self.caught_up, &req, &mut |b| c.base_at(b));
+                let a = cosign::answer_root(&c.key, c.chain_id, &c.bridge, tip, r, self.caught_up, &req, &mut || c.gate_a_now(), &mut |b| c.base_at(b));
                 log(&format!(
                     "cosign: snapshot root 0x{} at Base block {}, total {} µJTM, N_G {}, pausedUntil {}, deadline {} (tip {tip}, R {}): {}",
                     hex::encode(req.root),
@@ -1779,7 +1790,26 @@ fn run() -> anyhow::Result<()> {
                     None
                 }
             };
-            Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, scanner, scan_logged: (0, String::new()), past_r, chain_id, bridge, gl: None, served: (0, 0) })
+            // P2 (§6 (7), the lead's decision 1): gate A read as g-gates reads it, in its own thread, apart from the requests
+            let gate_a = match &x.gates_config {
+                None => {
+                    log("COSIGN gate A: [cosign] gates_config is not configured: no snapshot root is signed");
+                    None
+                }
+                Some(path) => {
+                    let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("[cosign] gates_config {}: {e}: jg-relay does not start", path.display()))?;
+                    let gates: jetsam_guardian::g_gates::GatesConfig = toml::from_str(&text).map_err(|e| anyhow::anyhow!("[cosign] gates_config {}: {e}: jg-relay does not start", path.display()))?;
+                    log(&format!(
+                        "COSIGN gate A: read as g-gates reads it ({}), every {} s apart from the requests; a snapshot root is signed only with it GREEN, read at most {} s before",
+                        path.display(),
+                        jetsam_guardian::g_gates::GATE_A_EVERY_SECS,
+                        jetsam_guardian::g_gates::GATE_A_MAX_AGE_SECS
+                    ));
+                    let read = move || jetsam_guardian::g_gates::read(&gates, &|_| {}).map(|g| g.a);
+                    Some(jetsam_guardian::g_gates::GateAWatch::spawn(read, Duration::from_secs(jetsam_guardian::g_gates::GATE_A_EVERY_SECS))?)
+                }
+            };
+            Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, scanner, scan_logged: (0, String::new()), gate_a, past_r, chain_id, bridge, gl: None, served: (0, 0) })
         }
     };
     let mut r = Relay {
@@ -1884,11 +1914,19 @@ fn manual_sign(r: &mut Relay, request: &std::path::Path, signature: &std::path::
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
+        // the lead's decision 1: gate A's first read (g-gates') ended
+        if let Some(w) = r.cosign.as_ref().and_then(|c| c.gate_a.as_ref()) {
+            eprintln!("Lecture de la porte A (comme g-gates : ancien pont, archive, nœuds)…");
+            while !w.done() {
+                anyhow::ensure!(!STOP.load(Ordering::SeqCst), "arrêté : rien n'est signé");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
     }
     let c = r.cosign.as_ref().ok_or_else(|| anyhow::anyhow!("no co-signing key"))?;
     let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
     let switch = cosign::switch_height(rotations, &c.bridge);
-    let a = cosign::answer_manual(&c.key, c.chain_id, &c.bridge, &r.chain, &r.archive.index, c.gl, r.caught_up, switch, &req, &mut |b| c.base_at(b), &mut cosign::Nodes { nodes: &r.nodes, chain: &r.chain }, &mut |summary| {
+    let a = cosign::answer_manual(&c.key, c.chain_id, &c.bridge, &r.chain, &r.archive.index, c.gl, r.caught_up, switch, &req, &mut || c.gate_a_now(), &mut |b| c.base_at(b), &mut cosign::Nodes { nodes: &r.nodes, chain: &r.chain }, &mut |summary| {
         eprintln!("\n{summary}\n\nTape OUI (en majuscules) puis Entrée pour signer ; n'importe quoi d'autre refuse :");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "OUI"

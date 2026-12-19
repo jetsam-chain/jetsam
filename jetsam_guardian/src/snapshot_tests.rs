@@ -277,6 +277,26 @@ fn each_mismatch_at_b_is_refused() {
     assert_eq!(mismatch(verdict(&dup, &honest_eps())), "root: not the tree of the holders at baseBlock");
 }
 
+/// §6 (2), the lead's decision 2 (19/12): depositRoot reverts PauseChanged unless the old bridge's pausedUntil is both
+/// the last record's (recordedPausedUntil) and the signed one: a root is signed only when the last
+/// GenesisSupplyRecorded's pausedUntil is the old bridge's at B, which is the request's.
+#[test]
+fn a_record_made_under_another_pause_than_the_one_at_b_is_refused() {
+    let req = honest_request();
+    let mut earlier = honest_events();
+    for e in &mut earlier {
+        if let Event::Record(r, _) = e {
+            r.paused_until = PAUSED_UNTIL - 46 * 3600;
+        }
+    }
+    let eps = [endpoint("e0", earlier.clone(), at_b(2_500)), endpoint("e1", earlier, at_b(2_500))];
+    assert_eq!(mismatch(verdict(&req, &eps)), "pausedUntil: not the last GenesisSupplyRecorded's (depositRoot would revert PauseChanged)");
+    // the record made again under the pause in force: signed
+    assert_eq!(verdict(&req, &honest_eps()), Ok(()));
+    // the request's pausedUntil is still the old bridge's at B
+    assert_eq!(mismatch(verdict(&RootSnapshot { paused_until: PAUSED_UNTIL + 1, ..req }, &honest_eps())), "pausedUntil: not the old bridge's at baseBlock");
+}
+
 /// §6 (6): the deadline at most 6 h after the time of block B.
 #[test]
 fn the_deadline_is_at_most_6_hours_after_block_b() {
@@ -561,7 +581,7 @@ fn three_hundred_dust_and_fifty_thousand_receivers_need_no_eth_call_per_address_
         deadline: TIME_B + 3_600,
     };
     let r = 73_920;
-    let answer = crate::cosign::answer_root(&key, 8453, &BRIDGE, r, Some(r), true, &req, &mut |at| scanner.reads_at(at));
+    let answer = crate::cosign::answer_root(&key, 8453, &BRIDGE, r, Some(r), true, &req, &mut || Ok(crate::g_gates::Gate { name: "A", ..Default::default() }), &mut |at| scanner.reads_at(at));
     assert!(answer.signature.is_some(), "{answer:?} — {}", scanner.status());
     let sig: [u8; 65] = hex::decode(answer.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
     let signed = req.snapshot().unwrap();

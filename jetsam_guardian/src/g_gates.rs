@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 the Jetsam developers.
 
-//! v1.7.4: the gates of G0, read only (`jg-relay g-gates --config gates.toml`). Final order (jetsamDEV, 15/12):
-//! G0 <= R <= G <= G0 + 95 h 50 — G0 the new bridge deployed with its genesis at L_new = L_old and the old bridge
-//! paused (before the release), R the switch height, G the snapshot (`snapshot()`, after R, while the old bridge is
-//! still paused). G0 goes ahead only when every gate is GREEN; a RED gate postpones G0.
+//! v1.7.4: the gates of G0, read only (`jg-relay g-gates --config gates.toml`). Order (F02-P2-DESIGN.md §15, the lead's
+//! decision 18/12): G0 <= R <= B, the snapshot's root deposited during the old bridge's pause — G0 the new bridge
+//! deployed with its genesis at L_new = L_old, then the old bridge's pause n° 1 (48 h) and the record of its supply;
+//! pause n° 2 near G0 + 46 h (pausedUntil near G0 + 94 h), the record made again; R the switch height; B a finalized
+//! Base block after R, its root co-signed and deposited (`depositRoot`, refused once the pause is over). G0 goes ahead
+//! only when every gate is GREEN; a RED gate postpones G0. The co-signers sign a root only with gate A GREEN, read as
+//! here ([`read`], [`GateAWatch`]).
 //!
 //! * A: every deposit up to L_old (the locked height of the old bridge's final point, which is also its tip) is
 //!   minted on the old bridge (`isMinted`). The deposits come from a relayer's archive of bodies (the only source
@@ -14,12 +17,19 @@
 //! * B: no deposit in ]L_old ; H(G0 − 24 h)], read on at least two nodes (`getDepositBlock`) and in the archive; a
 //!   node's "no deposit" is believed only if it served every deposit block of the archive it should still hold.
 //! * R: the switch height R, at the chain's measured pace slowed by 30 %, comes after G0 (not reached yet) and before
-//!   G0 + 90 h ([`R_DEADLINE_SECS`], security review F1): the snapshot (after R) needs the old bridge paused, 2 x 48 h
-//!   from G0 at most ([`SNAPSHOT_DEADLINE_SECS`] = G0 + 95 h 50), so R leaves it 6 h.
+//!   G0 + 85 h ([`R_DEADLINE_SECS`], §15): the root (after R) needs the old bridge paused, over near G0 + 94 h. An R
+//!   expected later is RED on purpose: G0 waits, nothing breaks.
+//! * ROOT: once its deadline is reached, min(the old bridge's `pausedUntil` read now − 1 h, G0 + 94 h)
+//!   ([`gate_root`], §15), the snapshot's root is deposited; else the ALERT (no root can be deposited once the pause
+//!   is over).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::checkpoint::Checkpoint;
+use crate::cosign::Refusal;
 use crate::fill::FoundDeposit;
 use crate::relayer::Body;
 
@@ -404,17 +414,15 @@ pub fn height_at_time(headers: &[(u64, u64)], t: u64) -> Option<u64> {
     headers.iter().filter(|(_, ts)| *ts <= t).map(|(h, _)| *h).max()
 }
 
-/// The snapshot's deadline after G0: the old bridge's two pauses of 48 h (its budget), less 10 minutes.
-pub const SNAPSHOT_DEADLINE_SECS: u64 = 95 * 3600 + 50 * 60;
-
-/// R's deadline after G0 (security review F1, the lead's decision 17/12): G0 + 90 h, so that the snapshot G (after
-/// R: the co-signers sign it from R on) has 6 h before the old bridge's pause is over (G0 + 96 h at most).
-pub const R_DEADLINE_SECS: u64 = 90 * 3600;
+/// R's deadline after G0 (F02-P2-DESIGN.md §15, the lead's decision 19/12): G0 + 85 h at the pace slowed by 30 %, so
+/// that the root (after R: the co-signers sign it from R on) is deposited before the old bridge's pause n° 2 is over
+/// (near G0 + 94 h).
+pub const R_DEADLINE_SECS: u64 = 85 * 3600;
 
 /// Gate R (see the module): `recent` = (height, timestamp) of the chain's last blocks (480 or so, increasing), `g0`
 /// the planned G0 (unix seconds).
 pub fn gate_r(recent: &[(u64, u64)], r: u64, g0: u64) -> Gate {
-    let mut gate = Gate::named("R (the switch height comes after G0 and before G0 + 90 h at a pace 30 % slower)");
+    let mut gate = Gate::named("R (the switch height comes after G0 and before G0 + 85 h at a pace 30 % slower)");
     let (Some(first), Some(last)) = (recent.first(), recent.last()) else {
         gate.red.push("no header read".into());
         return gate;
@@ -433,7 +441,7 @@ pub fn gate_r(recent: &[(u64, u64)], r: u64, g0: u64) -> Gate {
     let eta = last.1 as u128 + (r - last.0) as u128 * span * 10 / (blocks * 7);
     let limit = g0 as u128 + R_DEADLINE_SECS as u128;
     gate.notes.push(format!(
-        "measured {:.1} s a block over {} blocks; R = {r} expected at {} at that pace slowed by 30 %, limit G0 + 90 h = {}",
+        "measured {:.1} s a block over {} blocks; R = {r} expected at {} at that pace slowed by 30 %, limit G0 + 85 h = {}",
         span as f64 / blocks as f64,
         blocks,
         eta,
@@ -441,8 +449,39 @@ pub fn gate_r(recent: &[(u64, u64)], r: u64, g0: u64) -> Gate {
     ));
     if eta >= limit {
         gate.red.push(format!(
-            "R is expected at {eta}, not before G0 + 90 h = {limit}: the snapshot (after R) would not have its 6 h before the old bridge's pause is over (G0 + 96 h)"
+            "R is expected at {eta} at the pace slowed by 30 %, not before G0 + 85 h = {limit}: G0 waits, as intended (nothing breaks: \
+             G0 goes ahead once R is expected before G0 + 85 h); the root (after R) must be deposited before the old bridge's pause \
+             n° 2 is over (near G0 + 94 h, F02-P2-DESIGN.md §15)"
         ));
+    }
+    gate
+}
+
+/// §15: the root's fixed safety bound after G0 (the old bridge's pause n° 2 ends near G0 + 94 h).
+pub const ROOT_SAFETY_BOUND_SECS: u64 = 94 * 3600;
+/// §15: the root is deposited at least this long before the old bridge's pause is over.
+pub const ROOT_BEFORE_PAUSE_END_SECS: u64 = 3600;
+
+/// Gate ROOT (see the module, F02-P2-DESIGN.md §15; the lead's decision 19/12): at `now`, for the planned `g0`, the old
+/// bridge's `pausedUntil` read now (`old_paused_until`; a pause that ends at or before G0 is not the snapshot's: no
+/// bound from it) and whether the minter holds a root (`root`: its `snapshotBurnIndex` is not 0; None: not read).
+pub fn gate_root(now: u64, g0: u64, old_paused_until: u64, root: Option<bool>) -> Gate {
+    let mut gate = Gate::named("ROOT (the snapshot's root is deposited before min(the old bridge's pausedUntil - 1 h, G0 + 94 h))");
+    let bound = g0.saturating_add(ROOT_SAFETY_BOUND_SECS);
+    let deadline = if old_paused_until > g0 { bound.min(old_paused_until.saturating_sub(ROOT_BEFORE_PAUSE_END_SECS)) } else { bound };
+    gate.notes.push(format!("the root's deadline: {deadline} (the old bridge paused until {old_paused_until}, G0 + 94 h = {bound}); now {now}"));
+    match root {
+        Some(true) => gate.notes.push("the snapshot's root is deposited (the minter's snapshotBurnIndex is not 0)".into()),
+        _ if now < deadline => gate.notes.push(format!(
+            "no root deposited yet ({}): {} s left",
+            if root.is_none() { "not read: no new_bridge, or its genesis not installed" } else { "the minter's snapshotBurnIndex is 0" },
+            deadline - now
+        )),
+        _ => gate.red.push(format!(
+            "ALERT: no snapshot root deposited{} and its deadline {deadline} has passed (now {now}): stop everything and warn the team lead; \
+             no root can be deposited once the old bridge's pause is over (depositRoot reverts OldBridgeNotPaused) (F02-P2-DESIGN.md §15)",
+            if root.is_none() { " (not read: no new_bridge, or its genesis not installed)" } else { "" }
+        )),
     }
     gate
 }
@@ -513,17 +552,43 @@ fn word_u64(data: &[u8], i: usize) -> u64 {
     u64::from_be_bytes(w[24..].try_into().expect("8 bytes"))
 }
 
+/// The gates as [`read`] judges them, and what the line of ALL GATES GREEN says.
+pub struct Gates {
+    pub a: Gate,
+    pub b: Gate,
+    pub r: Gate,
+    pub root: Gate,
+    pub l_old: u64,
+    pub h_cut: Option<u64>,
+}
+
 /// `jg-relay g-gates --config gates.toml`: prints each gate, GREEN or RED; an error (exit 1) unless all are GREEN.
-/// Reads only: the L1 (`eth_call`, `eth_getLogs`), the nodes (headers, `getDepositBlock`), the archive's files.
 pub fn cli(args: &[String]) -> anyhow::Result<()> {
-    use crate::observer::NodeSource;
     let path = args.iter().position(|a| a == "--config").and_then(|i| args.get(i + 1)).ok_or_else(|| anyhow::anyhow!("g-gates --config <gates.toml>"))?;
     let cfg: GatesConfig = toml::from_str(&std::fs::read_to_string(path)?)?;
+    let gates = read(&cfg, &|m: &str| eprintln!("{} g-gates {m}", crate::now_unix()))?;
+    let all = [gates.a, gates.b, gates.r, gates.root];
+    for g in &all {
+        print!("{}", g.report());
+    }
+    if all.iter().all(Gate::green) {
+        println!("ALL GATES GREEN: G0 may go ahead (L_old = {}, H(G0 - 24 h) = {})", gates.l_old, gates.h_cut.map_or("?".into(), |h| h.to_string()));
+        Ok(())
+    } else {
+        println!("G0 IS POSTPONED: {} gate(s) RED", all.iter().filter(|g| !g.green()).count());
+        anyhow::bail!("a gate is RED")
+    }
+}
+
+/// The gates of `cfg`, read and judged (`say`: what is read, as it goes). Reads only: the L1 (`eth_call`,
+/// `eth_getLogs`), the nodes (headers, `getDepositBlock`), the archive's files. The co-signer reads gate A with it
+/// ([`GateAWatch`], the lead's decision 1, 19/12).
+pub fn read(cfg: &GatesConfig, say: &dyn Fn(&str)) -> anyhow::Result<Gates> {
+    use crate::observer::NodeSource;
     let domain = crate::Domain { network: crate::parse32(&cfg.network)?, l1_chain_id: cfg.l1_chain_id, l1_bridge: crate::fill::parse20(&cfg.old_bridge)? };
     let sources = cfg.nodes.iter().map(|n| (format!("node {}", n.name), n.rpc.as_str())).chain(std::iter::once(("l1_rpc".to_string(), cfg.l1_rpc.as_str())));
     let egress = crate::config::checked_egress(&cfg.egress, Some(&domain), sources)?;
     let rules = jetsam_chain::consensus::vault::VaultRules::current();
-    let say = |m: &str| eprintln!("{} g-gates {m}", crate::now_unix());
 
     // the old bridge
     let l1 = crate::l1::L1::via(&cfg.l1_rpc, egress.clone());
@@ -573,24 +638,28 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         cfg.first_burn_index
     );
     // the supply the new bridge's minter recorded (its genesis installed; P2: recordGenesisSupply is decoupled from
-    // initGenesis, read once called: recordedPausedUntil not 0), and the old bridge's pause now
-    let recorded = match &cfg.new_bridge {
-        None => None,
+    // initGenesis, read once called: recordedPausedUntil not 0), and the old bridge's pause now; gate ROOT (§15): the
+    // same pause, and whether the minter holds the root (its snapshotBurnIndex not 0)
+    let old_paused_until = word_u64(&view("pausedUntil()", &[])?, 0);
+    let (recorded, root) = match &cfg.new_bridge {
+        None => (None, None),
         Some(nb) => {
             let call = |to: &str, sig: &str| -> anyhow::Result<[u8; 32]> { Ok(word(&l1.call(to, &crate::l1::selector(sig))?, 0)) };
             let u64_of = |w: [u8; 32]| u64::from_be_bytes(w[24..].try_into().expect("8 bytes"));
             if call(nb, "genesisId()")? == [0u8; 32] {
-                None
+                (None, None)
             } else {
                 let minter = format!("0x{}", hex::encode(&call(nb, "snapshotter()")?[12..]));
-                match u64_of(call(&minter, "recordedPausedUntil()")?) {
+                let root = Some(u64_of(call(&minter, "snapshotBurnIndex()")?) != 0);
+                let recorded = match u64_of(call(&minter, "recordedPausedUntil()")?) {
                     0 => None,
                     paused_until => Some(Recorded {
                         supply: u128::from_be_bytes(call(&minter, "genesisSupply()")?[16..].try_into().expect("16 bytes")),
                         paused_until,
-                        old_paused_until: word_u64(&view("pausedUntil()", &[])?, 0),
+                        old_paused_until,
                     }),
-                }
+                };
+                (recorded, root)
             }
         }
     };
@@ -705,16 +774,71 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
     };
     let recent: Vec<(u64, u64)> = stamps.iter().rev().take(PACE_BLOCKS as usize + 1).rev().copied().collect();
     let r = gate_r(&recent, cfg.r, cfg.g0);
-    let all = [a, b, r];
-    for g in &all {
-        print!("{}", g.report());
+    let root = gate_root(crate::now_unix(), cfg.g0, old_paused_until, root);
+    Ok(Gates { a, b, r, root, l_old, h_cut })
+}
+
+/// The co-signer's gate A is read again this long after each read ends (a read is minutes of L1 logs and node headers).
+pub const GATE_A_EVERY_SECS: u64 = 600;
+/// The co-signer takes gate A's last verdict only this long after its read ended (older: NOT_READY).
+pub const GATE_A_MAX_AGE_SECS: u64 = 3600;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The co-signer's gate A (F02-P2-DESIGN.md §6 (7), the lead's decision 1, 19/12): `read` (gate A of [`read`], a read of
+/// minutes) run again and again in its own thread, apart from the requests; its last verdict and when its read ended
+/// (host time). The thread ends at the drop (after the read it is in, if any).
+pub struct GateAWatch {
+    last: Arc<Mutex<LastRead>>,
+    stop: Arc<AtomicBool>,
+}
+
+/// When gate A's last read ended (host time) and its verdict, or why it failed; None before the first one ends.
+type LastRead = Option<(u64, Result<Gate, String>)>;
+
+impl GateAWatch {
+    /// The thread, started now: `read`, then `every` before the next read.
+    pub fn spawn(read: impl Fn() -> anyhow::Result<Gate> + Send + 'static, every: Duration) -> anyhow::Result<Self> {
+        let last = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_last, thread_stop) = (last.clone(), stop.clone());
+        std::thread::Builder::new().name("gate-a".into()).spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                let verdict = read().map_err(|e| format!("{e:#}"));
+                *lock(&thread_last) = Some((crate::now_unix(), verdict));
+                let until = std::time::Instant::now() + every;
+                while !thread_stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(50).min(every));
+                }
+            }
+        })?;
+        Ok(GateAWatch { last, stop })
     }
-    if all.iter().all(Gate::green) {
-        println!("ALL GATES GREEN: G0 may go ahead (L_old = {l_old}, H(G0 - 24 h) = {})", h_cut.map_or("?".into(), |h| h.to_string()));
-        Ok(())
-    } else {
-        println!("G0 IS POSTPONED: {} gate(s) RED", all.iter().filter(|g| !g.green()).count());
-        anyhow::bail!("a gate is RED")
+
+    /// Whether a read has ended.
+    pub fn done(&self) -> bool {
+        lock(&self.last).is_some()
+    }
+
+    /// Gate A's last verdict at `now`, GREEN or RED as it is; NOT_READY when no read has ended yet, when the last one
+    /// failed, or when it ended more than [`GATE_A_MAX_AGE_SECS`] before `now`.
+    pub fn current(&self, now: u64) -> Result<Gate, Refusal> {
+        match &*lock(&self.last) {
+            None => Err(Refusal::NotReady("gate A not read yet (its first read, g-gates', is running)".into())),
+            Some((at, _)) if now.saturating_sub(*at) > GATE_A_MAX_AGE_SECS => {
+                Err(Refusal::NotReady(format!("gate A too old: its last read ended at {at}, more than {GATE_A_MAX_AGE_SECS} s before {now}")))
+            }
+            Some((_, Err(e))) => Err(Refusal::NotReady(format!("gate A not read: {e}"))),
+            Some((_, Ok(g))) => Ok(g.clone()),
+        }
+    }
+}
+
+impl Drop for GateAWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 }
 

@@ -552,8 +552,8 @@ pub fn snapshot_overdue(tip: u64, run: &PreviousRun, snapshot: u64) -> Option<St
 /// while N_G = 0 (security review F1: consensus pays none before the snapshot; P2: N_G is written with the root, so
 /// none without a root); each other one said (at or above N_G its holder holds the new wJTM — the snapshot minted it —
 /// and its JTM would be paid twice). P2 + F-03 (F02-P2-DESIGN.md §5): with a root, none either unless this guardian's
-/// own scan found no mint of old wJTM in [initGenesis ; snapshotBlock] (`no_mint`,
-/// [`crate::snapshot::no_mint_since_genesis`]; its reason otherwise).
+/// own scans found no mint of old wJTM in [initGenesis ; snapshotBlock] (`no_mint`,
+/// [`crate::snapshot::no_mint_since_genesis_on`]: two endpoints at least that agree; its reason otherwise).
 pub fn previous_payable(burns: Vec<Burn>, run: &PreviousRun, snapshot: u64, no_mint: &Result<(), String>) -> (Vec<Burn>, Vec<String>) {
     let mut lines = Vec::new();
     let kept = burns
@@ -650,48 +650,68 @@ pub fn capture_minter_tick(
 /// P2 + F-03: `eth_getLogs` windows a tick reads at most (the tick's captures come first).
 pub const MINT_SCAN_WINDOWS_PER_TICK: usize = 4;
 
-/// P2 + F-03 (F02-P2-DESIGN.md §5): one tick of a previous run's scan of the old wJTM's logs, with the co-signers' own
-/// scan function ([`crate::snapshot::advance`]): started at `from` (the bridge's deployment block) with the old wJTM
-/// and the old bridge read from the minter, the new bridge `bridge`'s `BridgeGenesis` read with them; read on up to
-/// the minter's `snapshotBlock` once its newest capture in `minter_dir` holds a root, up to Base's `finalized` block
-/// before. The first of `bases` serves it.
+/// P2 + F-03 (F02-P2-DESIGN.md §5): one tick of a previous run's scans of the old wJTM's logs, with the co-signers' own
+/// scan function ([`crate::snapshot::advance`]). F-04 (the lead's decision 4, 19/12): one scan per --base endpoint
+/// (`scans`, aligned with `bases`; None: an endpoint that has not said its chain, not read), each read on with its own
+/// endpoint alone; started at `from` (the bridge's deployment block) with the old wJTM and the old bridge read from the
+/// minter, the new bridge `bridge`'s `BridgeGenesis` read with them; read on up to the minter's `snapshotBlock` once its
+/// newest capture in `minter_dir` holds a root, up to that endpoint's `finalized` block before. An endpoint that fails
+/// does not hold the others back (every failure said).
 pub fn mint_scan_tick(
-    bases: &[&dyn BaseRpc],
+    bases: &[Option<&dyn BaseRpc>],
     run: &PreviousRun,
     bridge: &[u8; 20],
     base_chain_id: u64,
     from: u64,
     minter_dir: &Path,
-    scan: &std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>,
+    scans: &[std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>],
 ) -> anyhow::Result<()> {
-    let base = *bases.first().ok_or_else(|| anyhow!("no Base RPC has said its chain"))?;
-    if scan.get().is_none() {
-        let watched = crate::snapshot::watched_of(base, base_chain_id, &run.lane.minter, bridge)?;
-        let _ = scan.set(Mutex::new(crate::snapshot::LogScan::new(watched, from, crate::snapshot::DEFAULT_LOGS_WINDOW)));
-    }
-    let scan = scan.get().expect("set");
-    let mut upto = crate::snapshot::finalized(base)?;
+    anyhow::ensure!(bases.iter().any(Option::is_some), "no Base RPC has said its chain");
+    let mut root_block = None;
     if let Some(newest) = crate::base_capture::captured(minter_dir)?.last() {
         if let Some(m) = crate::base_capture::load(minter_dir, *newest)? {
             if snapshot_of(&m)? != 0 {
-                upto = upto.min(snapshot_block_of(&m)?);
+                root_block = Some(snapshot_block_of(&m)?);
             }
         }
     }
-    crate::snapshot::advance(scan, base, upto, MINT_SCAN_WINDOWS_PER_TICK)?;
+    let mut failed = Vec::new();
+    for (i, (base, scan)) in bases.iter().zip(scans).enumerate() {
+        let Some(base) = *base else { continue };
+        let read = (|| -> anyhow::Result<()> {
+            if scan.get().is_none() {
+                let watched = crate::snapshot::watched_of(base, base_chain_id, &run.lane.minter, bridge)?;
+                let _ = scan.set(Mutex::new(crate::snapshot::LogScan::new(watched, from, crate::snapshot::DEFAULT_LOGS_WINDOW)));
+            }
+            let finalized = crate::snapshot::finalized(base)?;
+            crate::snapshot::advance(scan.get().expect("set"), base, root_block.map_or(finalized, |b| finalized.min(b)), MINT_SCAN_WINDOWS_PER_TICK)?;
+            Ok(())
+        })();
+        if let Err(e) = read {
+            failed.push(format!("--base[{i}]: {e:#}"));
+        }
+    }
+    anyhow::ensure!(failed.is_empty(), "{}", failed.join(" ; "));
     Ok(())
 }
 
-/// P2 + F-03 (§5): what [`previous_payable`] is told of the mints, for N_G `snapshot` and the minter's capture `m`.
-pub fn previous_no_mint(snapshot: u64, m: &Capture, scan: &std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>) -> anyhow::Result<Result<(), String>> {
+/// P2 + F-03 (§5): what [`previous_payable`] is told of the mints, for N_G `snapshot` and the minter's capture `m`. F-04
+/// (the lead's decision 4, 19/12): every --base endpoint's scan (`scans`) started, and over them the co-signer's rule
+/// ([`crate::snapshot::no_mint_since_genesis_on`]: two at least, read through snapshotBlock, that agree).
+pub fn previous_no_mint(snapshot: u64, m: &Capture, scans: &[std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>]) -> anyhow::Result<Result<(), String>> {
     if snapshot == 0 {
         return Ok(Err("no root".into()));
     }
     let b = snapshot_block_of(m)?;
-    Ok(match scan.get() {
-        None => Err("the scan of the old wJTM's logs has not started".into()),
-        Some(s) => crate::snapshot::no_mint_since_genesis(&s.lock().unwrap_or_else(|p| p.into_inner()), b),
-    })
+    let mut held = Vec::with_capacity(scans.len());
+    for (i, scan) in scans.iter().enumerate() {
+        match scan.get() {
+            None => return Ok(Err(crate::cosign::Refusal::NotReady(format!("Base endpoint --base[{i}]: its scan of the old wJTM's logs has not started")).code())),
+            Some(s) => held.push((format!("--base[{i}]"), s.lock().unwrap_or_else(|p| p.into_inner()))),
+        }
+    }
+    let named: Vec<(&str, &crate::snapshot::LogScan)> = held.iter().map(|(name, s)| (name.as_str(), &**s)).collect();
+    Ok(crate::snapshot::no_mint_since_genesis_on(&named, b))
 }
 
 /// FR-1, FR-5: the `n` each capture asks: every burn seen and every fast record watched, but those settled; M-8: nor
@@ -1838,9 +1858,10 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let mut rotation = 0usize;
     // v1.7.2 R: when this process handed in each game code (handed in again CONTRADICTION_RESEND_SECS later)
     let mut game_codes_sent: BTreeMap<[u8; 20], u64> = BTreeMap::new();
-    // P2 + F-03: a previous run's scan of the old wJTM's logs (the captures' thread reads it on, the passes read it)
-    let mint_scan: std::sync::OnceLock<Mutex<crate::snapshot::LogScan>> = std::sync::OnceLock::new();
-    let mint_scan = &mint_scan;
+    // P2 + F-03, F-04: a previous run's scan of the old wJTM's logs, one per --base endpoint, each read on with its own
+    // endpoint (the captures' thread reads them on, the passes read them)
+    let mint_scans: Vec<std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>> = bases.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let mint_scans = &mint_scans;
     let tick = || {
         // F-2: every Base RPC that said its chain, the first one rotating from tick to tick (one that hangs or lies on
         // its head is not the first for ever); the burns from all of them
@@ -1901,11 +1922,13 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                         }
                         Err(e) => say(&format!("ALERT FAST CAPTURE minter tick: {e:#}")),
                     }
-                    // P2 + F-03: the old wJTM's mints since initGenesis, read on up to snapshotBlock
+                    // P2 + F-03: the old wJTM's mints since initGenesis, read on up to snapshotBlock, on each --base
+                    // endpoint that said its chain (F-04)
                     match new_bridge {
                         None => say("ALERT FAST MINT_SCAN: this build has no new bridge: the old wJTM's mints are not read"),
                         Some(nb) => {
-                            if let Err(e) = mint_scan_tick(&ready, run, &nb, base_chain_id, from_block, &minter_captures, mint_scan) {
+                            let aligned: Vec<Option<&dyn BaseRpc>> = (0..bases.len()).map(|i| checked_now(i).then_some(&bases[i] as &dyn BaseRpc)).collect();
+                            if let Err(e) = mint_scan_tick(&aligned, run, &nb, base_chain_id, from_block, &minter_captures, mint_scans) {
                                 say(&format!("ALERT FAST MINT_SCAN {e:#} (tried again every {CAPTURE_TICK_SECONDS} s)"));
                             }
                         }
@@ -2064,7 +2087,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                                             say(&line);
                                         }
                                     }
-                                    let no_mint = previous_no_mint(snapshot, &m, mint_scan)?;
+                                    let no_mint = previous_no_mint(snapshot, &m, mint_scans)?;
                                     let (kept, lines) = previous_payable(burns, run, snapshot, &no_mint);
                                     for line in lines {
                                         if alerted.insert(line.clone()) {

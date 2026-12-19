@@ -413,9 +413,13 @@ pub fn switch_height(rotations: &[jetsam_chain::consensus::destination::state::B
 /// ([`crate::snapshot::Scanner::reads_at`]), or why not.
 pub type RootBase<'a> = dyn FnMut(u64) -> Result<Vec<EndpointAtB>, Refusal> + 'a;
 
+/// Gate A as `g-gates` judges it ([`crate::g_gates::GateAWatch`] over [`crate::g_gates::read`]), or why it is not read.
+pub type GateA<'a> = dyn FnMut() -> Result<crate::g_gates::Gate, Refusal> + 'a;
+
 /// The co-signer's answer to a root request (F02-P2-DESIGN.md §6): for its own chain and bridge, signed only from R on
-/// (point 7: `tip`, its own node's, at or above `r`, its chain caught up), then Base read at B (`base`, asked only once
-/// those hold) and [`crate::snapshot::verdict`] (points 1-6 with §11).
+/// and with gate A GREEN (point 7: `tip`, its own node's, at or above `r`, its chain caught up; then `gate_a`, as
+/// `g-gates` judges it, the lead's decision 1), then Base read at B (`base`, asked only once those hold) and
+/// [`crate::snapshot::verdict`] (points 1-6 with §11).
 #[allow(clippy::too_many_arguments)]
 pub fn answer_root(
     key: &dyn Cosigner,
@@ -425,6 +429,7 @@ pub fn answer_root(
     r: Option<u64>,
     caught_up: bool,
     req: &SnapshotRootRequest,
+    gate_a: &mut GateA<'_>,
     base: &mut RootBase<'_>,
 ) -> Response {
     if crate::fill::parse20(&req.bridge).ok() != Some(*bridge) || req.chain_id != chain_id {
@@ -436,6 +441,15 @@ pub fn answer_root(
     }
     if tip < r {
         return Response::refused(Refusal::NotReady(format!("before R: this node's tip {tip} is below the switch height {r}")).code());
+    }
+    // point 7: gate A GREEN (every deposit up to L_old minted on the old bridge, its supply, the minter's record)
+    match gate_a() {
+        Err(why) => return Response::refused(why.code()),
+        Ok(g) if !g.green() => {
+            let more = if g.red.len() > 3 { format!(" (and {} more)", g.red.len() - 3) } else { String::new() };
+            return Response::refused(Refusal::NotReady(format!("gate A is RED: {}{more}", g.red[..g.red.len().min(3)].join(" | "))).code());
+        }
+        Ok(_) => {}
     }
     let s = match req.snapshot() {
         Ok(s) => s,
@@ -553,6 +567,7 @@ pub fn answer_manual(
     caught_up: bool,
     r: Option<u64>,
     req: &ManualRequest,
+    gate_a: &mut GateA<'_>,
     base: &mut RootBase<'_>,
     node: &mut dyn OwnNode,
     confirm: &mut dyn FnMut(&str) -> bool,
@@ -560,7 +575,7 @@ pub fn answer_manual(
     let c = Confirmed { key, summary: summary_fr(req), confirm: std::cell::RefCell::new(confirm) };
     match req {
         ManualRequest::Checkpoint(q) => answer(&c, chain_id, bridge, chain, index, gl, caught_up, q, &mut PastR { r, pins: jetsam_chain::consensus::params::V1_7_4_CROSSING_PINS, r_tagged: None }, node),
-        ManualRequest::Snapshot(s) => answer_root(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s, base),
+        ManualRequest::Snapshot(s) => answer_root(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s, gate_a, base),
     }
 }
 

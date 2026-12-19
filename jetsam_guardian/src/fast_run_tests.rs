@@ -2016,4 +2016,118 @@ mod previous_bridge {
         let report = capture_minter_tick(&[&base], &MINTER, &bridge_dir, &minter_dir, T).unwrap();
         assert_eq!(report.refused.iter().map(|(b, _)| *b).collect::<Vec<_>>(), vec![B - 6_000]);
     }
+
+    // ------------------------------------------------ the lead's decision 4 (19/12): the mint scan on two endpoints
+
+    const TOKEN: [u8; 20] = [0x70; 20];
+    const NEW: [u8; 20] = [0x2b; 20];
+    const FROM: u64 = 1_000;
+    const G0_BLOCK: u64 = 2_000;
+    const SNAP: u64 = 4_000;
+
+    fn topic(a: &[u8; 20]) -> String {
+        format!("0x{}{}", "00".repeat(12), hex::encode(a))
+    }
+
+    /// One Base endpoint as the mint scan reads it: the minter's old wJTM and old bridge, its finalized block, its logs.
+    struct Logs {
+        finalized: u64,
+        logs: Vec<(u64, Value)>,
+    }
+
+    impl BaseRpc for Logs {
+        fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+            let is = |s: &str| params[0]["data"].as_str() == Some(format!("0x{}", hex::encode(crate::l1::selector(s))).as_str());
+            match method {
+                "eth_chainId" => Ok(json!("0x2105")),
+                "eth_getBlockByNumber" => Ok(json!({"number": format!("0x{:x}", self.finalized)})),
+                "eth_call" if is("oldToken()") => Ok(json!(topic(&TOKEN))),
+                "eth_call" if is("oldBridge()") => Ok(json!(topic(&old().address))),
+                "eth_getLogs" => {
+                    let (from, to) = (crate::l1::hex_u64(&params[0]["fromBlock"])?, crate::l1::hex_u64(&params[0]["toBlock"])?);
+                    Ok(Value::Array(self.logs.iter().filter(|(b, _)| (from..=to).contains(b)).map(|(_, l)| l.clone()).collect()))
+                }
+                other => anyhow::bail!("{other} {params} not served"),
+            }
+        }
+    }
+
+    fn mint_log(block: u64, to: [u8; 20], value: u128) -> (u64, Value) {
+        let log = json!({"address": format!("0x{}", hex::encode(TOKEN)), "topics": [crate::snapshot::TRANSFER_TOPIC, topic(&[0; 20]), topic(&to)],
+                         "data": format!("0x{value:064x}"), "blockNumber": format!("0x{block:x}"), "logIndex": "0x0", "removed": false});
+        (block, log)
+    }
+
+    fn genesis_log(block: u64) -> (u64, Value) {
+        let log = json!({"address": format!("0x{}", hex::encode(NEW)), "topics": [crate::snapshot::BRIDGE_GENESIS_TOPIC], "data": "0x",
+                         "blockNumber": format!("0x{block:x}"), "logIndex": "0x1", "removed": false});
+        (block, log)
+    }
+
+    /// The minter's capture once the root is deposited: N_G `n_g`, snapshotBlock `block`.
+    fn root_capture(n_g: u64, block: u64) -> Capture {
+        let mut m = minter_capture(B, [9; 32], Some(n_g));
+        m.storage[0].value[16..24].copy_from_slice(&block.to_be_bytes());
+        m
+    }
+
+    /// The lead's decision 4 (19/12): each --base endpoint's scan of the old wJTM's logs is read on with that endpoint
+    /// alone (two readings are two sources, F-04); an endpoint not ready this tick is not read.
+    #[test]
+    fn each_base_endpoint_reads_its_own_scan_of_the_old_wjtm() {
+        let dir = tempfile::tempdir().unwrap();
+        let minter_dir = dir.path().join("captures-minter");
+        std::fs::create_dir_all(&minter_dir).unwrap();
+        let honest = Logs { finalized: 5_000, logs: vec![mint_log(1_100, [0x0a; 20], 1_000), genesis_log(G0_BLOCK)] };
+        let other = Logs { finalized: 5_000, logs: vec![mint_log(1_100, [0x0a; 20], 1_000), genesis_log(G0_BLOCK), mint_log(G0_BLOCK + 100, [0x0d; 20], 10)] };
+        let scans: Vec<std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>> = (0..3).map(|_| std::sync::OnceLock::new()).collect();
+        mint_scan_tick(&[Some(&honest as &dyn BaseRpc), Some(&other as &dyn BaseRpc), None], &run(), &NEW, 8453, FROM, &minter_dir, &scans).unwrap();
+        let read = |i: usize| scans[i].get().map(|s| {
+            let s = s.lock().unwrap();
+            (s.transfers.len(), s.read_to())
+        });
+        assert_eq!((read(0), read(1), read(2)), (Some((1, Some(5_000))), Some((2, Some(5_000))), None));
+        // the two readings disagree: not served
+        let no_mint = previous_no_mint(3, &root_capture(3, SNAP), &scans[..2]).unwrap();
+        assert!(no_mint.as_ref().is_err_and(|why| why.contains("disagree")), "{no_mint:?}");
+    }
+
+    /// The lead's decision 4 (19/12): the old bridge's lane is served only when the scans of every --base endpoint (two
+    /// at least), each read through snapshotBlock, agree as the co-signer compares them (F-04) and show no mint of old
+    /// wJTM since initGenesis; one endpoint, a scan not started, or two that disagree: not served (fail-closed).
+    #[test]
+    fn the_previous_lane_is_served_only_when_two_endpoints_agree_on_no_mint() {
+        use crate::snapshot::{Event, LogScan, Transfer, Watched};
+        let r = run();
+        let all = vec![burn(1), burn(2)];
+        let m = root_capture(3, SNAP);
+        let honest = || vec![Event::Transfer(Transfer { block: 1_100, index: 0, from: [0; 20], to: [0x0a; 20], value: 1_000 }), Event::Genesis(G0_BLOCK, 1)];
+        let minted = || {
+            let mut e = honest();
+            e.push(Event::Transfer(Transfer { block: G0_BLOCK + 100, index: 0, from: [0; 20], to: [0x0d; 20], value: 10 }));
+            e
+        };
+        let started = |events: Vec<Event>| {
+            let mut s = LogScan::new(Watched { token: TOKEN, old_bridge: old().address, minter: MINTER, bridge: NEW }, FROM, crate::snapshot::DEFAULT_LOGS_WINDOW);
+            s.apply(FROM, 5_000, events);
+            let l = std::sync::OnceLock::new();
+            let _ = l.set(Mutex::new(s));
+            l
+        };
+        let served = |scans: &[std::sync::OnceLock<Mutex<LogScan>>]| previous_payable(all.clone(), &r, 3, &previous_no_mint(3, &m, scans).unwrap());
+        let (kept, lines) = served(&[started(honest())]);
+        assert_eq!(kept, vec![], "one endpoint only");
+        assert!(lines[0].contains("two independent"), "{}", lines[0]);
+        let (kept, lines) = served(&[started(honest()), started(minted())]);
+        assert_eq!(kept, vec![], "two endpoints that disagree on the mints");
+        assert!(lines[0].contains("disagree"), "{}", lines[0]);
+        let (kept, lines) = served(&[started(honest()), std::sync::OnceLock::new()]);
+        assert_eq!(kept, vec![], "an endpoint whose scan has not started");
+        assert!(lines[0].contains("not started"), "{}", lines[0]);
+        let (kept, lines) = served(&[started(honest()), started(honest())]);
+        assert_eq!((kept, lines.len()), (all.clone(), 0), "two that agree, no mint since initGenesis");
+        let (kept, lines) = served(&[started(minted()), started(minted())]);
+        assert_eq!(kept, vec![], "two that agree on a mint since initGenesis");
+        assert!(lines[0].contains("F-03"), "{}", lines[0]);
+    }
 }

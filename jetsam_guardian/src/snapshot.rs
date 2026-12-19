@@ -11,8 +11,8 @@
 //!   new bridge's `BridgeGenesis`, one `eth_getLogs` a window, never an `eth_call` per address ([`LogScan`],
 //!   [`advance`]); one thread per Base endpoint, apart from the one that answers the requests ([`Scanner`]); a few
 //!   `eth_call` at B ([`read_at_b`]).
-//! * The signing rule over two independent endpoints ([`verdict`]); F-03 for the old bridge's fast lane too
-//!   ([`no_mint_since_genesis`]).
+//! * The signing rule over two independent endpoints ([`verdict`]); F-03 for the old bridge's fast lane too, over two
+//!   independent endpoints as well ([`no_mint_since_genesis_on`]).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -538,6 +538,22 @@ pub struct EndpointAtB {
 
 // ---------------------------------------------------------------- the signing rule (§6, §11)
 
+/// F-04: what two endpoints' scans at B disagree on (their logs: the holders, the root, the sum; the mints; the last
+/// record; the new bridge's BridgeGenesis), if anything.
+fn scan_disagreement(a: &ScanAtB, b: &ScanAtB) -> Option<&'static str> {
+    if a.root != b.root || a.sum != b.sum || a.holders != b.holders {
+        Some("the Transfer logs (holders, root or sum)")
+    } else if a.mints != b.mints {
+        Some("the mints of old wJTM")
+    } else if a.record != b.record {
+        Some("the last GenesisSupplyRecorded")
+    } else if a.genesis != b.genesis {
+        Some("the new bridge's BridgeGenesis")
+    } else {
+        None
+    }
+}
+
 /// §6 points 1-6 with §11 (point 7, its own node's tip at or above R, is the caller's): `s` against what two
 /// independent Base endpoints at least read (`eps`). NOT_READY: a reading behind or in doubt (asked again later);
 /// MISMATCH: the request is not what Base says at B.
@@ -560,21 +576,15 @@ pub fn verdict(s: &RootSnapshot, eps: &[EndpointAtB]) -> Result<(), Refusal> {
     // (5) F-04: the same logs and the same state at B on every endpoint
     let first = &eps[0];
     for e in &eps[1..] {
-        let what = if e.scan.root != first.scan.root || e.scan.sum != first.scan.sum || e.scan.holders != first.scan.holders {
-            Some("the Transfer logs (holders, root or sum)")
-        } else if e.scan.mints != first.scan.mints {
-            Some("the mints of old wJTM")
-        } else if e.scan.record != first.scan.record {
-            Some("the last GenesisSupplyRecorded")
-        } else if e.scan.genesis != first.scan.genesis {
-            Some("the new bridge's BridgeGenesis")
-        } else if e.at.hash != first.at.hash || e.at.time != first.at.time {
-            Some("block baseBlock itself")
-        } else if e.at != first.at {
-            Some("the old bridge's or the old wJTM's state at baseBlock")
-        } else {
-            None
-        };
+        let what = scan_disagreement(&first.scan, &e.scan).or_else(|| {
+            if e.at.hash != first.at.hash || e.at.time != first.at.time {
+                Some("block baseBlock itself")
+            } else if e.at != first.at {
+                Some("the old bridge's or the old wJTM's state at baseBlock")
+            } else {
+                None
+            }
+        });
         if let Some(what) = what {
             return Err(Refusal::NotReady(format!("the Base endpoints {} and {} disagree at block {b}: {what} (F-04)", first.name, e.name)));
         }
@@ -588,6 +598,11 @@ pub fn verdict(s: &RootSnapshot, eps: &[EndpointAtB]) -> Result<(), Refusal> {
     }
     if at.paused_until != s.paused_until {
         return Err(Refusal::Mismatch("pausedUntil: not the old bridge's at baseBlock"));
+    }
+    // (2) the lead's decision 2 (19/12): depositRoot reverts PauseChanged unless the old bridge's pausedUntil is both the
+    // last record's (recordedPausedUntil) and the signed one
+    if record.paused_until != at.paused_until {
+        return Err(Refusal::Mismatch("pausedUntil: not the last GenesisSupplyRecorded's (depositRoot would revert PauseChanged)"));
     }
     if at.next_burn_index != s.next_burn_index {
         return Err(Refusal::Mismatch("nextBurnIndex: not the old bridge's at baseBlock"));
@@ -633,6 +648,28 @@ pub fn no_mint_since_genesis(scan: &LogScan, b: u64) -> Result<(), String> {
         )),
         None => Ok(()),
     }
+}
+
+/// F-03 for the old bridge's fast lane (§5) with F-04, as the co-signer reads Base (the lead's decision 4, 19/12): two
+/// independent endpoints at least (`scans`: each endpoint's name and its own scan), each read through `b`, whose scans
+/// agree at `b` as [`verdict`] compares them; then [`no_mint_since_genesis`]. The reason otherwise.
+pub fn no_mint_since_genesis_on(scans: &[(&str, &LogScan)], b: u64) -> Result<(), String> {
+    if scans.len() < 2 {
+        return Err(Refusal::NotReady(format!("{} Base endpoint(s) read: two independent ones are needed (F-04)", scans.len())).code());
+    }
+    let mut at = Vec::with_capacity(scans.len());
+    for (name, scan) in scans {
+        at.push(scan.at(b).map_err(|r| match r {
+            Refusal::NotReady(why) => Refusal::NotReady(format!("Base endpoint {name}: {why}")).code(),
+            other => other.code(),
+        })?);
+    }
+    for (i, s) in at.iter().enumerate().skip(1) {
+        if let Some(what) = scan_disagreement(&at[0], s) {
+            return Err(Refusal::NotReady(format!("the Base endpoints {} and {} disagree through block {b}: {what} (F-04)", scans[0].0, scans[i].0)).code());
+        }
+    }
+    no_mint_since_genesis(scans[0].1, b)
 }
 
 // ---------------------------------------------------------------- the scanner (its own threads)
