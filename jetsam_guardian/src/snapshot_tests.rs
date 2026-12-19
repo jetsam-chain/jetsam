@@ -359,6 +359,8 @@ struct World {
     calls: Vec<([u8; 20], [u8; 4])>,
     /// eth_getLogs from above this block wait for `release` (the scan is then running, inside a request).
     hold_above: Option<u64>,
+    /// The new minter and bridge have code from this block (eth_getCode, rule (iii)).
+    contracts_at: u64,
     held: u32,
 }
 
@@ -371,7 +373,7 @@ struct Mock {
 impl Mock {
     fn new(logs: Arc<Vec<(u64, Value)>>, finalized: u64, total_supply: u128) -> Self {
         Mock {
-            w: Mutex::new(World { finalized, n_g: 0, logs, total_supply, fail_logs: 0, windows: vec![], calls: vec![], hold_above: None, held: 0 }),
+            w: Mutex::new(World { finalized, n_g: 0, logs, total_supply, fail_logs: 0, windows: vec![], calls: vec![], hold_above: None, held: 0, contracts_at: 0 }),
             released: Mutex::new(false),
             wake: Condvar::new(),
         }
@@ -410,6 +412,11 @@ impl BaseRpc for Mock {
                     _ => anyhow::bail!("eth_call not served: 0x{} {}", hex::encode(to), hex::encode(sel)),
                 };
                 Ok(json!(word(v)))
+            }
+            "eth_getCode" => {
+                // the new minter and bridge have code from block `contracts_at` (rule (iii))
+                let at = crate::l1::hex_u64(&params[1])?;
+                Ok(json!(if at >= lock(&self.w).contracts_at { "0x6080" } else { "0x" }))
             }
             "eth_getLogs" => {
                 let from = crate::l1::hex_u64(&params[0]["fromBlock"])?;
@@ -967,4 +974,89 @@ fn a_state_read_before_the_new_contracts_is_linked_to_them_only_without_their_lo
         let (scan, said) = start(binding(url), &none, true);
         assert!(said.contains("REFUSED") && said.contains("bound to the old wJTM") && scan.overlap.is_none(), "{said}");
     }
+}
+
+
+static LINKED_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn linked_log(line: &str) {
+    lock(&LINKED_SAID).push(line.to_string());
+}
+
+/// The lead's decision (20/12): the co-signer's path on the day — each co-signer prescans on its own machine with
+/// addresses to be linked (0x01…, 0x02…), then starts jg-relay with `[cosign] scan_state_dir`. Its Scanner links
+/// each state to the deployed minter and bridge by rule (iii) (their code absent at the state's finalized block, asked
+/// on that endpoint) and reads at B what a fresh scan reads; a state read past the deployment (code present there) is
+/// refused and every block read again.
+#[test]
+fn a_restarted_scanner_links_a_prescan_state_to_the_deployed_contracts_by_rule_iii() {
+    let urls = vec!["https://a.example.org/k".to_string(), "https://b.example.net/k".to_string()];
+    let cfg = ScanConfig { chain_id: 8453, minter: MINTER, bridge: BRIDGE, from: FROM, window: 10_000, pause: Duration::from_millis(20) };
+    let rpcs = |m: &[Arc<Mock>]| -> Vec<(String, Arc<dyn BaseRpc + Send + Sync>)> {
+        m.iter().enumerate().map(|(i, m)| (format!("base_rpcs[{i}]"), m.clone() as Arc<dyn BaseRpc + Send + Sync>)).collect()
+    };
+    let mocks = |contracts_at: u64| -> Vec<Arc<Mock>> {
+        (0..2)
+            .map(|_| {
+                let m = Arc::new(Mock::new(honest_logs(), 32_000, 2_500));
+                lock(&m.w).contracts_at = contracts_at;
+                m
+            })
+            .collect()
+    };
+    let early = Watched { minter: [0x01; 20], bridge: [0x02; 20], ..watched() };
+    let fresh_mocks = mocks(1_950);
+    let fresh = Scanner::spawn(rpcs(&fresh_mocks), cfg).unwrap();
+    for (contracts_at, linked) in [(1_950, true), (1_800, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        for u in &urls {
+            let mut s = LogScan { watched: early, ..scan_of(honest_events().into_iter().filter(|e| matches!(e, Event::Transfer(_))).collect(), 1_900) };
+            s.finalized = Some(1_900);
+            StateFile::new(dir.path(), ScanBinding { watched: early, ..binding(u) }).keep(&Mutex::new(s), &mut |_| {}).expect("written");
+        }
+        lock(&LINKED_SAID).clear();
+        let second = mocks(contracts_at);
+        let resumed = Scanner::spawn_kept(rpcs(&second), cfg, Some(ScanKeep { dir: dir.path().to_path_buf(), urls: urls.clone(), log: linked_log })).unwrap();
+        let t0 = std::time::Instant::now();
+        while !(resumed.reads_at(B).is_ok() && fresh.reads_at(B).is_ok()) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = resumed.reads_at(B);
+        assert!(r.is_ok(), "{r:?} — {}", resumed.status());
+        assert_eq!(r, fresh.reads_at(B), "contracts at {contracts_at}: the readings at B are a fresh scan's");
+        let said = lock(&LINKED_SAID).clone();
+        for i in 0..2 {
+            let name = format!("base_rpcs[{i}]");
+            if linked {
+                assert!(said.iter().any(|l| l.contains(&name) && l.contains("linked to the deployed minter and bridge")), "{name}: {said:?}");
+            } else {
+                assert!(said.iter().any(|l| l.contains(&name) && l.contains("REFUSED") && l.contains("has code at block 1900")), "{name}: {said:?}");
+            }
+        }
+        drop(resumed);
+    }
+}
+
+/// The lead's decision (20/12): the state the Sepolia prescan wrote on 20/12 at 00:53 (binary 312af40,
+/// V174SEP2/prescan/state/scan-6dbd0deb51a5f497.json, copied byte for byte) is resumed as it is by this build: the same
+/// format, the same sha256, the same binding. 35 h of scan are never refused for a format change.
+#[test]
+fn a_state_written_by_the_sepolia_prescan_of_312af40_is_resumed_as_it_is() {
+    const WRITTEN: &str = r#"{"state":{"version":1,"chain_id":84532,"token":"0x485eaa805398a076f0cc27dfc51dd27f1cf71315","old_bridge":"0x3b1c5c35c52a8daba3c6f8b7481d2ee25e27a4ce","minter":"0x5c4277dbc537ac4aa5ae7281d7cbb54b9c76c882","bridge":"0xae5952212001469156b823ca6844816be1d6492f","from":60843869,"endpoint":"https://sepolia.base.org","next":60929869,"finalized":74001086,"transfers":[],"records":[],"genesis":[]},"sha256":"0xae0b074557bb4800cbb378c027135b8678437cba077cdd68fefe10256119e08c"}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://sepolia.base.org";
+    assert_eq!(state_path(dir.path(), url).file_name().unwrap(), "scan-6dbd0deb51a5f497.json", "the same file name for the same URL");
+    std::fs::write(state_path(dir.path(), url), WRITTEN).unwrap();
+    let a = |h: &str| crate::fill::parse20(h).unwrap();
+    let w = Watched {
+        token: a("0x485eaA805398A076F0CC27DfC51dd27f1cf71315"),
+        old_bridge: a("0x3B1c5C35C52a8dabA3C6f8B7481D2ee25e27a4cE"),
+        minter: a("0x5C4277DbC537ac4aa5AE7281D7Cbb54B9c76c882"),
+        bridge: a("0xaE5952212001469156B823ca6844816BE1d6492f"),
+    };
+    let mut said = Vec::new();
+    let b = ScanBinding { chain_id: 84532, watched: w, from: 60_843_869, endpoint: url.to_string() };
+    let scan = StateFile::new(dir.path(), b).start_relinking(200, Some(74_100_000), &|_| Err("never asked: the same contracts".into()), &mut |l| said.push(l.to_string()));
+    assert!(said.iter().any(|l| l.contains("resumed")) && !said.iter().any(|l| l.contains("REFUSED")), "{said:?}");
+    assert_eq!((scan.next, scan.window), (60_929_869 - OVERLAP, 200), "{said:?}");
 }
