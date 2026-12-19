@@ -1808,7 +1808,11 @@ fn run() -> anyhow::Result<()> {
                     // the lead's decision B: the old bridge's logs read on from one read to the next
                     let mut logs = jetsam_guardian::g_gates::OldBridgeLogs::default();
                     let read = move || jetsam_guardian::g_gates::read(&gates, &mut logs, &|_| {}).map(|g| g.a);
-                    Some(jetsam_guardian::g_gates::GateAWatch::spawn(read, Duration::from_secs(jetsam_guardian::g_gates::GATE_A_EVERY_SECS))?)
+                    Some(jetsam_guardian::g_gates::GateAWatch::spawn(
+                        read,
+                        Duration::from_secs(jetsam_guardian::g_gates::GATE_A_EVERY_SECS),
+                        Duration::from_secs(jetsam_guardian::g_gates::GATE_A_RETRY_SECS),
+                    )?)
                 }
             };
             Some(CosignService { key, listener, refused_logged: 0, old_wjtm_from: x.old_wjtm_from_block, scanner, scan_logged: (0, String::new()), gate_a, past_r, chain_id, bridge, gl: None, served: (0, 0) })

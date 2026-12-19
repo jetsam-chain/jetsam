@@ -208,7 +208,7 @@ impl NodeRead {
 /// The old wJTM's supply and the old bridge's burns, read at one L1 block (the lead's rule, 15/12: a wJTM minted by a
 /// counterfeit point would otherwise enter the snapshot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Supply {
+pub struct Supply<'a> {
     /// `token.totalSupply()` (µJTM).
     pub total_supply: u128,
     /// Σ `Burned.amount` (µJTM) and the number of `Burned` events.
@@ -221,6 +221,8 @@ pub struct Supply {
     /// the record, F02-P2-DESIGN.md §15); None: no new bridge in the configuration, its genesis not installed yet, or
     /// no record yet.
     pub recorded: Option<Recorded>,
+    /// Every `Burned` event read, in chain order (N-02: the burns after the record).
+    pub burn_log: &'a [Burn],
 }
 
 /// The minter's last `recordGenesisSupply` (P2, §15), and the old bridge's pause now.
@@ -234,6 +236,26 @@ pub struct Recorded {
     pub old_paused_until: u64,
     /// Whether the minter holds the snapshot's root (its `snapshotBurnIndex` is not 0).
     pub root: bool,
+    /// N-02: where its `GenesisSupplyRecorded` is (L1 block, log index); None: not among the logs read.
+    pub at: Option<(u64, u64)>,
+}
+
+/// One `Burned` event of the old bridge: its burn index, its amount (µJTM), where it is (L1 block, log index).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Burn {
+    pub index: u64,
+    pub amount: u64,
+    pub block: u64,
+    pub log_index: u64,
+}
+
+/// One `GenesisSupplyRecorded(supply, pausedUntil)` of the new bridge's minter, where it is (L1 block, log index).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordLog {
+    pub block: u64,
+    pub log_index: u64,
+    pub supply: u128,
+    pub paused_until: u64,
 }
 
 /// A point the old bridge accepted above its final point (F02-P2-DESIGN.md §17), from its `CheckpointAccepted`, with
@@ -425,7 +447,7 @@ pub fn gate_a(
     listed: &BTreeSet<u64>,
     archive_red: &[String],
     nodes: &[NodeRead],
-    supply: Option<Supply>,
+    supply: Option<Supply<'_>>,
     proven_count: Option<u64>,
     minted: &dyn Fn(&[u8; 32]) -> anyhow::Result<bool>,
 ) -> Gate {
@@ -530,8 +552,48 @@ pub fn gate_a(
                     "the new bridge's minter recorded {} µJTM = deposits minted − burned, under the old bridge's pause until {}",
                     r.supply, r.paused_until
                 )),
-                (Some(r), _) => g.red.push(format!(
+                // N-02 (the lead's decision): a holder's burn after the record lowers the supply, never the record; the
+                // record above deposits minted − burned by exactly the burns after it is the real supply at the record
+                (Some(r), Some(e)) if r.supply > e => {
+                    let after: Vec<&Burn> = s.burn_log.iter().filter(|b| r.at.is_some_and(|at| (b.block, b.log_index) > at)).collect();
+                    let sum: u128 = after.iter().map(|b| u128::from(b.amount)).sum();
+                    let named = after.iter().map(|b| format!("index {}, amount {} µJTM, block {}", b.index, b.amount, b.block)).collect::<Vec<_>>().join("; ");
+                    match r.at {
+                        Some((block, _)) if r.supply - e == sum => g.notes.push(format!(
+                            "the new bridge's minter recorded {} µJTM at L1 block {block} = deposits minted {minted_sum} − burned {} + the {} burn(s) after \
+                             that record ({sum} µJTM), under the old bridge's pause until {}: {named}",
+                            r.supply,
+                            s.burned,
+                            after.len(),
+                            r.paused_until
+                        )),
+                        Some((block, _)) => g.red.push(format!(
+                            "the new bridge's minter recorded {} µJTM at L1 block {block}, deposits minted {minted_sum} − burned {} = {e}: the gap of {} µJTM is \
+                             not the {sum} µJTM of the {} burn(s) after that record{}{named}; to do: read gate A again (a log not read yet); if it \
+                             stays RED, check that no old wJTM was minted since initGenesis, then call recordGenesisSupply again during the pause \
+                             (F02-P2-DESIGN.md §15) and take B after that record",
+                            r.supply,
+                            s.burned,
+                            r.supply - e,
+                            after.len(),
+                            if after.is_empty() { "" } else { ": " }
+                        )),
+                        None => g.red.push(format!(
+                            "the new bridge's minter recorded {} µJTM, deposits minted {minted_sum} − burned {} = {e}, and its GenesisSupplyRecorded is not \
+                             among the logs read: the burns after it are not known; to do: read gate A again; if it stays RED, call \
+                             recordGenesisSupply again during the pause (F02-P2-DESIGN.md §15) and take B after that record",
+                            r.supply, s.burned
+                        )),
+                    }
+                }
+                (Some(r), None) => g.red.push(format!(
                     "the new bridge's minter recorded {} µJTM ≠ deposits minted {minted_sum} − burned {}: the snapshot would take a supply no real deposit covers, or refuse",
+                    r.supply, s.burned
+                )),
+                (Some(r), Some(_)) => g.red.push(format!(
+                    "the new bridge's minter recorded {} µJTM, below deposits minted {minted_sum} − burned {}: the old wJTM's supply rose since that \
+                     record (a mint), depositRoot would revert SupplyRose and recordGenesisSupply SupplyRoseSinceLastRecord; to do: stop, sign \
+                     nothing, and warn the team lead (F02-P2-DESIGN.md §15, exit (b))",
                     r.supply, s.burned
                 )),
             }
@@ -881,8 +943,13 @@ pub struct OldBridgeLogs {
     pub burned: u128,
     pub burns: u64,
     pub burn_indices: BTreeSet<u64>,
+    /// N-02: every `Burned` event, in chain order.
+    pub burn_log: Vec<Burn>,
     /// The `Paused` events: (L1 block, declared duration).
     pub pauses: Vec<(u64, u64)>,
+    /// N-02: the new bridge's minter whose `GenesisSupplyRecorded` are read with them (None: none), and those records.
+    pub minter: Option<String>,
+    pub records: Vec<RecordLog>,
 }
 
 impl OldBridgeLogs {
@@ -891,20 +958,44 @@ impl OldBridgeLogs {
         self.last.as_ref().map(|(b, _)| *b)
     }
 
+    /// N-02: where the minter's last `GenesisSupplyRecorded` read is (L1 block, log index), if it recorded `supply`
+    /// under `paused_until` (the values its `genesisSupply()` and `recordedPausedUntil()` give); None otherwise.
+    pub fn last_record(&self, supply: u128, paused_until: u64) -> Option<(u64, u64)> {
+        self.records.iter().max_by_key(|r| (r.block, r.log_index)).filter(|r| r.supply == supply && r.paused_until == paused_until).map(|r| (r.block, r.log_index))
+    }
+
     /// The old bridge `bridge`'s logs read on up to `head`, `span` blocks an `eth_getLogs` (the lead's decision B,
     /// 19/12): only the blocks after the last one read; from its deployment block `from_block` the first time, or when
     /// the last block read has another hash now (a reorganisation: everything read again). A read that fails keeps
     /// nothing of itself. `head`'s hash is taken before its logs are read: a reorganisation during the read is seen by
-    /// the next one.
-    pub fn read_on(&mut self, l1: &dyn crate::base_capture::BaseRpc, bridge: &str, from_block: u64, span: u64, head: u64, say: &dyn Fn(&str)) -> anyhow::Result<()> {
+    /// the next one. N-02: the `GenesisSupplyRecorded` of the new bridge's `minter` are read with them (in the same
+    /// `eth_getLogs`); a minter other than the last read's (none before the new bridge is deployed) is read from
+    /// `from_block` again, everything with it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_on(
+        &mut self,
+        l1: &dyn crate::base_capture::BaseRpc,
+        bridge: &str,
+        minter: Option<&str>,
+        from_block: u64,
+        span: u64,
+        head: u64,
+        say: &dyn Fn(&str),
+    ) -> anyhow::Result<()> {
+        let minter = minter.map(str::to_ascii_lowercase);
         let mut next = match &self.last {
             None => OldBridgeLogs::default(),
+            Some(_) if self.minter != minter => {
+                say(&format!("the new bridge's minter is {} now: the old bridge's logs are read again from block {from_block}", minter.as_deref().unwrap_or("none")));
+                OldBridgeLogs::default()
+            }
             Some((b, hash)) if block_hash(l1, *b)? == *hash => self.clone(),
             Some((b, _)) => {
                 say(&format!("L1 block {b}, the last one read, has another hash now: the old bridge's logs are read again from block {from_block}"));
                 OldBridgeLogs::default()
             }
         };
+        next.minter = minter;
         let mut from = next.read_to().map_or(from_block, |b| b + 1);
         if from > head {
             *self = next;
@@ -924,14 +1015,23 @@ impl OldBridgeLogs {
         Ok(())
     }
 
-    /// One `eth_getLogs` of the old bridge over `from..=to` (E-1: an answer that is not a list is an error).
+    /// One `eth_getLogs` of the old bridge (and of the minter, N-02) over `from..=to` (E-1: an answer that is not a
+    /// list is an error).
     fn read_window(&mut self, l1: &dyn crate::base_capture::BaseRpc, bridge: &str, from: u64, to: u64) -> anyhow::Result<()> {
-        let filter = serde_json::json!([{
-            "address": bridge,
-            "fromBlock": format!("0x{from:x}"),
-            "toBlock": format!("0x{to:x}"),
-            "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED]],
-        }]);
+        let filter = match &self.minter {
+            None => serde_json::json!([{
+                "address": bridge,
+                "fromBlock": format!("0x{from:x}"),
+                "toBlock": format!("0x{to:x}"),
+                "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED]],
+            }]),
+            Some(minter) => serde_json::json!([{
+                "address": [bridge, minter],
+                "fromBlock": format!("0x{from:x}"),
+                "toBlock": format!("0x{to:x}"),
+                "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED, crate::snapshot::GENESIS_SUPPLY_RECORDED_TOPIC]],
+            }]),
+        };
         let logs = match l1.rpc("eth_getLogs", filter)? {
             serde_json::Value::Array(logs) => logs,
             other => anyhow::bail!("eth_getLogs {from}..={to} answered {} instead of a list of logs", other.to_string().chars().take(200).collect::<String>()),
@@ -944,8 +1044,24 @@ impl OldBridgeLogs {
                 anyhow::ensure!(data.len() == 64, "Burned data of {} bytes", data.len());
                 let index = topics.get(1).and_then(|t| crate::parse32(t).ok()).map(|w| word_u64(&w, 0)).ok_or_else(|| anyhow::anyhow!("Burned without its index"))?;
                 anyhow::ensure!(self.burn_indices.insert(index), "Burned index {index} read twice");
-                self.burned += u128::from(word_u64(&data, 1));
+                let amount = word_u64(&data, 1);
+                self.burned += u128::from(amount);
                 self.burns += 1;
+                self.burn_log.push(Burn { index, amount, block: crate::l1::hex_u64(&lg["blockNumber"])?, log_index: crate::l1::hex_u64(&lg["logIndex"])? });
+                continue;
+            }
+            if topics.first().map(String::as_str) == Some(crate::snapshot::GENESIS_SUPPLY_RECORDED_TOPIC) {
+                // GenesisSupplyRecorded(uint256 supply, uint48 pausedUntil), the minter's only
+                let from_minter = lg["address"].as_str().map(str::to_ascii_lowercase);
+                anyhow::ensure!(from_minter.is_some() && from_minter == self.minter, "a GenesisSupplyRecorded log of {from_minter:?}, not of the minter");
+                let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
+                anyhow::ensure!(data.len() == 64 && data[..16] == [0u8; 16], "GenesisSupplyRecorded data of {} bytes, or a supply above 2^128", data.len());
+                self.records.push(RecordLog {
+                    block: crate::l1::hex_u64(&lg["blockNumber"])?,
+                    log_index: crate::l1::hex_u64(&lg["logIndex"])?,
+                    supply: u128::from_be_bytes(data[16..32].try_into().expect("16 bytes")),
+                    paused_until: word_u64(&data, 1),
+                });
                 continue;
             }
             if topics.first().map(String::as_str) == Some(TOPIC_PAUSED) {
@@ -1044,7 +1160,13 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
     let tip_id = word(&view("tip()", &[])?, 0);
     let gl = word_u64(&view("anchorBase()", &[])?, 0).checked_sub(1).ok_or_else(|| anyhow::anyhow!("the old bridge has no genesis"))?;
     let (head, _) = l1.readable_head(crate::relayer::DEFAULT_L1_CONFIRMATIONS)?;
-    logs.read_on(&l1, &bridge, cfg.l1_from_block, cfg.logs_span, head, say)?;
+    // N-02: the new bridge's minter (none before the new bridge is deployed): its GenesisSupplyRecorded are read with the
+    // old bridge's logs
+    let minter = match &cfg.new_bridge {
+        None => None,
+        Some(nb) => Some(word(&l1.call(nb, &crate::l1::selector("snapshotter()"))?, 0)).filter(|w| *w != [0u8; 32]).map(|w| format!("0x{}", hex::encode(&w[12..]))),
+    };
+    logs.read_on(&l1, &bridge, minter.as_deref(), cfg.l1_from_block, cfg.logs_span, head, say)?;
     let OldBridgeLogs { points, burned, burns, burn_indices, .. } = &*logs;
     let (burned, burns) = (*burned, *burns);
     let token = format!("0x{}", hex::encode(&word(&view("token()", &[])?, 0)[12..]));
@@ -1076,12 +1198,10 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
                 let root = Some(root_deposited);
                 let recorded = match u64_of(call(&minter, "recordedPausedUntil()")?) {
                     0 => None,
-                    paused_until => Some(Recorded {
-                        supply: u128::from_be_bytes(call(&minter, "genesisSupply()")?[16..].try_into().expect("16 bytes")),
-                        paused_until,
-                        old_paused_until,
-                        root: root_deposited,
-                    }),
+                    paused_until => {
+                        let supply = u128::from_be_bytes(call(&minter, "genesisSupply()")?[16..].try_into().expect("16 bytes"));
+                        Some(Recorded { supply, paused_until, old_paused_until, root: root_deposited, at: logs.last_record(supply, paused_until) })
+                    }
                 };
                 (recorded, root, Some(l_new))
             }
@@ -1094,7 +1214,7 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
     let last_switch_at = read_word("lastSwitchAt()").map(u64_at);
     let d_slow = read_word("D_SLOW()").map(u64_at);
     let suspect_minted = read_word("suspectMinted()").map(|w| u128::from_be_bytes(w[16..].try_into().expect("16 bytes")));
-    let supply = Supply { total_supply, burned, burns, first_burn_index: cfg.first_burn_index, next_burn_index, recorded };
+    let supply = Supply { total_supply, burned, burns, first_burn_index: cfg.first_burn_index, next_burn_index, recorded, burn_log: &logs.burn_log };
     say(&format!("old wJTM {token}: totalSupply {total_supply} µJTM; {burns} burns of {burned} µJTM read, nextBurnIndex {next_burn_index}"));
     let canon = canonical(points, genesis, final_id)?;
     let l_old = points[&final_id].cp.locked_height;
@@ -1238,6 +1358,9 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
 /// The co-signer's gate A is read again this long after each read ends (a read is minutes of L1 logs and node headers:
 /// 705 s in the rehearsal of 16/12); with the read after it, it stays below [`GATE_A_MAX_AGE_SECS`] (the lead, 19/12).
 pub const GATE_A_EVERY_SECS: u64 = 1800;
+/// N-11 (the lead's decision): a read of gate A that FAILED (no verdict: NOT_READY) is tried again this long after it
+/// ended, not [`GATE_A_EVERY_SECS`]: one read at a time, a dead endpoint asked at most once a minute.
+pub const GATE_A_RETRY_SECS: u64 = 60;
 /// The co-signer takes gate A's last verdict only this long after its read ended (older: NOT_READY).
 pub const GATE_A_MAX_AGE_SECS: u64 = 3600;
 
@@ -1257,18 +1380,20 @@ pub struct GateAWatch {
 type LastRead = Option<(u64, Result<Gate, String>)>;
 
 impl GateAWatch {
-    /// The thread, started now: `read`, then `every` before the next read (`read` keeps what it read between calls).
-    pub fn spawn(mut read: impl FnMut() -> anyhow::Result<Gate> + Send + 'static, every: Duration) -> anyhow::Result<Self> {
+    /// The thread, started now: `read`, then `every` before the next read, `retry` after a read that failed (N-11)
+    /// (`read` keeps what it read between calls).
+    pub fn spawn(mut read: impl FnMut() -> anyhow::Result<Gate> + Send + 'static, every: Duration, retry: Duration) -> anyhow::Result<Self> {
         let last = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_last, thread_stop) = (last.clone(), stop.clone());
         std::thread::Builder::new().name("gate-a".into()).spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 let verdict = read().map_err(|e| format!("{e:#}"));
+                let wait = if verdict.is_ok() { every } else { retry };
                 *lock(&thread_last) = Some((crate::now_unix(), verdict));
-                let until = std::time::Instant::now() + every;
+                let until = std::time::Instant::now() + wait;
                 while !thread_stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(50).min(every));
+                    std::thread::sleep(Duration::from_millis(50).min(wait));
                 }
             }
         })?;
