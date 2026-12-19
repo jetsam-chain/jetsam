@@ -291,6 +291,9 @@ pub struct OldTip {
     pub g0: u64,
     /// N-04: when it is read (host time).
     pub now: u64,
+    /// N-04 (the lead's decision 19/12): read for a co-signer's signature ([`check_cosign_gates`]): a missing guard is
+    /// RED whatever the planned G0 (a G0 mistyped in the future does not soften it); `g-gates` alone notes it before G0.
+    pub signing: bool,
 }
 
 /// Gate A's verdict on the old bridge's tip ([`judge_tip`]): RED reasons, ALERT lines (shown, not blocking), notes.
@@ -365,7 +368,7 @@ pub fn judge_tip(t: &OldTip, l_old: u64, archive: &BTreeMap<u64, Body>) -> TipCh
     if t.l_new.is_none() {
         missing.push("L_new not read (no new_bridge, or its genesis not installed): the final point's guard is not checked".to_string());
     }
-    if !above && t.now < t.g0 {
+    if !above && !t.signing && t.now < t.g0 {
         c.notes.extend(missing.into_iter().map(|m| format!("{m}; RED from G0 on (the planned G0 {})", t.g0)));
     } else {
         why.extend(missing);
@@ -920,6 +923,9 @@ pub struct GatesConfig {
     #[serde(default)]
     pub egress: crate::config::EgressConfig,
     pub nodes: Vec<GateNodeConfig>,
+    /// N-04: set by [`check_cosign_gates`] only (never read from gates.toml): gate A read for a co-signer's signature.
+    #[serde(skip)]
+    pub signing: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -1353,8 +1359,8 @@ pub fn read_base_on(
 /// N-04 (the lead's decision): a co-signer's gates.toml (`[cosign] gates_config`), checked at start: its new_bridge is
 /// the co-signer's `bridge` (relay.toml `l1_bridge`), it noted old_suspect_minted at G0, and its old_bridge is
 /// `minter_old_bridge`, the snapshot minter's `oldBridge()` read at start. Any of these missing or another: an error
-/// (jg-relay does not start).
-pub fn check_cosign_gates(g: &GatesConfig, bridge: &[u8; 20], minter_old_bridge: &[u8; 20]) -> anyhow::Result<()> {
+/// (jg-relay does not start). Taken: the gates the co-signer reads, marked `signing` (a missing guard RED whatever g0).
+pub fn check_cosign_gates(g: &GatesConfig, bridge: &[u8; 20], minter_old_bridge: &[u8; 20]) -> anyhow::Result<GatesConfig> {
     let nb = g.new_bridge.as_deref().ok_or_else(|| {
         anyhow::anyhow!("new_bridge is absent: gate A would not read L_new, the old bridge's final point would go unguarded (N-04)")
     })?;
@@ -1371,7 +1377,8 @@ pub fn check_cosign_gates(g: &GatesConfig, bridge: &[u8; 20], minter_old_bridge:
         hex::encode(old),
         hex::encode(minter_old_bridge)
     );
-    Ok(())
+    // the gates the co-signer reads: a missing guard RED whatever the planned G0 (the lead's condition 19/12)
+    Ok(GatesConfig { signing: true, ..g.clone() })
 }
 
 /// N-04: the snapshot minter `minter`'s `oldBridge()` (an immutable) read at start on `endpoints` (each one's name and
@@ -1618,6 +1625,7 @@ pub fn read(cfg: &GatesConfig, logs: &mut BTreeMap<String, OldBridgeLogs>, say: 
         l_new: base.l_new.clone(),
         g0: cfg.g0,
         now: crate::now_unix(),
+        signing: cfg.signing,
     };
     let mut a = gate_a(&index, start, l_old, &judge_tip(&old_tip, l_old, &index), &listed, &archive_red, &reads, Some(supply), Some(canon_final_count), &minted);
     // N-04 (F-04): Base endpoints that disagree make gate A RED, whatever the reading judged says

@@ -112,6 +112,7 @@ fn gate_a_is_red_when_the_old_bridge_has_a_pending_point() {
         l_new: None,
         g0: 1_800_000_000,
         now: 1_800_000_000,
+        signing: false,
     };
     let g = gate_a(&a, GL, L_OLD, &judge_tip(&t, L_OLD, &a), &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
     assert!(g.red[0].contains("pending"));
@@ -695,6 +696,7 @@ fn paused_with_p() -> OldTip {
         l_new: Some(Ok(L_OLD)),
         g0: G0,
         now: G0 + 10 * 3600,
+        signing: false,
     }
 }
 
@@ -1217,7 +1219,7 @@ fn a_cosigner_refuses_a_gates_config_without_its_guards() {
     let ok = cosign_gates_toml(&format!("{nb}old_suspect_minted = 0\n"));
     check_cosign_gates(&ok, &bridge, &old).unwrap();
     let why = |g: &GatesConfig, bridge: &[u8; 20], old: &[u8; 20]| match check_cosign_gates(g, bridge, old) {
-        Ok(()) => panic!("taken: {g:?}"),
+        Ok(_) => panic!("taken: {g:?}"),
         Err(e) => format!("{e:#}"),
     };
     let w = why(&cosign_gates_toml("old_suspect_minted = 0\n"), &bridge, &old);
@@ -1455,4 +1457,49 @@ fn g_gates_alerts_when_two_pauses_leave_the_budget_unspent_and_the_tip_is_below_
     assert!(al[0].contains("2027-01-19 22:00:00 UTC"), "pausedUntil + D_SLOW = G0 + 110 h: {al:?}");
     assert!(pause_alerts(p2 - 12 * 3600, G0, p2, &Ok(D_SLOW), Some(R), R, &two).is_empty(), "the tip at R");
     assert!(pause_alerts(p2 - 12 * 3600 - 1, G0, p2, &Ok(D_SLOW), Some(R - 1), R, &two).is_empty(), "before pausedUntil − 12 h");
+}
+
+/// N-04, the lead's condition (19/12): gate A read for a co-signer's signature is RED without its guard even before
+/// the planned G0: a G0 mistyped in the future in gates.toml does not turn the missing guard into a note on the
+/// signing path (`g-gates` alone, not signing, keeps its note before G0).
+#[test]
+fn a_cosigners_gate_a_is_red_without_its_guard_even_before_the_planned_g0() {
+    let at_final = OldTip { tip_id: [0x40; 32], pending: vec![], ..paused_with_p() };
+    let unguarded = OldTip { l_new: None, suspect_minted_at_g0: None, now: G0 - 3600, ..at_final };
+    let c = judge_tip(&OldTip { signing: true, ..unguarded.clone() }, L_OLD, &archive_with_45());
+    assert!(c.red.iter().any(|r| r.contains("old_suspect_minted")) && c.red.iter().any(|r| r.contains("L_new")), "{c:?}");
+    // g-gates (not signing): a note before G0, as before
+    let c = judge_tip(&unguarded, L_OLD, &archive_with_45());
+    assert!(c.red.is_empty() && c.notes.iter().any(|n| n.contains("from G0 on")), "{c:?}");
+}
+
+/// N-04: the gates a co-signer reads are the ones check_cosign_gates returns, marked for signing; gates.toml cannot
+/// set that mark (an unknown key there is refused).
+#[test]
+fn the_gates_a_cosigner_reads_are_marked_for_signing_and_gates_toml_cannot_set_it() {
+    let nb = format!("new_bridge = \"0x{}\"\n", "2b".repeat(20));
+    let ok = cosign_gates_toml(&format!("{nb}old_suspect_minted = 0\n"));
+    assert!(!ok.signing);
+    assert!(check_cosign_gates(&ok, &[0x2b; 20], &[0x52; 20]).unwrap().signing);
+    let set = toml::from_str::<GatesConfig>(&format!(
+        "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x{}\"\nl1_rpcs = [\"http://127.0.0.1:1\", \"http://127.0.0.1:2\"]\nl1_from_block = 1\n\
+         first_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nsigning = true\nnodes = []\n",
+        "52".repeat(20)
+    ));
+    assert!(set.is_err(), "{set:?}");
+}
+
+/// N-04, lock: the start of a co-signer refuses a gates_config without its guards whatever its planned G0 (far in the
+/// future included): check_cosign_gates does not read g0.
+#[test]
+fn a_cosigner_refuses_a_gates_config_without_its_guards_whatever_its_g0() {
+    let nb = format!("new_bridge = \"0x{}\"\n", "2b".repeat(20));
+    for g0 in [0u64, 1, 4_102_444_800, u64::MAX] {
+        let mut no_new_bridge = cosign_gates_toml("old_suspect_minted = 0\n");
+        no_new_bridge.g0 = g0;
+        assert!(check_cosign_gates(&no_new_bridge, &[0x2b; 20], &[0x52; 20]).is_err(), "g0 {g0}: no new_bridge taken");
+        let mut no_suspect = cosign_gates_toml(&nb);
+        no_suspect.g0 = g0;
+        assert!(check_cosign_gates(&no_suspect, &[0x2b; 20], &[0x52; 20]).is_err(), "g0 {g0}: no old_suspect_minted taken");
+    }
 }

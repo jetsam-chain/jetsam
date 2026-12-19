@@ -1809,7 +1809,7 @@ fn run() -> anyhow::Result<()> {
                     let named: Vec<(String, &dyn jetsam_guardian::base_capture::BaseRpc)> =
                         bases.iter().enumerate().map(|(i, l)| (format!("base_rpcs[{i}]"), l as &dyn jetsam_guardian::base_capture::BaseRpc)).collect();
                     let old_bridge = jetsam_guardian::g_gates::minter_old_bridge_agreed(&named, chain_id, &minter).map_err(refused)?;
-                    jetsam_guardian::g_gates::check_cosign_gates(&gates, &bridge, &old_bridge).map_err(refused)?;
+                    let gates = jetsam_guardian::g_gates::check_cosign_gates(&gates, &bridge, &old_bridge).map_err(refused)?;
                     log(&format!(
                         "COSIGN gate A: read as g-gates reads it ({}), every {} s apart from the requests; a snapshot root is signed only with it GREEN, read at most {} s before",
                         path.display(),
