@@ -1350,6 +1350,17 @@ impl crate::base_capture::BaseRpc for GateBase {
             "eth_getLogs" => {
                 let (from, to) = (num(&params[0]["fromBlock"])?, num(&params[0]["toBlock"])?);
                 let mut logs = Vec::new();
+                // the genesis point, as initGenesis emits it (CheckpointAccepted, parent 0, no deposit block)
+                if (from..=to).contains(&400) {
+                    let g = cp(GL);
+                    let mut data: Vec<u8> = g.words().concat();
+                    for x in [0u64, 12 * 32, 0] {
+                        data.extend_from_slice(&crate::checkpoint::w64(x));
+                    }
+                    logs.push(json!({"address": OLD_BRIDGE, "blockNumber": "0x190", "logIndex": "0x0",
+                        "topics": [crate::l1::TOPIC_CHECKPOINT_ACCEPTED, format!("0x{}", hex::encode(g.id())), format!("0x{:064x}", 0)],
+                        "data": format!("0x{}", hex::encode(data))}));
+                }
                 if (from..=to).contains(&500) {
                     let f = final_point();
                     let mut data: Vec<u8> = f.words().concat();
@@ -1512,4 +1523,104 @@ fn a_cosigner_refuses_a_gates_config_without_its_guards_whatever_its_g0() {
         no_suspect.g0 = g0;
         assert!(check_cosign_gates(&no_suspect, &[0x2b; 20], &[0x52; 20]).is_err(), "g0 {g0}: no old_suspect_minted taken");
     }
+}
+
+/// T-02 (third Fable review): gate A as [`read`] judges it, on Base endpoints given (no node: gate A is RED anyway,
+/// these tests look at one message each), the archive of [`archive`] in a directory of its own.
+fn read_on_endpoints(name: &str, cfg: &GatesConfig, eps: &[&GateBase]) -> Gate {
+    let dir = std::env::temp_dir().join(format!("g-gates-read-on-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.json"), serde_json::to_string(&archive()).unwrap()).unwrap();
+    let cfg = GatesConfig { archive: dir.clone(), network: format!("0x{}", "01".repeat(32)), ..cfg.clone() };
+    let gates = read_on(&cfg, &named(eps), &crate::rpc::Egress::Clearnet, &mut BTreeMap::new(), &|_| {});
+    std::fs::remove_dir_all(&dir).unwrap();
+    gates.unwrap().a
+}
+
+/// T-02: two Base endpoints that disagree make the gate A that `read` returns RED (N-04's last link: the
+/// disagreement carried into gate A, not only into the reading).
+#[test]
+fn the_gate_a_read_returns_is_red_when_its_base_endpoints_disagree() {
+    let (e0, e1) = (gate_base(1_000, 10_000_000), gate_base(1_000, 10_000_001));
+    let a = read_on_endpoints("disagree", &gate_base_cfg(), &[&e0, &e1]);
+    assert!(a.red.iter().any(|r| r.contains("disagree") && r.contains("totalSupply")), "{}", a.report());
+    let (e0, e1) = (gate_base(1_000, 10_000_000), gate_base(1_000, 10_000_000));
+    let a = read_on_endpoints("agree", &gate_base_cfg(), &[&e0, &e1]);
+    assert!(!a.red.iter().any(|r| r.contains("disagree")), "{}", a.report());
+}
+
+/// T-02: the `signing` mark of the gates a co-signer reads (56eb1ee) reaches the gate A that `read` judges: before
+/// the planned G0, a missing guard (no old_suspect_minted) is RED for a co-signer, only said for a reading of the gates.
+#[test]
+fn the_gate_a_read_returns_for_a_cosigner_is_red_without_its_guard_before_g0() {
+    let (e0, e1) = (gate_base(1_000, 10_000_000), gate_base(1_000, 10_000_000));
+    let cfg = GatesConfig { old_suspect_minted: None, g0: crate::now_unix() + 30 * 86_400, ..gate_base_cfg() };
+    let unguarded = |a: &Gate| a.red.iter().any(|r| r.contains("no suspectMinted noted at G0"));
+    let a = read_on_endpoints("signing", &GatesConfig { signing: true, ..cfg.clone() }, &[&e0, &e1]);
+    assert!(unguarded(&a), "a co-signer: RED whatever g0: {}", a.report());
+    let a = read_on_endpoints("reading", &GatesConfig { signing: false, ..cfg }, &[&e0, &e1]);
+    assert!(!unguarded(&a), "a reading of the gates before G0: said, not RED: {}", a.report());
+}
+
+/// T-04 (third Fable review): a co-signer whose gates.toml names gate A's Base endpoints so that gate A could never
+/// be read (one endpoint, or two on one host) is refused at start, not found blind after R.
+#[test]
+fn a_cosigner_refuses_at_start_l1_rpcs_gate_a_could_never_read() {
+    let old = crate::fill::parse20(OLD_BRIDGE).unwrap();
+    let bridge = crate::fill::parse20(NEW_BRIDGE).unwrap();
+    let with = |rpcs: &[&str]| {
+        let g = GatesConfig { l1_rpcs: rpcs.iter().map(|u| u.to_string()).collect(), ..gate_base_cfg() };
+        check_cosign_gates(&g, &bridge, &old).map(|_| ()).map_err(|e| format!("{e:#}"))
+    };
+    let e = with(&["https://a.example.com/k1"]).unwrap_err();
+    assert!(e.contains("l1_rpcs") && e.contains("2 Base RPCs"), "{e}");
+    let e = with(&["https://a.example.com/k1", "https://a.example.com/k2"]).unwrap_err();
+    assert!(e.contains("l1_rpcs") && e.contains("one host"), "{e}");
+    with(&["https://a.example.com/k1", "https://b.example.org/k2"]).unwrap();
+}
+
+/// T-02 + T-04: the co-signer's gate A as jg-relay starts it (`cosign_gate_a`): its gates.toml text checked at start
+/// (a gates.toml without its guards: refused), then every read is of the CHECKED gates (marked `signing`) and each
+/// verdict is said in one line (GREEN, RED with its reasons, NOT_READY with why).
+#[test]
+fn the_cosigners_gate_a_reads_the_checked_gates_and_says_each_verdict() {
+    use std::sync::{Arc, Mutex};
+    let old = crate::fill::parse20(OLD_BRIDGE).unwrap();
+    let bridge = crate::fill::parse20(NEW_BRIDGE).unwrap();
+    let text = |extra: &str| {
+        format!(
+            "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"{OLD_BRIDGE}\"\nl1_rpcs = [\"http://127.0.0.1:1\", \"http://127.0.0.1:2\"]\n\
+             l1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\n{extra}nodes = []\n"
+        )
+    };
+    let ms = std::time::Duration::from_millis(20);
+    let never = |_: &GatesConfig, _: &mut BTreeMap<String, OldBridgeLogs>| -> anyhow::Result<Gate> { panic!("not read") };
+    let e = cosign_gate_a(&text(""), &bridge, &old, never, |_: &str| {}, ms, ms).map(|_| ()).unwrap_err();
+    assert!(format!("{e:#}").contains("new_bridge is absent"), "{e:#}");
+
+    let signing = Arc::new(Mutex::new(Vec::new()));
+    let said = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (seen, lines) = (signing.clone(), said.clone());
+    let mut n = 0;
+    let read = move |g: &GatesConfig, _: &mut BTreeMap<String, OldBridgeLogs>| -> anyhow::Result<Gate> {
+        seen.lock().unwrap().push(g.signing);
+        n += 1;
+        match n {
+            1 => Ok(Gate { red: vec!["the Base endpoints disagree".into()], ..Gate::named("A") }),
+            2 => anyhow::bail!("the L1 endpoint is down"),
+            _ => Ok(Gate::named("A")),
+        }
+    };
+    let ok = text(&format!("new_bridge = \"{NEW_BRIDGE}\"\nold_suspect_minted = 0\n"));
+    let w = cosign_gate_a(&ok, &bridge, &old, read, move |m: &str| lines.lock().unwrap().push(m.to_string()), ms, ms).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while said.lock().unwrap().len() < 3 && std::time::Instant::now() < until {
+        std::thread::sleep(ms);
+    }
+    drop(w);
+    let said = said.lock().unwrap().clone();
+    assert!(signing.lock().unwrap().iter().all(|s| *s) && !signing.lock().unwrap().is_empty(), "the checked gates, marked signing");
+    assert!(said[0].starts_with("COSIGN gate A read: RED") && said[0].contains("the Base endpoints disagree"), "{said:?}");
+    assert!(said[1].starts_with("COSIGN gate A read: NOT_READY") && said[1].contains("the L1 endpoint is down"), "{said:?}");
+    assert!(said[2].starts_with("COSIGN gate A read: GREEN"), "{said:?}");
 }

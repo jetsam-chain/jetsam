@@ -1372,6 +1372,10 @@ pub fn check_cosign_gates(g: &GatesConfig, bridge: &[u8; 20], minter_old_bridge:
         hex::encode(bridge)
     );
     anyhow::ensure!(g.old_suspect_minted.is_some(), "old_suspect_minted is absent: the old bridge's suspectMinted() noted at G0 is needed to guard its final point (N-04)");
+    // T-04: gate A's Base endpoints, the rule `read` applies before each read, checked at start: a co-signer that
+    // could never read gate A is refused now, not found after R
+    crate::fast_run::check_base_rpcs(&g.l1_rpcs, &|_: &str| anyhow::bail!("not asked here"), g.l1_chain_id)
+        .map_err(|e| anyhow::anyhow!("gates.toml l1_rpcs (F-04, the rule of fast-run's --base): {e:#}: gate A could never be read (T-04)"))?;
     let old = crate::fill::parse20(&g.old_bridge)?;
     anyhow::ensure!(
         old == *minter_old_bridge,
@@ -1381,6 +1385,42 @@ pub fn check_cosign_gates(g: &GatesConfig, bridge: &[u8; 20], minter_old_bridge:
     );
     // the gates the co-signer reads: a missing guard RED whatever the planned G0 (the lead's condition 19/12)
     Ok(GatesConfig { signing: true, ..g.clone() })
+}
+
+/// The co-signer's gate A as jg-relay starts it (T-02, T-04): its gates.toml `text` checked now
+/// ([`check_cosign_gates`]; refused: jg-relay does not start), then read by `read` again and again in a
+/// [`GateAWatch`] (`every`, `retry`), always the CHECKED gates (marked `signing`), the old bridge's logs read on from one
+/// read to the next; each verdict said in one line ([`gate_a_said`]).
+pub fn cosign_gate_a(
+    text: &str,
+    bridge: &[u8; 20],
+    minter_old_bridge: &[u8; 20],
+    mut read: impl FnMut(&GatesConfig, &mut BTreeMap<String, OldBridgeLogs>) -> anyhow::Result<Gate> + Send + 'static,
+    say: impl Fn(&str) + Send + 'static,
+    every: Duration,
+    retry: Duration,
+) -> anyhow::Result<GateAWatch> {
+    let g: GatesConfig = toml::from_str(text)?;
+    let gates = check_cosign_gates(&g, bridge, minter_old_bridge)?;
+    let mut logs = BTreeMap::new();
+    GateAWatch::spawn(
+        move || {
+            let verdict = read(&gates, &mut logs);
+            say(&gate_a_said(&verdict));
+            verdict
+        },
+        every,
+        retry,
+    )
+}
+
+/// T-04: one line per read of the co-signer's gate A: GREEN, RED with its reasons, NOT_READY with why the read failed.
+pub fn gate_a_said(verdict: &anyhow::Result<Gate>) -> String {
+    match verdict {
+        Ok(g) if g.green() => "COSIGN gate A read: GREEN".to_string(),
+        Ok(g) => format!("COSIGN gate A read: RED ({} reason(s)): {}", g.red.len(), g.red.join(" | ")),
+        Err(e) => format!("COSIGN gate A read: NOT_READY (read again in {GATE_A_RETRY_SECS} s): {e:#}"),
+    }
 }
 
 /// N-04: the snapshot minter `minter`'s `oldBridge()` (an immutable) read at start on `endpoints` (each one's name and
@@ -1483,7 +1523,6 @@ pub fn last_line(gates: &Gates, now: u64, g0: u64) -> String {
 /// `logs` (the reading kept from the last call, [`OldBridgeLogs::read_on`]). The co-signer reads gate A with it
 /// ([`GateAWatch`], the lead's decision 1, 19/12).
 pub fn read(cfg: &GatesConfig, logs: &mut BTreeMap<String, OldBridgeLogs>, say: &dyn Fn(&str)) -> anyhow::Result<Gates> {
-    use crate::observer::NodeSource;
     // N-04 (F-04): gate A's Base endpoints, two at least, none twice, each on its own host (fast-run's rule for its
     // --base): refused before anything is read; their chain is checked as each one is read (read_base_on)
     crate::fast_run::check_base_rpcs(&cfg.l1_rpcs, &|_: &str| anyhow::bail!("not asked here"), cfg.l1_chain_id)
@@ -1491,6 +1530,23 @@ pub fn read(cfg: &GatesConfig, logs: &mut BTreeMap<String, OldBridgeLogs>, say: 
     let domain = crate::Domain { network: crate::parse32(&cfg.network)?, l1_chain_id: cfg.l1_chain_id, l1_bridge: crate::fill::parse20(&cfg.old_bridge)? };
     let sources = cfg.nodes.iter().map(|n| (format!("node {}", n.name), n.rpc.as_str())).chain(cfg.l1_rpcs.iter().enumerate().map(|(i, u)| (format!("l1_rpcs[{i}]"), u.as_str())));
     let egress = crate::config::checked_egress(&cfg.egress, Some(&domain), sources)?;
+    // the old bridge, the old wJTM, the new bridge and its minter: read on every endpoint at one block, agreed (N-04)
+    let l1s: Vec<crate::l1::L1> = cfg.l1_rpcs.iter().map(|u| crate::l1::L1::via(u, egress.clone())).collect();
+    let endpoints: Vec<(String, &dyn crate::base_capture::BaseRpc)> =
+        l1s.iter().enumerate().map(|(i, l)| (format!("l1_rpcs[{i}]"), l as &dyn crate::base_capture::BaseRpc)).collect();
+    read_on(cfg, &endpoints, &egress, logs, say)
+}
+
+/// [`read`] on gate A's Base `endpoints` (each one's name and its RPC), the nodes reached through `egress`.
+pub(crate) fn read_on(
+    cfg: &GatesConfig,
+    endpoints: &[(String, &dyn crate::base_capture::BaseRpc)],
+    egress: &crate::rpc::Egress,
+    logs: &mut BTreeMap<String, OldBridgeLogs>,
+    say: &dyn Fn(&str),
+) -> anyhow::Result<Gates> {
+    use crate::observer::NodeSource;
+    let domain = crate::Domain { network: crate::parse32(&cfg.network)?, l1_chain_id: cfg.l1_chain_id, l1_bridge: crate::fill::parse20(&cfg.old_bridge)? };
     let rules = jetsam_chain::consensus::vault::VaultRules::current();
 
     // the archive (read only: its files, never Archive::open)
@@ -1498,11 +1554,7 @@ pub fn read(cfg: &GatesConfig, logs: &mut BTreeMap<String, OldBridgeLogs>, say: 
     say(&format!("archive {}: {} bodies, {}..={}", cfg.archive.display(), index.len(), index.keys().next().unwrap_or(&0), index.keys().last().unwrap_or(&0)));
     let archive_top = *index.keys().last().unwrap_or(&0);
 
-    // the old bridge, the old wJTM, the new bridge and its minter: read on every endpoint at one block, agreed (N-04)
-    let l1s: Vec<crate::l1::L1> = cfg.l1_rpcs.iter().map(|u| crate::l1::L1::via(u, egress.clone())).collect();
-    let endpoints: Vec<(String, &dyn crate::base_capture::BaseRpc)> =
-        l1s.iter().enumerate().map(|(i, l)| (format!("l1_rpcs[{i}]"), l as &dyn crate::base_capture::BaseRpc)).collect();
-    let (at, agreed) = read_base_on(&endpoints, cfg, logs, &index, say)?;
+    let (at, agreed) = read_base_on(endpoints, cfg, logs, &index, say)?;
     for a in &agreed.aside {
         say(&format!("set aside at L1 block {at}: {a}"));
     }
