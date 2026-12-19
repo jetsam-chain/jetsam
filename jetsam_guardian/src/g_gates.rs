@@ -584,8 +584,9 @@ pub fn gate_a(
                         Some((block, _)) => g.red.push(format!(
                             "the new bridge's minter recorded {} µJTM at L1 block {block}, deposits minted {minted_sum} − burned {} = {e}: the gap of {} µJTM is \
                              not the {sum} µJTM of the {} burn(s) after that record{}{named}; to do: read gate A again (a log not read yet); if it \
-                             stays RED, check that no old wJTM was minted since initGenesis, then call recordGenesisSupply again during the pause \
-                             (F02-P2-DESIGN.md §15) and take B after that record",
+                             stays RED, check that no old wJTM was minted since initGenesis, then call recordGenesisSupply in a new pause of the old \
+                             bridge (one record per pause: a second one in this pause reverts RecordedThisPause; F02-P2-DESIGN.md §15) and \
+                             take B after that record",
                             r.supply,
                             s.burned,
                             r.supply - e,
@@ -595,7 +596,8 @@ pub fn gate_a(
                         None => g.red.push(format!(
                             "the new bridge's minter recorded {} µJTM, deposits minted {minted_sum} − burned {} = {e}, and its GenesisSupplyRecorded is not \
                              among the logs read: the burns after it are not known; to do: read gate A again; if it stays RED, call \
-                             recordGenesisSupply again during the pause (F02-P2-DESIGN.md §15) and take B after that record",
+                             recordGenesisSupply in a new pause of the old bridge (one record per pause: a second one in this pause reverts \
+                             RecordedThisPause; F02-P2-DESIGN.md §15) and take B after that record",
                             r.supply, s.burned
                         )),
                     }

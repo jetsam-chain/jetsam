@@ -1085,7 +1085,17 @@ fn a_gap_that_is_not_the_burns_after_the_record_stays_red_and_says_what_to_do() 
     let a = archive();
     let with = |s: Supply| gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &nodes(&a), Some(s), None, &all_minted);
     static ONE: [Burn; 1] = [Burn { index: 3, amount: 500_000, block: 400, log_index: 2 }];
-    let says_what_to_do = |g: &Gate| g.red.iter().any(|r| r.contains("minter recorded") && r.contains("recordGenesisSupply again") && r.contains("B after"));
+    // T-01 (third Fable review): the minter takes one record per pause of the old bridge (N-01, RecordedThisPause): the
+    // message says to record in a NEW pause, never "again during the pause"
+    let says_what_to_do = |g: &Gate| {
+        g.red.iter().any(|r| {
+            r.contains("minter recorded")
+                && r.contains("a new pause of the old bridge")
+                && r.contains("RecordedThisPause")
+                && r.contains("B after")
+                && !r.contains("again during the pause")
+        })
+    };
     // one µJTM above the burns after the record
     let g = with(burned_after_the_record(&a, &ONE, 1));
     assert!(!g.green() && says_what_to_do(&g), "{}", g.report());
