@@ -680,10 +680,11 @@ pub struct ToolConfig {
 pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
      --minter <0x…> --bridge <0x…> --from-block <n> --block <B> --out <file> [--chain-id <id>, this build's Base] \
      [--deadline <unix time>]\n\
-     jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…]\n\
-     jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…] [--send [--mainnet] --config <jg-snapshot.toml> --state-dir <dir>]\n\
-     jg-snapshot claim --snapshot <file> --base <url> [--base <url>…] [--batch <n>, 50] [--send [--mainnet] --config <jg-snapshot.toml> \
-     --state-dir <dir>]\n\
+     jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…, each on another host]\n\
+     jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…, each on another host] [--send [--mainnet] \
+     --config <jg-snapshot.toml> --state-dir <dir>]\n\
+     jg-snapshot claim --snapshot <file> --base <url> --base <url> [--base <url>…, each on another host; each serves the state at the \
+     file's block B] [--batch <n>, 50] [--send [--mainnet] --config <jg-snapshot.toml> --state-dir <dir>]\n\
      every command: [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050]";
 
 struct Args<'a>(&'a [String]);
@@ -798,6 +799,16 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         );
     }
     let egress = crate::config::robot_egress(args, sources)?;
+    // T-07 (third Fable review): collect, deposit and claim take their --base endpoints as build does (F-04, fast-run's
+    // rule): two at least, none twice, none on the host of another, none on another chain than the file's request
+    if let Some(f) = &file {
+        crate::fast_run::check_base_rpcs(
+            &a.values("--base"),
+            &|u: &str| crate::l1::hex_u64(&crate::l1::L1::via(u, egress).rpc("eth_chainId", json!([]))?),
+            f.request.chain_id,
+        )
+        .map_err(|e| anyhow::anyhow!("--base (checked as fast-run's): {e:#}"))?;
+    }
     match (command, file) {
         ("build", _) => {
             let out = a.need("--out")?;

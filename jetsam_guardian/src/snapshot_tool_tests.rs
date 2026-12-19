@@ -942,7 +942,8 @@ fn deposit_and_claim_stop_when_the_snapshotter_is_not_read_on_two_endpoints_that
         assert!(e.as_deref().is_some_and(|e| e.contains("snapshotter()") && e.contains("disagree")), "{cmd}: {e:?}");
         assert!(!minter_asked, "{cmd}: the file's minter was asked");
         let (e, minter_asked) = dry_run_on(cmd, vec![base(3)]);
-        assert!(e.as_deref().is_some_and(|e| e.contains("two independent ones are needed")), "{cmd}, one endpoint: {e:?}");
+        // T-07: one --base is now refused first, with fast-run's rule (before any request); still stopped
+        assert!(e.as_deref().is_some_and(|e| e.contains("2 Base RPCs at least") && e.contains("--base")), "{cmd}, one endpoint: {e:?}");
         assert!(!minter_asked, "{cmd}, one endpoint: the file's minter was asked");
     }
 }
@@ -981,4 +982,44 @@ fn build_hashes_the_tree_a_bounded_number_of_times_for_a_thousand_holders() {
     assert_eq!(f.leaves.len(), N);
     let bound = (N * (N.next_power_of_two().trailing_zeros() as usize + 4)) as u64;
     assert!(hashed <= bound, "{hashed} pairs hashed for {N} holders, bound {bound}");
+}
+
+/// T-07 (third Fable review): collect, deposit and claim take their `--base` endpoints as build does (fast-run's rule,
+/// F-04): the same endpoint given twice, or two on one host, is not two readings; refused before any request to Base.
+#[test]
+fn collect_deposit_and_claim_refuse_one_endpoint_given_twice_before_any_request() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snapshot.json");
+    std::fs::write(&file, serde_json::to_vec_pretty(&signed_file()).unwrap()).unwrap();
+    let config = dir.path().join("snapshot.toml");
+    std::fs::write(&config, "").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    for (cmd, second, why) in [
+        ("collect", url.clone(), "given twice"),
+        ("deposit", url.clone(), "given twice"),
+        ("claim", url.clone(), "given twice"),
+        ("claim", format!("{url}/"), "given twice"),
+        ("deposit", "http://a.example.com/k1".to_string(), "--base"),
+    ] {
+        let first = if why == "--base" { "http://a.example.com/k2".to_string() } else { url.clone() };
+        let mut args: Vec<String> = [cmd, "--snapshot", &file.display().to_string(), "--base", &first, "--base", &second].iter().map(|a| a.to_string()).collect();
+        if cmd == "collect" {
+            args.extend(["--config".to_string(), config.display().to_string()]);
+        }
+        let e = match cli(&args) {
+            Ok(()) => panic!("{cmd} ran on one endpoint given twice"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(e.contains("--base") && (e.contains(why) || e.contains("one host")), "{cmd} {first} {second}: {e}");
+    }
+    let mut connections = 0;
+    while let Ok((mut s, _)) = listener.accept() {
+        let mut buf = [0u8; 16];
+        let _ = s.read(&mut buf);
+        connections += 1;
+    }
+    assert_eq!(connections, 0, "no request reached Base");
 }
