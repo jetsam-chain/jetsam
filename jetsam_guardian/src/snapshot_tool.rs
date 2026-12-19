@@ -8,10 +8,11 @@
 //!   §16), into ONE file: the request the co-signers are asked, its digest, every leaf with its proof; a holder that is
 //!   a contract at B is flagged (F-10.4), never dropped.
 //! * `collect`: the co-signers asked for that request until the new bridge's `QUORUM()` (3) of signatures of distinct
-//!   expected signers are held, each co-signer one of the bridge's `signers()` at B (read on Base first; not: stopped
-//!   before anyone is asked) (NOT_READY: asked again, with a bounded backoff, until the deadline; MISMATCH: stopped at
-//!   once).
-//! * `deposit`: `depositRoot` of the file, a dry run by default (the call data and its `eth_call` on Base).
+//!   expected signers are held, each co-signer one of the bridge's `signers()` at B (read first on two Base endpoints
+//!   that agree; not: stopped before anyone is asked) (NOT_READY: asked again, with a bounded backoff, until the
+//!   deadline; MISMATCH: stopped at once).
+//! * `deposit`: `depositRoot` of the file, with the bridge's `QUORUM()` at B of signatures at least (read as collect
+//!   reads it), a dry run by default (the call data and its `eth_call` on Base).
 //! * `claim`: `claimMany` for the holders not claimed yet, in batches, a dry run by default.
 //!
 //! `--send` signs and sends with the robots' signer ([`crate::l1tx`]); on Base mainnet (chain 8453) it needs
@@ -453,6 +454,35 @@ pub fn bridge_signers_at(rpc: &dyn BaseRpc, bridge: &[u8; 20], b: u64) -> anyhow
     Ok((signers, usize::from(q[31])))
 }
 
+/// F-04 (the team lead, 19/12): [`bridge_signers_at`] read on every endpoint (each one's name and its RPC), as Base is
+/// read everywhere else: one on another chain than `chain_id` stops the reading; one that does not answer is set
+/// aside; two at least must answer ([`crate::snapshot::read_through`]) and all those that answer must agree (signers
+/// and quorum), else the reading stops, the two endpoints named.
+pub fn bridge_signers_agreed(endpoints: &[(String, &dyn BaseRpc)], chain_id: u64, bridge: &[u8; 20], b: u64) -> anyhow::Result<(Vec<[u8; 20]>, usize)> {
+    let mut readings = Vec::with_capacity(endpoints.len());
+    for (name, rpc) in endpoints {
+        let reading = match rpc.rpc("eth_chainId", json!([])).and_then(|v| crate::l1::hex_u64(&v)) {
+            Err(e) => Err(format!("{e:#}")),
+            Ok(c) => {
+                anyhow::ensure!(c == chain_id, "Base endpoint {name} is chain {c}, not the file's request chain {chain_id}");
+                bridge_signers_at(*rpc, bridge, b).map_err(|e| format!("{e:#}"))
+            }
+        };
+        readings.push((name.clone(), reading));
+    }
+    let (mut read, _) =
+        crate::snapshot::read_through(readings, b).map_err(|r| anyhow::anyhow!("the bridge {}'s signers() and QUORUM() at block {b}: {}", hex0x(bridge), r.code()))?;
+    for (name, r) in &read[1..] {
+        anyhow::ensure!(
+            *r == read[0].1,
+            "the Base endpoints {} and {name} disagree on the bridge {}'s signers() or QUORUM() at block {b} (F-04): stopped",
+            read[0].0,
+            hex0x(bridge)
+        );
+    }
+    Ok(read.swap_remove(0).1)
+}
+
 /// `depositRoot`'s call data: the snapshot `s` and the co-signatures `sigs` (65 bytes each, by signer ascending).
 pub fn deposit_root_call(s: &RootSnapshot, sigs: &[Vec<u8>]) -> Vec<u8> {
     use crate::checkpoint::w64;
@@ -466,15 +496,16 @@ pub fn deposit_root_call(s: &RootSnapshot, sigs: &[Vec<u8>]) -> Vec<u8> {
     )
 }
 
-/// The file's `depositRoot` call data, its signatures checked first: three to five, each its signer's over the file's
-/// digest, by signer strictly ascending (the contract's rule).
-pub fn deposit_calldata(f: &SnapshotFile) -> anyhow::Result<Vec<u8>> {
+/// The file's `depositRoot` call data, its signatures checked first: `quorum` (the new bridge's `QUORUM()` at B, as
+/// collect reads it) to five, each its signer's over the file's digest, by signer strictly ascending (the contract's
+/// rule).
+pub fn deposit_calldata(f: &SnapshotFile, quorum: usize) -> anyhow::Result<Vec<u8>> {
     let s = f.snapshot()?;
     anyhow::ensure!(
-        f.signatures.len() >= crate::quorum::QUORUM && f.signatures.len() <= crate::cosign::SIGNERS,
-        "{} signature(s) in the file: {} to {} are needed (jg-snapshot collect)",
+        f.signatures.len() >= quorum && f.signatures.len() <= crate::cosign::SIGNERS,
+        "{} signature(s) in the file: the bridge's QUORUM() of {quorum} at block {} to {} are needed (jg-snapshot collect)",
         f.signatures.len(),
-        crate::quorum::QUORUM,
+        f.request.base_block,
         crate::cosign::SIGNERS
     );
     anyhow::ensure!(f.signatures.windows(2).all(|p| p[0].signer < p[1].signer), "the signatures are not by signer strictly ascending");
@@ -583,8 +614,8 @@ pub struct ToolConfig {
 pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
      --minter <0x…> --bridge <0x…> --from-block <n> --block <B> --out <file> [--chain-id <id>, this build's Base] \
      [--deadline <unix time>]\n\
-     jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> [--base <url>…]\n\
-     jg-snapshot deposit --snapshot <file> --base <url> [--base <url>…] [--send [--mainnet] --config <jg-snapshot.toml> --state-dir <dir>]\n\
+     jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…]\n\
+     jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…] [--send [--mainnet] --config <jg-snapshot.toml> --state-dir <dir>]\n\
      jg-snapshot claim --snapshot <file> --base <url> [--base <url>…] [--batch <n>, 50] [--send [--mainnet] --config <jg-snapshot.toml> \
      --state-dir <dir>]\n\
      every command: [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050]";
@@ -632,6 +663,14 @@ fn base_of(a: &Args, egress: crate::rpc::Egress, chain_id: u64) -> anyhow::Resul
     let said = crate::l1::hex_u64(&base.rpc("eth_chainId", json!([]))?)?;
     anyhow::ensure!(said == chain_id, "--base is chain {said}, not the file's request chain {chain_id}");
     Ok(base)
+}
+
+/// The new bridge's `signers()` and `QUORUM()` at the file's B, read on every `--base` ([`bridge_signers_agreed`]).
+fn bridge_signers_on(a: &Args, egress: crate::rpc::Egress, f: &SnapshotFile) -> anyhow::Result<(Vec<[u8; 20]>, usize)> {
+    let urls = a.values("--base");
+    let bases: Vec<crate::l1::L1> = urls.iter().map(|u| crate::l1::L1::via(u, egress)).collect();
+    let named: Vec<(String, &dyn BaseRpc)> = urls.iter().zip(&bases).map(|(u, b)| (u.clone(), b as &dyn BaseRpc)).collect();
+    bridge_signers_agreed(&named, f.request.chain_id, &crate::fill::parse20(&f.request.bridge)?, f.request.base_block)
 }
 
 /// The sending key of `[signer]` (the robots' signer: its write-ahead in `--state-dir`).
@@ -725,9 +764,9 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
             q.check_manual()?;
             let names: Vec<String> = q.cosigners.iter().map(|c| c.name.clone()).collect();
             let signers = q.signers()?;
-            // the team lead (19/12): the new bridge's signers() and QUORUM() at B, read on Base, before anyone is asked
-            let base = base_of(&a, egress, f.request.chain_id)?;
-            let (bridge_signers, quorum) = bridge_signers_at(&base, &crate::fill::parse20(&f.request.bridge)?, f.request.base_block)?;
+            // the team lead (19/12): the new bridge's signers() and QUORUM() at B, read on two Base endpoints that agree,
+            // before anyone is asked
+            let (bridge_signers, quorum) = bridge_signers_on(&a, egress, &f)?;
             say(&format!(
                 "the bridge {} at block {}: signers() {}, QUORUM() {quorum}",
                 f.request.bridge,
@@ -765,7 +804,10 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         ("deposit", Some(f)) => {
-            let data = deposit_calldata(&f)?;
+            // the signatures needed: the new bridge's QUORUM() at B, read as collect reads it
+            let (_, quorum) = bridge_signers_on(&a, egress, &f)?;
+            say(&format!("the bridge {} at block {}: QUORUM() {quorum}", f.request.bridge, f.request.base_block));
+            let data = deposit_calldata(&f, quorum)?;
             let base = base_of(&a, egress, f.request.chain_id)?;
             say(&format!("depositRoot to the minter 0x{}: call data {}", hex::encode(f.minter), hex0x(&data)));
             let sim = simulate(&base, &f.minter, &data);

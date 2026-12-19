@@ -452,7 +452,7 @@ fn collect_two_signatures_and_one_not_ready_then_signed() {
         assert_eq!(crate::cosign::signer_of(&digest, &sig).unwrap(), s.signer);
     }
     // the file then gives depositRoot's call data
-    let data = deposit_calldata(&f).expect("three signatures");
+    let data = deposit_calldata(&f, 3).expect("three signatures");
     assert_eq!(data[..4], crate::l1::selector(DEPOSIT_ROOT_SIGNATURE));
 }
 
@@ -633,7 +633,71 @@ fn deposit_root_call_data_is_casts() {
     assert_eq!(data.len(), 740);
     assert_eq!(hex::encode(crate::keccak256(&data)), "267293644c76114a3c3457425f6b6bd168ea5e854cd1ecbbcb876f6f9a2ee896");
     // a file short of three signatures gives no call data
-    assert!(deposit_calldata(&file_of(3)).is_err());
+    assert!(deposit_calldata(&file_of(3), 3).is_err());
+}
+
+/// The file `file_of(3)` with the three signatures of `keys()`, by signer ascending.
+fn signed_file() -> SnapshotFile {
+    let mut f = file_of(3);
+    f.signatures = keys().iter().map(|k| CoSignature { signer: k.address(), signature: hex0x(&crate::cosign::sign(k, &f.digest)) }).collect();
+    f.signatures.sort_by_key(|s| s.signer);
+    f
+}
+
+/// deposit: the signatures needed are the new bridge's `QUORUM()` read at B (as collect reads it), not three: a file of
+/// three signatures for a `QUORUM()` of 4 read on two endpoints that agree gives no call data, and the command refuses
+/// it before any simulation.
+#[test]
+fn deposit_needs_the_bridges_quorum_read_at_b_not_three() {
+    let f = signed_file();
+    let (q4a, q4b) = (Base { quorum: 4, ..base(3) }, Base { quorum: 4, ..base(3) });
+    let (_, quorum) = bridge_signers_agreed(&[("--base[0]".into(), &q4a as &dyn BaseRpc), ("--base[1]".into(), &q4b)], CHAIN, &BRIDGE, B).expect("read");
+    assert_eq!(quorum, 4);
+    let e = deposit_calldata(&f, quorum).err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("QUORUM() of 4")), "three signatures for a QUORUM() of 4: {e:?}");
+    assert!(deposit_calldata(&f, 3).is_ok(), "three signatures for a QUORUM() of 3");
+    // the command: QUORUM() read at B on its --base endpoints
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("snapshot.json");
+    std::fs::write(&file, serde_json::to_vec_pretty(&f).unwrap()).unwrap();
+    let ((first, _), (second, _)) = (served(Base { quorum: 4, ..base(3) }), served(Base { quorum: 4, ..base(3) }));
+    let args: Vec<String> = ["deposit", "--snapshot", &file.display().to_string(), "--base", &first, "--base", &second].iter().map(|a| a.to_string()).collect();
+    let e = cli(&args).err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("QUORUM() of 4")), "deposit with three signatures for a QUORUM() of 4: {e:?}");
+}
+
+/// F-04: the bridge's `signers()` and `QUORUM()` at B are taken only from two endpoints that agree: two that disagree
+/// (on the signers, or on the quorum) stop the reading, both named.
+#[test]
+fn signers_and_quorum_of_two_endpoints_that_disagree_stop() {
+    let a = base(3);
+    let mut others = listed();
+    others[4] = [0x66; 20];
+    others.sort();
+    let other_signers = Base { bridge_signers: others, ..base(3) };
+    let other_quorum = Base { quorum: 4, ..base(3) };
+    for (what, b2) in [("signers()", &other_signers), ("QUORUM()", &other_quorum)] {
+        let r = bridge_signers_agreed(&[("--base[0]".into(), &a as &dyn BaseRpc), ("--base[1]".into(), b2)], CHAIN, &BRIDGE, B);
+        let e = r.err().map(|e| format!("{e:#}"));
+        assert!(e.as_deref().is_some_and(|e| e.contains("disagree") && e.contains("--base[0]") && e.contains("--base[1]")), "{what}: {e:?}");
+    }
+}
+
+/// F-04: one endpoint that does not answer is set aside; two others that agree are enough.
+#[test]
+fn one_dead_endpoint_is_set_aside_when_two_others_agree() {
+    let (a, b2) = (base(3), base(3));
+    let r = bridge_signers_agreed(&[("--base[0]".into(), &Down as &dyn BaseRpc), ("--base[1]".into(), &a), ("--base[2]".into(), &b2)], CHAIN, &BRIDGE, B);
+    assert!(matches!(&r, Ok((s, 3)) if *s == listed()), "{r:?}");
+}
+
+/// F-04: one endpoint that answers alone (the other one dead) is not two that agree: stopped.
+#[test]
+fn one_endpoint_answering_alone_is_not_enough() {
+    let a = base(3);
+    let r = bridge_signers_agreed(&[("--base[0]".into(), &Down as &dyn BaseRpc), ("--base[1]".into(), &a)], CHAIN, &BRIDGE, B);
+    let e = r.err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("two independent ones are needed") && e.contains("--base[0]")), "{e:?}");
 }
 
 /// The dry run of depositRoot: its call data (the selector of cast above) simulated by eth_call on Base; a revert is
