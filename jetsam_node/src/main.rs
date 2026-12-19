@@ -21258,8 +21258,7 @@ async fn handle_p2p_events(
                 if let Some(objects) = &client_objects {
                     objects.forget_peer(&peer);
                 }
-                header_dag.remove_inventory_provider(peer);
-                header_dag.note_dialed(peer, false);
+                header_dag.peer_disconnected(peer);
                 if let Some(sync) = active_suffix_sync.as_mut() {
                     sync.disconnect(peer);
                     dispatch_exact_suffix_requests(sync, &p2p_cmd);

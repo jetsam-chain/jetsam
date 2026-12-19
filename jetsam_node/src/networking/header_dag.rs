@@ -613,6 +613,14 @@ impl HeaderDag {
         self.remove_inventory_provider(peer);
     }
 
+    /// v1.7.4 (N-08): `peer` disconnected: its inventory goes, and its dialed
+    /// mark with it ([`Self::note_dialed`]: a reconnection notes it again).
+    /// The event loop calls this on every disconnection.
+    pub fn peer_disconnected(&mut self, peer: PeerId) {
+        self.remove_inventory_provider(peer);
+        self.dialed.remove(&peer);
+    }
+
     pub fn remove_inventory_provider(&mut self, peer: PeerId) {
         self.inventories.retain(|_, providers| {
             providers.remove(&peer);
@@ -1333,6 +1341,36 @@ mod tests {
             dag.advertise_inventory(PeerId::random(), &[record]).unwrap();
         }
         assert!(!dag.inventory_providers(&[header]).contains(&dialed), "no longer dialed");
+    }
+
+    /// N-08 (the lead's decision 19/12, the unit mutant of main.rs's
+    /// disconnection): a dialed peer that disconnects leaves neither its
+    /// inventory nor its dialed mark (the mark lives as long as the
+    /// connection: the set stays bounded by the connected peers). Back
+    /// inbound with the same PeerId (the event loop notes it not dialed), it
+    /// keeps no slot under pressure.
+    #[test]
+    fn a_dialed_peer_that_disconnects_keeps_no_dialed_mark() {
+        let genesis = genesis_header();
+        let finalized = ChainPoint::new(0, block_id(&genesis));
+        let header = child(genesis, [1; 32], 1);
+        let record = inventory(header, 7, true);
+        let mut dag = HeaderDag::new(finalized, [1; 32], 16);
+        dag.insert(header).unwrap();
+        let dialed = PeerId::random();
+        dag.note_dialed(dialed, true);
+        dag.advertise_inventory(dialed, &[record]).unwrap();
+
+        dag.peer_disconnected(dialed);
+        assert!(!dag.inventory_providers(&[header]).contains(&dialed), "no inventory once disconnected");
+        assert!(!dag.dialed.contains(&dialed), "the dialed mark outlives the connection");
+
+        dag.note_dialed(dialed, false);
+        dag.advertise_inventory(dialed, &[record]).unwrap();
+        for _ in 0..200 {
+            dag.advertise_inventory(PeerId::random(), &[record]).unwrap();
+        }
+        assert!(!dag.inventory_providers(&[header]).contains(&dialed), "back inbound: no dialed protection");
     }
 
     /// v1.7.4: the DAG rebuilt from the store (a finality jump) still knows
