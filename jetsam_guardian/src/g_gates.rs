@@ -204,9 +204,21 @@ pub struct Supply {
     /// `Config.firstBurnIndex` of the old bridge (its deployment record; not readable on chain) and `nextBurnIndex()`.
     pub first_burn_index: u64,
     pub next_burn_index: u64,
-    /// The supply the new bridge recorded at its initGenesis (G0: `snapshotter().genesisSupply()`); None: no new
-    /// bridge in the configuration, or its genesis not installed yet.
-    pub recorded: Option<u128>,
+    /// What the new bridge's snapshot minter recorded (`recordGenesisSupply`, decoupled from initGenesis: read after
+    /// the record, F02-P2-DESIGN.md §15); None: no new bridge in the configuration, its genesis not installed yet, or
+    /// no record yet.
+    pub recorded: Option<Recorded>,
+}
+
+/// The minter's last `recordGenesisSupply` (P2, §15), and the old bridge's pause now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recorded {
+    /// `genesisSupply()` (µJTM).
+    pub supply: u128,
+    /// `recordedPausedUntil()`: the old bridge's `pausedUntil` at that record.
+    pub paused_until: u64,
+    /// The old bridge's `pausedUntil()` now.
+    pub old_paused_until: u64,
 }
 
 /// Gate A (see the module). `archive_red`: [`archive_reverified`]; `minted(txid)`: `isMinted` on the old bridge.
@@ -302,13 +314,24 @@ pub fn gate_a(
             } else {
                 g.notes.push(format!("old wJTM totalSupply {} µJTM = deposits minted {minted_sum} − burned {} ({} burns)", s.total_supply, s.burned, s.burns));
             }
-            // jetsamDEV (15/12): the snapshot refuses a supply above the one recorded at G0, which must be the real one
+            // jetsamDEV (15/12): the snapshot refuses a supply above the one recorded, which must be the real one; P2
+            // (§15): recorded during the old bridge's pause, and again after a pause that rewrote pausedUntil
             match (s.recorded, expected) {
-                (None, _) => g.notes.push("the supply the new bridge recorded at G0: not read (no new_bridge, or its genesis not installed yet)".into()),
-                (Some(r), Some(e)) if r == e => g.notes.push(format!("the new bridge recorded at G0 {r} µJTM = deposits minted − burned")),
+                (None, _) => g.notes.push(
+                    "the supply the new bridge's minter recorded: not read (no new_bridge, its genesis not installed yet, or recordGenesisSupply not called yet)".into(),
+                ),
+                (Some(r), _) if r.paused_until != r.old_paused_until => g.red.push(format!(
+                    "the minter recorded the supply under the old bridge's pause until {}, but the old bridge is paused until {} now: \
+                     call recordGenesisSupply again (§15, after pause n° 2), else depositRoot reverts (PauseChanged)",
+                    r.paused_until, r.old_paused_until
+                )),
+                (Some(r), Some(e)) if r.supply == e => g.notes.push(format!(
+                    "the new bridge's minter recorded {} µJTM = deposits minted − burned, under the old bridge's pause until {}",
+                    r.supply, r.paused_until
+                )),
                 (Some(r), _) => g.red.push(format!(
-                    "the new bridge recorded at G0 {r} µJTM ≠ deposits minted {minted_sum} − burned {}: the snapshot would take a supply no real deposit covers, or refuse",
-                    s.burned
+                    "the new bridge's minter recorded {} µJTM ≠ deposits minted {minted_sum} − burned {}: the snapshot would take a supply no real deposit covers, or refuse",
+                    r.supply, s.burned
                 )),
             }
         }
@@ -549,16 +572,25 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
         "a Burned index outside {}..{next_burn_index}: {burn_indices:?}",
         cfg.first_burn_index
     );
-    // the supply the new bridge recorded at G0 (its genesis installed)
+    // the supply the new bridge's minter recorded (its genesis installed; P2: recordGenesisSupply is decoupled from
+    // initGenesis, read once called: recordedPausedUntil not 0), and the old bridge's pause now
     let recorded = match &cfg.new_bridge {
         None => None,
         Some(nb) => {
             let call = |to: &str, sig: &str| -> anyhow::Result<[u8; 32]> { Ok(word(&l1.call(to, &crate::l1::selector(sig))?, 0)) };
+            let u64_of = |w: [u8; 32]| u64::from_be_bytes(w[24..].try_into().expect("8 bytes"));
             if call(nb, "genesisId()")? == [0u8; 32] {
                 None
             } else {
                 let minter = format!("0x{}", hex::encode(&call(nb, "snapshotter()")?[12..]));
-                Some(u128::from_be_bytes(call(&minter, "genesisSupply()")?[16..].try_into().expect("16 bytes")))
+                match u64_of(call(&minter, "recordedPausedUntil()")?) {
+                    0 => None,
+                    paused_until => Some(Recorded {
+                        supply: u128::from_be_bytes(call(&minter, "genesisSupply()")?[16..].try_into().expect("16 bytes")),
+                        paused_until,
+                        old_paused_until: word_u64(&view("pausedUntil()", &[])?, 0),
+                    }),
+                }
             }
         }
     };

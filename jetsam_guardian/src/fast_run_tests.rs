@@ -1905,17 +1905,51 @@ mod previous_bridge {
     fn the_previous_run_presents_only_the_burns_below_n_g_and_says_the_others() {
         let r = run();
         let all = vec![burn(1), burn(2), burn(3), burn(4)];
-        let (kept, lines) = previous_payable(all.clone(), &r, 0);
+        let (kept, lines) = previous_payable(all.clone(), &r, 0, &Ok(()));
         assert_eq!((kept, lines.len()), (vec![], 4));
         assert!(lines[0].starts_with("ALERT FAST SNAPSHOT burn 1 ") && lines[0].contains("N_G = 0"), "{}", lines[0]);
-        let (kept, lines) = previous_payable(all.clone(), &r, 3);
+        let (kept, lines) = previous_payable(all.clone(), &r, 3, &Ok(()));
         assert_eq!(kept, vec![burn(1), burn(2)]);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("ALERT FAST SNAPSHOT burn 3 ") && lines[0].contains("N_G 3"), "{}", lines[0]);
         assert!(lines[1].starts_with("ALERT FAST SNAPSHOT burn 4 "));
-        let (kept, lines) = previous_payable(vec![burn(FIRST - 1), burn(FIRST)], &r, FIRST);
+        let (kept, lines) = previous_payable(vec![burn(FIRST - 1), burn(FIRST)], &r, FIRST, &Ok(()));
         assert_eq!(kept, vec![burn(FIRST - 1)]);
         assert!(lines[0].starts_with(&format!("ALERT FAST PREVIOUS burn {FIRST}: ")));
+    }
+
+    /// P2 + F-03 (F02-P2-DESIGN.md §5): the old bridge's fast lane is served only with a root (N_G, written with it), and
+    /// then only once this guardian's own scan found no mint of old wJTM in [initGenesis ; snapshotBlock].
+    #[test]
+    fn the_previous_lane_is_served_only_with_a_root_and_no_mint_since_init_genesis() {
+        let r = run();
+        let all = vec![burn(1), burn(2)];
+        // no root: nothing, whatever the scan says
+        let (kept, lines) = previous_payable(all.clone(), &r, 0, &Ok(()));
+        assert_eq!((kept.len(), lines.len()), (0, 2));
+        // a root and no mint: served
+        let (kept, lines) = previous_payable(all.clone(), &r, 3, &Ok(()));
+        assert_eq!((kept, lines.len()), (all.clone(), 0));
+        // a root, but a mint since initGenesis, or the scan not read up to snapshotBlock: nothing, said
+        for why in ["F-03: a mint of 10 µJTM of old wJTM", "NOT_READY the scan of the old wJTM's logs read up to block 9"] {
+            let (kept, lines) = previous_payable(all.clone(), &r, 3, &Err(why.into()));
+            assert_eq!(kept, vec![], "{why}");
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].starts_with("ALERT FAST SNAPSHOT burn 1 ") && lines[0].contains(why), "{}", lines[0]);
+        }
+    }
+
+    /// P2: snapshotBlock shares N_G's slot (offset 8), read from the same capture; 0 before the root.
+    #[test]
+    fn snapshot_block_is_the_next_eight_bytes_of_the_minters_slot() {
+        let mut m = minter_capture(B, [9; 32], Some(3));
+        assert_eq!(snapshot_block_of(&m).unwrap(), 7, "the old fixture's word");
+        m.storage[0].value[16..24].copy_from_slice(&30_000_900u64.to_be_bytes());
+        assert_eq!((snapshot_of(&m).unwrap(), snapshot_block_of(&m).unwrap()), (3, 30_000_900));
+        assert_eq!(snapshot_block_of(&minter_capture(B, [9; 32], None)).unwrap(), 0);
+        let mut none = m;
+        none.storage.clear();
+        assert!(snapshot_block_of(&none).is_err());
     }
 
     /// Security review F1 (c): R + SNAPSHOT_OVERDUE_BLOCKS passed and N_G still 0: said (the old pause ends by itself).

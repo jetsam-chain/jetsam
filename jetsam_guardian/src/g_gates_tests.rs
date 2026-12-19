@@ -358,21 +358,31 @@ fn gate_a_checks_the_old_wjtm_supply_against_the_real_deposits_and_the_burns() {
     assert!(gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], None, None, &all_minted).red.iter().any(|r| r.contains("supply was not read")));
 }
 
-/// jetsamDEV (15/12): the new bridge records the old wJTM's supply at its initGenesis (G0), and snapshot() refuses a
-/// higher one; gate A, run at G0, checks that record against the real deposits minted less the burns.
+/// jetsamDEV (15/12): the new bridge's minter records the old wJTM's supply, and depositRoot refuses a higher one; gate
+/// A checks that record against the real deposits minted less the burns. P2 (F02-P2-DESIGN.md §15): the record is
+/// decoupled from initGenesis, read once made; one made under a pause the old bridge has since rewritten (pause n° 2)
+/// must be made again (depositRoot would revert PauseChanged): RED until it is.
 #[test]
-fn gate_a_checks_the_supply_the_new_bridge_recorded_at_g0() {
+fn gate_a_checks_the_supply_the_new_bridges_minter_recorded_and_under_the_pause_in_force() {
     let a = archive();
     let total = sup(&a, L_OLD).unwrap().total_supply;
     let with = |s: Supply| gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], Some(s), None, &all_minted);
-    let ok = Supply { total_supply: total - 2_000_000, burned: 2_000_000, burns: 2, first_burn_index: 1, next_burn_index: 3, recorded: Some(total - 2_000_000) };
+    let rec = |supply: u128, paused_until: u64, old_paused_until: u64| Some(Recorded { supply, paused_until, old_paused_until });
+    const P1: u64 = 1_800_000_000;
+    const P2: u64 = P1 + 46 * 3600;
+    let ok = Supply { total_supply: total - 2_000_000, burned: 2_000_000, burns: 2, first_burn_index: 1, next_burn_index: 3, recorded: rec(total - 2_000_000, P1, P1) };
     assert!(with(ok).green(), "{}", with(ok).report());
-    assert!(with(ok).notes.iter().any(|n| n.contains("recorded at G0")));
-    let higher = Supply { recorded: Some(total - 2_000_000 + 1), ..ok };
-    assert!(with(higher).red.iter().any(|r| r.contains("recorded at G0")), "{}", with(higher).report());
-    assert!(!with(Supply { recorded: Some(total - 2_000_000 - 1), ..ok }).green(), "lower too: not the supply of G0");
+    assert!(with(ok).notes.iter().any(|n| n.contains("minter recorded")));
+    let higher = Supply { recorded: rec(total - 2_000_000 + 1, P1, P1), ..ok };
+    assert!(with(higher).red.iter().any(|r| r.contains("minter recorded")), "{}", with(higher).report());
+    assert!(!with(Supply { recorded: rec(total - 2_000_000 - 1, P1, P1), ..ok }).green(), "lower too: not the real supply");
     let none = Supply { recorded: None, ..ok };
     assert!(with(none).green() && with(none).notes.iter().any(|n| n.contains("not read")));
+    // pause n° 2 rewrote pausedUntil: the record is made again, or RED
+    let stale = Supply { recorded: rec(total - 2_000_000, P1, P2), ..ok };
+    let g = with(stale);
+    assert!(g.red.iter().any(|r| r.contains("recordGenesisSupply again") && r.contains("PauseChanged")), "{}", g.report());
+    assert!(with(Supply { recorded: rec(total - 2_000_000, P2, P2), ..ok }).green(), "made again after pause n° 2");
 }
 
 /// The final point's proven depositCount settles the blocks whose deposits the archive does not know: equal to the

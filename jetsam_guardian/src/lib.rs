@@ -59,6 +59,7 @@ pub mod rpc;
 pub mod seal;
 pub mod signer;
 pub mod slow_release;
+pub mod snapshot;
 #[doc(hidden)]
 pub mod testkit;
 pub mod threshold;

@@ -2478,6 +2478,26 @@ fn cosign_only_refuses_to_start_with_any_way_to_send_or_any_node_but_its_own() {
     assert!(RelayConfig::parse(&cosign_toml("", none, &format!("{COSIGN_OK}\nsend = true"), ONE_NODE)).is_err());
 }
 
+/// P2 (F02-P2-DESIGN.md §6, F-04): a co-signer that signs the snapshot's root reads Base on two distinct endpoints
+/// (`base_rpcs`, checked by the egress like every endpoint), its logs window at least 100 blocks.
+#[test]
+fn the_snapshot_root_is_read_on_two_distinct_base_endpoints() {
+    let none = "mode = \"none\"";
+    let with = |extra: &str| cosign_toml("", none, &format!("{COSIGN_OK}\nold_wjtm_from_block = 100\n{extra}"), ONE_NODE);
+    let e = |extra: &str| RelayConfig::parse(&with(extra)).unwrap_err().to_string();
+    assert!(e("").contains("base_rpcs"));
+    assert!(e("base_rpcs = [\"http://127.0.0.1:8545\"]").contains("two distinct"));
+    assert!(e("base_rpcs = [\"http://127.0.0.1:8545\", \"http://127.0.0.1:8545\"]").contains("two distinct"));
+    let two = "base_rpcs = [\"http://127.0.0.1:8545\", \"http://127.0.0.1:8546\"]";
+    let ok = RelayConfig::parse(&with(two)).unwrap();
+    assert_eq!(ok.cosign.as_ref().map(|c| c.base_rpcs.len()), Some(2));
+    assert!(ok.egress().is_ok());
+    assert!(e(&format!("{two}\nlogs_window = 99")).contains("logs_window"));
+    assert!(RelayConfig::parse(&with(&format!("{two}\nlogs_window = 100"))).is_ok());
+    // off the rehearsal, onion only: a Base endpoint reached directly off this machine is refused before any socket
+    assert!(e("base_rpcs = [\"http://127.0.0.1:8545\", \"http://10.0.0.5:8545\"]").contains("base_rpcs[1]"));
+}
+
 /// v1.7.4 (security review F3): off the private rehearsal a co-signer answers its collector only
 /// (`auth_token_file`), and a relayer that collects names each hot co-signer's token (`token_file`); the cold key
 /// (`manual:`) is no network address and has none.

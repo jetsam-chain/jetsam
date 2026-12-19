@@ -477,7 +477,9 @@ fn g4_the_cold_key_by_hand_refuses_what_is_not_ours_without_asking_and_writes_no
     assert!(log.contains("COSIGN_MANUAL: cold key") && !log.contains("listening on"), "no socket: {log}");
     assert!(log.contains("NON signé : ce n'est PAS notre chaîne") && !log.contains("Tape OUI"), "{log}");
     assert!(!sig.exists());
-    let snapshot = json!({"bridge": BRIDGE, "chain_id": 31337, "holders": [format!("0x{}", "0a".repeat(20))], "listed_total": "7", "deadline": 1797600000u64});
+    // P2: the snapshot root's request (no holder list)
+    let snapshot = json!({"bridge": BRIDGE, "chain_id": 31337, "root": format!("0x{}", "5a".repeat(32)), "base_block": 4000u64, "total": "7",
+                          "next_burn_index": 7u64, "paused_until": 1800172800u64, "deadline": 1797600000u64});
     let (code, log) = run(&snapshot.to_string(), &sig);
     assert_eq!(code, Some(1), "{log}");
     assert!(log.contains("NON signé") && log.contains("switches to no snapshot") && !log.contains("Tape OUI"), "{log}");

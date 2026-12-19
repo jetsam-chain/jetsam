@@ -13,6 +13,7 @@ use crate::checkpoint::{deposit_leaf, Checkpoint};
 use crate::keccak256;
 use crate::l1tx::HotKey;
 use crate::relayer::{tree_of, Body};
+use crate::snapshot::{root_snapshot_digest, EndpointAtB, RootSnapshot};
 use crate::u256;
 
 /// `COSIGN_TYPEHASH` of the contract.
@@ -359,143 +360,41 @@ pub fn answer(
     }
 }
 
-// ---------------------------------------------------------------- v1.7.4 G2: the snapshot
+// ---------------------------------------------------------------- v1.7.4 P2 + F-03: the snapshot's root
 
-/// `SNAPSHOT_TYPEHASH` of `SnapshotMinter` (security review F4, decisions of 17/12: N_G read in the transaction, no
-/// longer signed; the co-signers sign the list, its total and a deadline).
-pub const SNAPSHOT_TYPE: &str = "Snapshot(bytes32 holders,uint256 listedTotal,uint64 deadline)";
-/// `MAX_SNAPSHOT_HOLDERS` of `SnapshotMinter`.
-pub const MAX_SNAPSHOT_HOLDERS: usize = 256;
-/// `SNAPSHOT_TOLERANCE` of `SnapshotMinter` (1 wJTM in µJTM): the list may leave out at most this much of the supply.
-pub const SNAPSHOT_TOLERANCE: u128 = 1_000_000;
-/// A deadline is signed at most this far after the Base block read (Base time, never this host's clock).
-pub const SNAPSHOT_DEADLINE_MAX_SECS: u64 = 2 * 3600;
-
-fn word_u128(x: u128) -> [u8; 32] {
-    let mut w = [0u8; 32];
-    w[16..].copy_from_slice(&x.to_be_bytes());
-    w
-}
-
-/// `snapshotDigest(holders, listedTotal, deadline)` of the bridge's `SnapshotMinter`: the bridge's domain,
-/// `abi.encodePacked(holders)` one word per address.
-pub fn snapshot_digest(chain_id: u64, bridge: &[u8; 20], holders: &[[u8; 20]], listed_total: u128, deadline: u64) -> [u8; 32] {
-    let packed: Vec<u8> = holders.iter().flat_map(word_addr).collect();
-    let mut s = Vec::with_capacity(4 * 32);
-    s.extend_from_slice(&keccak256(SNAPSHOT_TYPE.as_bytes()));
-    s.extend_from_slice(&keccak256(&packed));
-    s.extend_from_slice(&word_u128(listed_total));
-    s.extend_from_slice(&word_u64(deadline));
-    let mut pre = Vec::with_capacity(2 + 64);
-    pre.extend_from_slice(b"\x19\x01");
-    pre.extend_from_slice(&domain_separator(chain_id, bridge));
-    pre.extend_from_slice(&keccak256(&s));
-    keccak256(&pre)
-}
-
-/// The snapshot's request (G, after R): the old wJTM's holders, ascending, the sum of their balances
-/// (`listed_total`, µJTM, decimal) and the deadline (Base time). The contract reads N_G, the balances and the supply
-/// in the same transaction; the co-signer checks the list itself first ([`check_snapshot_on_base`]).
+/// The snapshot's request (P2, F02-P2-DESIGN.md §6): the root of the old wJTM's holders at Base block `base_block`
+/// (B), its total (µJTM, decimal), N_G and the old bridge's `pausedUntil` read at B, and the deadline (Base time).
+/// No list: each co-signer computes the tree itself from its own `Transfer` logs ([`crate::snapshot`]).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SnapshotRequest {
+pub struct SnapshotRootRequest {
     pub bridge: String,
     pub chain_id: u64,
-    pub holders: Vec<String>,
-    pub listed_total: String,
+    #[serde(with = "crate::checkpoint::hex32")]
+    pub root: [u8; 32],
+    pub base_block: u64,
+    pub total: String,
+    pub next_burn_index: u64,
+    pub paused_until: u64,
     pub deadline: u64,
 }
 
-/// What the co-signer read on Base at ONE block to check a snapshot list (security review F4/F5): that block and
-/// its time, whether the old bridge is paused there, the old wJTM's supply, the balances (of the listed addresses
-/// and of every address it ever saw receive old wJTM), and those addresses (its `Transfer` logs from the old wJTM's
-/// first block up to that block).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SnapshotView {
-    pub block: u64,
-    pub time: u64,
-    pub old_paused: bool,
-    pub total_supply: u128,
-    pub balances: BTreeMap<[u8; 20], u128>,
-    pub known: std::collections::BTreeSet<[u8; 20]>,
-}
-
-/// The co-signer's own check of a snapshot list against what it read on Base (lead's decision 17/12, closes the
-/// review's F5): (v) the old bridge paused at the block read; the deadline after that block's time and at most
-/// [`SNAPSHOT_DEADLINE_MAX_SECS`] after it; (ii) the listed balances sum to `listed_total`; (iii) `listed_total` +
-/// 1 wJTM covers the supply; (iv) no address that ever received old wJTM and holds some is left out.
-pub fn check_snapshot_on_base(holders: &[[u8; 20]], listed_total: u128, deadline: u64, v: &SnapshotView) -> Result<(), String> {
-    if !v.old_paused {
-        return Err(format!("MISMATCH the old bridge is not paused at Base block {}", v.block));
-    }
-    if deadline <= v.time || deadline > v.time.saturating_add(SNAPSHOT_DEADLINE_MAX_SECS) {
-        return Err(format!(
-            "MISMATCH deadline {deadline}: after Base block {}'s time {} and at most {SNAPSHOT_DEADLINE_MAX_SECS} s after it",
-            v.block, v.time
-        ));
-    }
-    let mut sum: u128 = 0;
-    for h in holders {
-        let Some(b) = v.balances.get(h) else { return Err(Refusal::NotReady(format!("the balance of 0x{} at Base block {} was not read", hex::encode(h), v.block)).code()) };
-        sum = sum.saturating_add(*b);
-    }
-    if sum != listed_total {
-        return Err(format!("MISMATCH listed_total {listed_total}: the listed balances sum to {sum} at Base block {}", v.block));
-    }
-    if listed_total.saturating_add(SNAPSHOT_TOLERANCE) < v.total_supply {
-        return Err(format!("MISMATCH listed_total {listed_total} + 1 wJTM is below the old wJTM's supply {} at Base block {}", v.total_supply, v.block));
-    }
-    let listed: std::collections::BTreeSet<&[u8; 20]> = holders.iter().collect();
-    for k in &v.known {
-        if listed.contains(k) {
-            continue;
+impl SnapshotRootRequest {
+    /// What a co-signature covers, or why `depositRoot` could not take it (a total that is no decimal amount, a
+    /// `pausedUntil` that is no uint48).
+    pub fn snapshot(&self) -> Result<RootSnapshot, &'static str> {
+        let total = self.total.parse::<u128>().map_err(|_| "total: not a decimal amount")?;
+        if self.paused_until >= crate::snapshot::PAUSED_UNTIL_LIMIT {
+            return Err("paused_until: not a uint48");
         }
-        match v.balances.get(k) {
-            Some(0) => {}
-            Some(b) => return Err(format!("MISMATCH 0x{} holds {b} µJTM at Base block {} and is not listed", hex::encode(k), v.block)),
-            None => return Err(Refusal::NotReady(format!("the balance of 0x{} at Base block {} was not read", hex::encode(k), v.block)).code()),
-        }
-    }
-    Ok(())
-}
-
-/// Every address that ever received the old wJTM (`Transfer` logs, topic 2), read from the old wJTM's first block on,
-/// in windows; the co-signer's (iv): an address holding old wJTM that a snapshot list leaves out is refused.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HolderScan {
-    pub token: [u8; 20],
-    /// The next block to read (every block below is read).
-    pub next: u64,
-    pub seen: std::collections::BTreeSet<[u8; 20]>,
-}
-
-/// `Transfer(address,address,uint256)`.
-pub const TRANSFER_TOPIC: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-/// Blocks per `eth_getLogs` of the scan, and windows read per step.
-pub const HOLDER_SCAN_WINDOW: u64 = 10_000;
-pub const HOLDER_SCAN_WINDOWS_PER_STEP: usize = 50;
-
-impl HolderScan {
-    pub fn new(token: [u8; 20], from: u64) -> Self {
-        Self { token, next: from, seen: Default::default() }
-    }
-
-    /// Reads on up to `upto` (included), at most `windows` windows: `receivers(from, to)` gives the receivers of the
-    /// `Transfer` logs in `from..=to` (an error stops here, nothing skipped). True when `upto` is reached.
-    pub fn advance(&mut self, upto: u64, windows: usize, receivers: &mut dyn FnMut(u64, u64) -> anyhow::Result<Vec<[u8; 20]>>) -> anyhow::Result<bool> {
-        for _ in 0..windows {
-            if self.next > upto {
-                break;
-            }
-            let to = upto.min(self.next.saturating_add(HOLDER_SCAN_WINDOW - 1));
-            for a in receivers(self.next, to)? {
-                if a != [0u8; 20] {
-                    self.seen.insert(a);
-                }
-            }
-            self.next = to + 1;
-        }
-        Ok(self.next > upto)
+        Ok(RootSnapshot {
+            root: self.root,
+            base_block: self.base_block,
+            total,
+            next_burn_index: self.next_burn_index,
+            paused_until: self.paused_until,
+            deadline: self.deadline,
+        })
     }
 }
 
@@ -510,19 +409,23 @@ pub fn switch_height(rotations: &[jetsam_chain::consensus::destination::state::B
     rotations.iter().find(|r| r.bridge.address == *bridge && r.snapshot_minter.is_some()).map(|r| r.height)
 }
 
-/// The co-signer's answer to a snapshot request: signed only from R on (`tip`, its own node's, at or above `r`),
-/// caught up, for its own chain and bridge, with a list the contract takes and that holds against what this co-signer
-/// read on Base itself (`base`, [`check_snapshot_on_base`]; an error: not read, NOT_READY).
+/// What a co-signer read of Base for a request at B: every endpoint's scan and reads at B
+/// ([`crate::snapshot::Scanner::reads_at`]), or why not.
+pub type RootBase<'a> = dyn FnMut(u64) -> Result<Vec<EndpointAtB>, Refusal> + 'a;
+
+/// The co-signer's answer to a root request (F02-P2-DESIGN.md §6): for its own chain and bridge, signed only from R on
+/// (point 7: `tip`, its own node's, at or above `r`, its chain caught up), then Base read at B (`base`, asked only once
+/// those hold) and [`crate::snapshot::verdict`] (points 1-6 with §11).
 #[allow(clippy::too_many_arguments)]
-pub fn answer_snapshot(
+pub fn answer_root(
     key: &dyn Cosigner,
     chain_id: u64,
     bridge: &[u8; 20],
     tip: u64,
     r: Option<u64>,
     caught_up: bool,
-    req: &SnapshotRequest,
-    base: &Result<SnapshotView, String>,
+    req: &SnapshotRootRequest,
+    base: &mut RootBase<'_>,
 ) -> Response {
     if crate::fill::parse20(&req.bridge).ok() != Some(*bridge) || req.chain_id != chain_id {
         return Response::refused("MISMATCH bridge or chain id".into());
@@ -534,20 +437,18 @@ pub fn answer_snapshot(
     if tip < r {
         return Response::refused(Refusal::NotReady(format!("before R: this node's tip {tip} is below the switch height {r}")).code());
     }
-    let holders: Option<Vec<[u8; 20]>> = req.holders.iter().map(|h| crate::fill::parse20(h).ok()).collect();
-    let Some(holders) = holders else { return Response::refused("MISMATCH holders: not addresses".into()) };
-    if holders.is_empty() || holders.len() > MAX_SNAPSHOT_HOLDERS || holders[0] == [0u8; 20] || holders.windows(2).any(|w| w[0] >= w[1]) {
-        return Response::refused("MISMATCH holders: 1 to 256 non-zero addresses, strictly ascending".into());
-    }
-    let Ok(listed_total) = req.listed_total.parse::<u128>() else { return Response::refused("MISMATCH listed_total: not a decimal amount".into()) };
-    let view = match base {
-        Ok(v) => v,
-        Err(e) => return Response::refused(Refusal::NotReady(format!("Base not read: {e}")).code()),
+    let s = match req.snapshot() {
+        Ok(s) => s,
+        Err(why) => return Response::refused(Refusal::Mismatch(why).code()),
     };
-    if let Err(why) = check_snapshot_on_base(&holders, listed_total, req.deadline, view) {
-        return Response::refused(why);
+    let read = match base(s.base_block) {
+        Ok(read) => read,
+        Err(why) => return Response::refused(why.code()),
+    };
+    if let Err(why) = crate::snapshot::verdict(&s, &read) {
+        return Response::refused(why.code());
     }
-    match key.sign_digest(&snapshot_digest(chain_id, bridge, &holders, listed_total, req.deadline)) {
+    match key.sign_digest(&root_snapshot_digest(chain_id, bridge, &s)) {
         Ok(sig) => Response { signer: Some(format!("0x{}", hex::encode(key.address()))), signature: Some(format!("0x{}", hex::encode(sig))), refusal: None },
         Err(e) => Response::refused(Refusal::NotReady(format!("the signing thread: {e:#}")).code()),
     }
@@ -556,21 +457,21 @@ pub fn answer_snapshot(
 // ---------------------------------------------------------------- v1.7.4 G4: the cold key, by hand
 
 /// What the cold key (epyc1) is asked to sign by hand: the request file the collector wrote, a checkpoint's or the
-/// snapshot's.
+/// snapshot root's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManualRequest {
     Checkpoint(Request),
-    Snapshot(SnapshotRequest),
+    Snapshot(SnapshotRootRequest),
 }
 
-/// The request file: the snapshot's shape, else a checkpoint's (both refuse unknown fields).
+/// The request file: the snapshot root's shape, else a checkpoint's (both refuse unknown fields).
 pub fn parse_manual(bytes: &[u8]) -> anyhow::Result<ManualRequest> {
-    if let Ok(s) = serde_json::from_slice::<SnapshotRequest>(bytes) {
+    if let Ok(s) = serde_json::from_slice::<SnapshotRootRequest>(bytes) {
         return Ok(ManualRequest::Snapshot(s));
     }
     serde_json::from_slice::<Request>(bytes)
         .map(ManualRequest::Checkpoint)
-        .map_err(|e| anyhow::anyhow!("neither a checkpoint's nor the snapshot's request: {e}"))
+        .map_err(|e| anyhow::anyhow!("neither a checkpoint's nor the snapshot root's request: {e}"))
 }
 
 /// The digest a request asks to sign (the collector's file names carry it).
@@ -578,9 +479,8 @@ pub fn manual_digest(req: &ManualRequest) -> anyhow::Result<[u8; 32]> {
     match req {
         ManualRequest::Checkpoint(r) => Ok(digest(r.chain_id, &crate::fill::parse20(&r.bridge)?, &r.parent, &r.checkpoint)),
         ManualRequest::Snapshot(s) => {
-            let holders = s.holders.iter().map(|h| crate::fill::parse20(h)).collect::<anyhow::Result<Vec<_>>>()?;
-            let total = s.listed_total.parse::<u128>().map_err(|_| anyhow::anyhow!("listed_total: not a decimal amount"))?;
-            Ok(snapshot_digest(s.chain_id, &crate::fill::parse20(&s.bridge)?, &holders, total, s.deadline))
+            let snapshot = s.snapshot().map_err(|why| anyhow::anyhow!("{why}"))?;
+            Ok(root_snapshot_digest(s.chain_id, &crate::fill::parse20(&s.bridge)?, &snapshot))
         }
     }
 }
@@ -604,17 +504,19 @@ pub fn summary_fr(req: &ManualRequest) -> String {
             if r.omitted.is_empty() { "aucun".to_string() } else { format!("{:?}", r.omitted) }
         ),
         ManualRequest::Snapshot(s) => format!(
-            "Photo de l'ancien wJTM pour le pont {} (chaîne {}) :\n  {} détenteurs, total listé {} µJTM, valable jusqu'à {} (heure Base)\n  \
-             premier 0x…{}, dernier 0x…{}\n\
-             Vérifié sur le nœud de CETTE machine (la hauteur R est atteinte) et sur Base : ancien pont en pause, soldes,\n\
-             total, offre, aucun détenteur oublié. Le contrat lit lui-même N_G.\nCe qui sera signé : 0x{d}",
+            "Racine de l'ancien wJTM pour le pont {} (chaîne {}) :\n  bloc Base B {}, total {} µJTM, N_G {}, fin de pause {}, \
+             valable jusqu'à {} (heure Base)\n  racine 0x{}\n\
+             Vérifié sur le nœud de CETTE machine (la hauteur R est atteinte) et sur deux points d'accès Base : B finalisé,\n\
+             ancien pont en pause à B, offre et N_G à B, la racine recalculée depuis nos propres journaux Transfer,\n\
+             aucune frappe d'ancien wJTM depuis initGenesis.\nCe qui sera signé : 0x{d}",
             s.bridge,
             s.chain_id,
-            s.holders.len(),
-            s.listed_total,
+            s.base_block,
+            s.total,
+            s.next_burn_index,
+            s.paused_until,
             s.deadline,
-            s.holders.first().map(|h| h.trim_start_matches("0x").chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>()).unwrap_or_default(),
-            s.holders.last().map(|h| h.trim_start_matches("0x").chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>()).unwrap_or_default(),
+            hex::encode(s.root),
         ),
     }
 }
@@ -638,8 +540,8 @@ impl Cosigner for Confirmed<'_> {
     }
 }
 
-/// `jg-relay cosign --manual`: the service's answer (the same checks against this machine's own chain), the operator
-/// asked once they pass. `r`: the build's R for this bridge ([`switch_height`]).
+/// `jg-relay cosign --manual`: the service's answer (the same checks against this machine's own chain and its own
+/// reading of Base), the operator asked once they pass. `r`: the build's R for this bridge ([`switch_height`]).
 #[allow(clippy::too_many_arguments)]
 pub fn answer_manual(
     key: &dyn Cosigner,
@@ -651,14 +553,14 @@ pub fn answer_manual(
     caught_up: bool,
     r: Option<u64>,
     req: &ManualRequest,
-    base: &Result<SnapshotView, String>,
+    base: &mut RootBase<'_>,
     node: &mut dyn OwnNode,
     confirm: &mut dyn FnMut(&str) -> bool,
 ) -> Response {
     let c = Confirmed { key, summary: summary_fr(req), confirm: std::cell::RefCell::new(confirm) };
     match req {
         ManualRequest::Checkpoint(q) => answer(&c, chain_id, bridge, chain, index, gl, caught_up, q, &mut PastR { r, pins: jetsam_chain::consensus::params::V1_7_4_CROSSING_PINS, r_tagged: None }, node),
-        ManualRequest::Snapshot(s) => answer_snapshot(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s, base),
+        ManualRequest::Snapshot(s) => answer_root(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s, base),
     }
 }
 

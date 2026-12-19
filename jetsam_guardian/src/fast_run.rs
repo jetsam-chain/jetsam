@@ -525,6 +525,14 @@ pub fn snapshot_of(minter: &Capture) -> anyhow::Result<u64> {
     Ok(u64::from_be_bytes(slot.value[24..32].try_into().expect("8 bytes")))
 }
 
+/// P2 (contracts 20c1759): `snapshotBlock` (B) as a capture of the minter holds it, in the same slot as N_G (offset 8:
+/// the word's bytes 16..24); 0 before the root.
+pub fn snapshot_block_of(minter: &Capture) -> anyhow::Result<u64> {
+    let key = minter_slots()[0];
+    let slot = minter.storage.iter().find(|s| s.key == key).ok_or_else(|| anyhow!("the minter's capture holds no snapshotBurnIndex"))?;
+    Ok(u64::from_be_bytes(slot.value[16..24].try_into().expect("8 bytes")))
+}
+
 /// Security review F1 (c): blocks after R past which a snapshot still not taken (N_G = 0) is said (≈ 6 h of 180 s).
 pub const SNAPSHOT_OVERDUE_BLOCKS: u64 = 120;
 
@@ -541,9 +549,12 @@ pub fn snapshot_overdue(tip: u64, run: &PreviousRun, snapshot: u64) -> Option<St
 }
 
 /// The burns a previous run may present under N_G `snapshot`: below the new bridge's first burn and below N_G, none
-/// while N_G = 0 (security review F1: consensus pays none before the snapshot); each other one said (at or above N_G
-/// its holder holds the new wJTM — the snapshot minted it — and its JTM would be paid twice).
-pub fn previous_payable(burns: Vec<Burn>, run: &PreviousRun, snapshot: u64) -> (Vec<Burn>, Vec<String>) {
+/// while N_G = 0 (security review F1: consensus pays none before the snapshot; P2: N_G is written with the root, so
+/// none without a root); each other one said (at or above N_G its holder holds the new wJTM — the snapshot minted it —
+/// and its JTM would be paid twice). P2 + F-03 (F02-P2-DESIGN.md §5): with a root, none either unless this guardian's
+/// own scan found no mint of old wJTM in [initGenesis ; snapshotBlock] (`no_mint`,
+/// [`crate::snapshot::no_mint_since_genesis`]; its reason otherwise).
+pub fn previous_payable(burns: Vec<Burn>, run: &PreviousRun, snapshot: u64, no_mint: &Result<(), String>) -> (Vec<Burn>, Vec<String>) {
     let mut lines = Vec::new();
     let kept = burns
         .into_iter()
@@ -554,6 +565,14 @@ pub fn previous_payable(burns: Vec<Burn>, run: &PreviousRun, snapshot: u64) -> (
             } else if snapshot == 0 {
                 lines.push(format!(
                     "ALERT FAST SNAPSHOT burn {} of {} µJTM to 0x{}: N_G = 0 (no snapshot yet): not presented, paid once the snapshot is taken",
+                    b.n,
+                    b.amount,
+                    hex::encode(b.owner.0)
+                ));
+                false
+            } else if let Err(why) = no_mint {
+                lines.push(format!(
+                    "ALERT FAST SNAPSHOT burn {} of {} µJTM to 0x{}: the old wJTM's mints since initGenesis not cleared ({why}): not presented",
                     b.n,
                     b.amount,
                     hex::encode(b.owner.0)
@@ -626,6 +645,53 @@ pub fn capture_minter_tick(
     }
     report.pruned = crate::base_capture::prune(minter_dir, now)?;
     Ok(report)
+}
+
+/// P2 + F-03: `eth_getLogs` windows a tick reads at most (the tick's captures come first).
+pub const MINT_SCAN_WINDOWS_PER_TICK: usize = 4;
+
+/// P2 + F-03 (F02-P2-DESIGN.md §5): one tick of a previous run's scan of the old wJTM's logs, with the co-signers' own
+/// scan function ([`crate::snapshot::advance`]): started at `from` (the bridge's deployment block) with the old wJTM
+/// and the old bridge read from the minter, the new bridge `bridge`'s `BridgeGenesis` read with them; read on up to
+/// the minter's `snapshotBlock` once its newest capture in `minter_dir` holds a root, up to Base's `finalized` block
+/// before. The first of `bases` serves it.
+pub fn mint_scan_tick(
+    bases: &[&dyn BaseRpc],
+    run: &PreviousRun,
+    bridge: &[u8; 20],
+    base_chain_id: u64,
+    from: u64,
+    minter_dir: &Path,
+    scan: &std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>,
+) -> anyhow::Result<()> {
+    let base = *bases.first().ok_or_else(|| anyhow!("no Base RPC has said its chain"))?;
+    if scan.get().is_none() {
+        let watched = crate::snapshot::watched_of(base, base_chain_id, &run.lane.minter, bridge)?;
+        let _ = scan.set(Mutex::new(crate::snapshot::LogScan::new(watched, from, crate::snapshot::DEFAULT_LOGS_WINDOW)));
+    }
+    let scan = scan.get().expect("set");
+    let mut upto = crate::snapshot::finalized(base)?;
+    if let Some(newest) = crate::base_capture::captured(minter_dir)?.last() {
+        if let Some(m) = crate::base_capture::load(minter_dir, *newest)? {
+            if snapshot_of(&m)? != 0 {
+                upto = upto.min(snapshot_block_of(&m)?);
+            }
+        }
+    }
+    crate::snapshot::advance(scan, base, upto, MINT_SCAN_WINDOWS_PER_TICK)?;
+    Ok(())
+}
+
+/// P2 + F-03 (§5): what [`previous_payable`] is told of the mints, for N_G `snapshot` and the minter's capture `m`.
+pub fn previous_no_mint(snapshot: u64, m: &Capture, scan: &std::sync::OnceLock<Mutex<crate::snapshot::LogScan>>) -> anyhow::Result<Result<(), String>> {
+    if snapshot == 0 {
+        return Ok(Err("no root".into()));
+    }
+    let b = snapshot_block_of(m)?;
+    Ok(match scan.get() {
+        None => Err("the scan of the old wJTM's logs has not started".into()),
+        Some(s) => crate::snapshot::no_mint_since_genesis(&s.lock().unwrap_or_else(|p| p.into_inner()), b),
+    })
 }
 
 /// FR-1, FR-5: the `n` each capture asks: every burn seen and every fast record watched, but those settled; M-8: nor
@@ -1616,6 +1682,8 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     } else {
         None
     };
+    // P2 + F-03: the new bridge (this build's last), whose BridgeGenesis bounds the mints a previous run checks
+    let new_bridge = rules.bridge.map(|b| b.address);
     let rules = match &previous {
         Some(run) => previous_rules(&rules, run),
         None => rules,
@@ -1770,6 +1838,9 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let mut rotation = 0usize;
     // v1.7.2 R: when this process handed in each game code (handed in again CONTRADICTION_RESEND_SECS later)
     let mut game_codes_sent: BTreeMap<[u8; 20], u64> = BTreeMap::new();
+    // P2 + F-03: a previous run's scan of the old wJTM's logs (the captures' thread reads it on, the passes read it)
+    let mint_scan: std::sync::OnceLock<Mutex<crate::snapshot::LogScan>> = std::sync::OnceLock::new();
+    let mint_scan = &mint_scan;
     let tick = || {
         // F-2: every Base RPC that said its chain, the first one rotating from tick to tick (one that hangs or lies on
         // its head is not the first for ever); the burns from all of them
@@ -1829,6 +1900,15 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                             }
                         }
                         Err(e) => say(&format!("ALERT FAST CAPTURE minter tick: {e:#}")),
+                    }
+                    // P2 + F-03: the old wJTM's mints since initGenesis, read on up to snapshotBlock
+                    match new_bridge {
+                        None => say("ALERT FAST MINT_SCAN: this build has no new bridge: the old wJTM's mints are not read"),
+                        Some(nb) => {
+                            if let Err(e) = mint_scan_tick(&ready, run, &nb, base_chain_id, from_block, &minter_captures, mint_scan) {
+                                say(&format!("ALERT FAST MINT_SCAN {e:#} (tried again every {CAPTURE_TICK_SECONDS} s)"));
+                            }
+                        }
                     }
                 }
             }
@@ -1984,7 +2064,8 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                                             say(&line);
                                         }
                                     }
-                                    let (kept, lines) = previous_payable(burns, run, snapshot);
+                                    let no_mint = previous_no_mint(snapshot, &m, mint_scan)?;
+                                    let (kept, lines) = previous_payable(burns, run, snapshot, &no_mint);
                                     for line in lines {
                                         if alerted.insert(line.clone()) {
                                             say(&line);

@@ -2152,11 +2152,19 @@ pub struct CosignConfig {
     /// 0400, at least 32 characters): a request without it is closed unanswered. Required off the private rehearsal.
     #[serde(default)]
     pub auth_token_file: Option<PathBuf>,
-    /// v1.7.4 (F4/F5, 17/12): the old wJTM's first block on Base: the co-signer reads every receiver of it from there
-    /// ([`crate::cosign::HolderScan`]) to refuse a snapshot list that leaves a holder out. Without it, no snapshot is
-    /// signed.
+    /// v1.7.4 P2 (F02-P2-DESIGN.md §6): the old wJTM's first block on Base: the co-signer reads its `Transfer` logs
+    /// from there ([`crate::snapshot::Scanner`]) and computes the snapshot's root itself. Without it, no snapshot root
+    /// is signed.
     #[serde(default)]
     pub old_wjtm_from_block: Option<u64>,
+    /// P2 (§6 (5), F-04): the Base endpoints the scan reads, at least two distinct ones (required with
+    /// `old_wjtm_from_block`); each is checked by the egress like every endpoint.
+    #[serde(default)]
+    pub base_rpcs: Vec<String>,
+    /// P2 (§6): blocks per `eth_getLogs` of the scan at the start (halved on an error, never below 100); default
+    /// [`crate::snapshot::DEFAULT_LOGS_WINDOW`].
+    #[serde(default)]
+    pub logs_window: Option<u64>,
 }
 
 /// A loopback node URL (`http://127.0.0.1:…`, `http://localhost:…`, `http://[::1]:…`): a co-signer's own node.
@@ -2312,6 +2320,17 @@ impl RelayConfig {
         );
         let addr: std::net::SocketAddr = x.listen.parse().map_err(|e| anyhow::anyhow!("[cosign] listen {:?}: {e}", x.listen))?;
         anyhow::ensure!(addr.ip().is_loopback(), "[cosign] listen {}: a loopback address only (the onion service reaches it)", x.listen);
+        // P2 (F-04): the snapshot's root is read on two independent Base endpoints
+        if x.old_wjtm_from_block.is_some() {
+            let distinct: std::collections::BTreeSet<&str> = x.base_rpcs.iter().map(String::as_str).collect();
+            anyhow::ensure!(
+                distinct.len() >= 2 && distinct.len() == x.base_rpcs.len(),
+                "[cosign] base_rpcs: two distinct Base endpoints at least are required with old_wjtm_from_block (F-04: the snapshot's root is read on both)"
+            );
+        }
+        if let Some(w) = x.logs_window {
+            anyhow::ensure!(w >= crate::snapshot::LOGS_WINDOW_FLOOR, "[cosign] logs_window {w}: at least {} blocks", crate::snapshot::LOGS_WINDOW_FLOOR);
+        }
         Ok(())
     }
 
@@ -2362,7 +2381,9 @@ impl RelayConfig {
         let cosigners = self.quorum.iter().flat_map(|q| {
             q.cosigners.iter().filter(|c| crate::quorum::manual_dir(&c.url).is_none()).map(|c| (format!("quorum {}", c.name), c.url.as_str()))
         });
-        crate::config::checked_egress(&self.egress, Some(&self.domain()?), nodes.chain(l1).chain(cosigners))
+        // P2: a co-signer's Base endpoints
+        let base = self.cosign.iter().flat_map(|c| c.base_rpcs.iter().enumerate().map(|(i, u)| (format!("[cosign] base_rpcs[{i}]"), u.as_str())));
+        crate::config::checked_egress(&self.egress, Some(&self.domain()?), nodes.chain(l1).chain(cosigners).chain(base))
     }
 
     pub fn from(&self) -> anyhow::Result<Option<[u8; 20]>> {
