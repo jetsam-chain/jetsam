@@ -363,7 +363,7 @@ fn green_a() -> Result<crate::g_gates::Gate, Refusal> {
 fn gate_a_with(recorded: Option<crate::g_gates::Recorded>) -> crate::g_gates::Gate {
     use crate::g_gates::{gate_a, Supply};
     let supply = Supply { total_supply: 0, burned: 0, burns: 0, first_burn_index: 1, next_burn_index: 1, recorded };
-    gate_a(&BTreeMap::new(), 0, 0, true, &std::collections::BTreeSet::new(), &[], &[], Some(supply), Some(0), &|_| Ok(true))
+    gate_a(&BTreeMap::new(), 0, 0, &crate::g_gates::TipCheck::default(), &std::collections::BTreeSet::new(), &[], &[], Some(supply), Some(0), &|_| Ok(true))
 }
 
 /// §6 (7), the lead's decision 1 (19/12): the root is signed only with gate A GREEN as `g-gates` judges it (the same
@@ -383,7 +383,7 @@ fn the_root_is_signed_only_with_gate_a_green() {
         base_at(b)
     };
     let gates = std::cell::Cell::new(0);
-    let stale = gate_a_with(Some(Recorded { supply: 0, paused_until: PAUSED_UNTIL - 46 * 3600, old_paused_until: PAUSED_UNTIL }));
+    let stale = gate_a_with(Some(Recorded { supply: 0, paused_until: PAUSED_UNTIL - 46 * 3600, old_paused_until: PAUSED_UNTIL, root: false }));
     assert!(!stale.green(), "{}", stale.report());
     let before = answer_root(&key, 8453, &bridge, r - 1, Some(r), true, &req, &mut || { gates.set(gates.get() + 1); Ok(stale.clone()) }, &mut base);
     assert!(before.refusal.unwrap().contains("before R"));
@@ -410,7 +410,7 @@ fn the_root_is_signed_only_with_gate_a_green() {
     let a = answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut || Ok(unrecorded.clone()), &mut no_record);
     assert_eq!((a.signature, a.refusal.as_deref()), (None, Some("MISMATCH baseBlock: no GenesisSupplyRecorded at or before it")));
     // recorded under the pause in force: GREEN, signed
-    let fresh = gate_a_with(Some(Recorded { supply: 0, paused_until: PAUSED_UNTIL, old_paused_until: PAUSED_UNTIL }));
+    let fresh = gate_a_with(Some(Recorded { supply: 0, paused_until: PAUSED_UNTIL, old_paused_until: PAUSED_UNTIL, root: false }));
     assert!(fresh.green(), "{}", fresh.report());
     assert!(answer_root(&key, 8453, &bridge, r, Some(r), true, &req, &mut || Ok(fresh.clone()), &mut base).signature.is_some());
 }
@@ -542,7 +542,7 @@ fn the_cold_key_signs_the_snapshot_root_by_hand_from_r_on() {
     let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut green_a, &mut not_paused, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(r.refusal.unwrap().contains("not paused") && !asked.get(), "Base's checks come before the operator");
     // the lead's decision 1: gate A RED (as g-gates judges it) refuses by hand too, the operator never asked
-    let stale = gate_a_with(Some(crate::g_gates::Recorded { supply: 0, paused_until: PAUSED_UNTIL - 46 * 3600, old_paused_until: PAUSED_UNTIL }));
+    let stale = gate_a_with(Some(crate::g_gates::Recorded { supply: 0, paused_until: PAUSED_UNTIL - 46 * 3600, old_paused_until: PAUSED_UNTIL, root: false }));
     let r = answer_manual(&key, 8453, &BRIDGE, &c, &index, Some(GL), true, Some(tip), &req, &mut || Ok(stale.clone()), &mut base_at, &mut FakeNode::v174(), &mut |_| { asked.set(true); true });
     assert!(r.signature.is_none() && !asked.get(), "gate A RED: refused before the operator: {r:?}");
     let shown = RefCell::new(String::new());

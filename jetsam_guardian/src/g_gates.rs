@@ -13,7 +13,8 @@
 //!   minted on the old bridge (`isMinted`). The deposits come from a relayer's archive of bodies (the only source
 //!   back to F: a node serves a deposit block for 14 days, `BRIDGE_DEPOSIT_BODY_RETENTION_DEPTH`), checked against
 //!   the deposit blocks the old bridge's canonical points list (`CheckpointAccepted`) and, where they still serve
-//!   them, against every node.
+//!   them, against every node. A point the old bridge accepted above its final point is RED, unless the old bridge
+//!   is paused and it cannot be final before the root's deadline: then an ALERT names it ([`judge_tip`], §17).
 //! * B: no deposit in ]L_old ; H(G0 − 24 h)], read on at least two nodes (`getDepositBlock`) and in the archive; a
 //!   node's "no deposit" is believed only if it served every deposit block of the archive it should still hold.
 //! * R: the switch height R, at the chain's measured pace slowed by 30 %, comes after G0 (not reached yet) and before
@@ -22,7 +23,8 @@
 //! * ROOT: once its deadline is reached, min(the old bridge's `pausedUntil` read now − 1 h, G0 + 94 h)
 //!   ([`gate_root`], §15), the snapshot's root is deposited; else the ALERT (no root can be deposited once the pause
 //!   is over). From G0 + 1 h on, with no root, the old bridge is paused (pause n° 1 is posed at G0). From G0 on, ROOT
-//!   RED is the ALERT on the last line ([`last_line`]).
+//!   RED is the ALERT on the last line ([`last_line`]). From pausedUntil − 12 h on, a Jetsam tip still below R is an
+//!   ALERT ([`pause_alerts`], §17 point 3).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -230,6 +232,187 @@ pub struct Recorded {
     pub paused_until: u64,
     /// The old bridge's `pausedUntil()` now.
     pub old_paused_until: u64,
+    /// Whether the minter holds the snapshot's root (its `snapshotBurnIndex` is not 0).
+    pub root: bool,
+}
+
+/// A point the old bridge accepted above its final point (F02-P2-DESIGN.md §17), from its `CheckpointAccepted`, with
+/// `nodeOf(id).acceptedAt` read now (`Err`: why it was not read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPoint {
+    pub id: [u8; 32],
+    pub height: u64,
+    pub locked_height: u64,
+    pub deposit_blocks: Vec<u64>,
+    pub accepted_at: Result<u64, String>,
+}
+
+/// What gate A reads of the old bridge to judge its tip against its final point (F02-P2-DESIGN.md §17), read now
+/// (`Err`: why a read failed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OldTip {
+    pub tip_id: [u8; 32],
+    pub final_id: [u8; 32],
+    /// Every point above the final one, canonical or not ([`above_final`]).
+    pub pending: Vec<PendingPoint>,
+    /// `paused()`, `pausedUntil()`, `lastSwitchAt()` and `D_SLOW()` of the old bridge.
+    pub paused: Result<bool, String>,
+    pub paused_until: u64,
+    pub last_switch_at: Result<u64, String>,
+    pub d_slow: Result<u64, String>,
+    /// `suspectMinted()` of the old bridge, and the value gates.toml noted at G0 (`old_suspect_minted`).
+    pub suspect_minted: Result<u128, String>,
+    pub suspect_minted_at_g0: Option<u128>,
+    /// L_new, the new bridge's `anchorBase()` − 1 (None: no new bridge, or its genesis not installed).
+    pub l_new: Option<Result<u64, String>>,
+    /// The planned G0.
+    pub g0: u64,
+}
+
+/// Gate A's verdict on the old bridge's tip ([`judge_tip`]): RED reasons, ALERT lines (shown, not blocking), notes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TipCheck {
+    pub red: Vec<String>,
+    pub alerts: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// The points above `final_id` among `points`: its descendants, canonical or not (F02-P2-DESIGN.md §17, Q1), by height.
+pub fn above_final(points: &HashMap<[u8; 32], Accepted>, final_id: [u8; 32]) -> Vec<[u8; 32]> {
+    let mut children: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+    for (id, p) in points {
+        children.entry(p.parent).or_default().push(*id);
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![final_id];
+    while let Some(at) = todo.pop() {
+        for c in children.get(&at).into_iter().flatten() {
+            if *c != final_id && seen.insert(*c) {
+                out.push(*c);
+                todo.push(*c);
+            }
+        }
+    }
+    out.sort_by_key(|id| (points[id].cp.height, *id));
+    out
+}
+
+/// Gate A's judgement of the old bridge's tip (F02-P2-DESIGN.md §17, the lead's decision 19/12), with `l_old` the
+/// locked height of its final point and `archive` the deposits read. The tip is final: GREEN. Otherwise RED unless
+/// every point above the final one is tolerated: the old bridge paused now, each point's earliest finalization
+/// max(acceptedAt, lastSwitchAt, pausedUntil) + D_SLOW after the root's deadline ([`root_deadline`], gate ROOT's),
+/// every read done, and the final point's guard checked; each tolerated point is an ALERT that names it and the
+/// deposits it carries. The guard, whatever the tip: RED once `suspectMinted()` is not the value noted at G0, or L_old
+/// is not the new bridge's L_new (the final point moved back, MN-3b). A note says the tip and the final point.
+pub fn judge_tip(t: &OldTip, l_old: u64, archive: &BTreeMap<u64, Body>) -> TipCheck {
+    let mut c = TipCheck::default();
+    let above = t.tip_id != t.final_id;
+    c.notes.push(format!(
+        "old bridge tipId 0x{} / finalId 0x{}: {}",
+        hex::encode(t.tip_id),
+        hex::encode(t.final_id),
+        if above { format!("{} point(s) above the final point", t.pending.len()) } else { "the tip is final".into() }
+    ));
+    let mut why = Vec::new();
+    match (t.suspect_minted_at_g0, &t.suspect_minted) {
+        (None, _) => {}
+        (Some(at_g0), Ok(now)) if *now == at_g0 => {}
+        (Some(at_g0), Ok(now)) => why.push(format!(
+            "the old bridge's suspectMinted is {now}, not {at_g0} as noted at G0 (gates.toml old_suspect_minted): its final point moved back (MN-3b)"
+        )),
+        (Some(_), Err(e)) => why.push(format!("the old bridge's suspectMinted() unreadable: {e}")),
+    }
+    match &t.l_new {
+        None => {}
+        Some(Ok(l_new)) if *l_new == l_old => {}
+        Some(Ok(l_new)) => why.push(format!(
+            "L_old = {l_old} (the old bridge's final point) ≠ L_new = {l_new} (the new bridge's anchorBase() − 1): the old bridge's final point moved since the new bridge's genesis"
+        )),
+        Some(Err(e)) => why.push(format!("the new bridge's anchorBase() unreadable: {e}")),
+    }
+    if !above {
+        c.red = why;
+        return c;
+    }
+    if t.suspect_minted_at_g0.is_none() {
+        why.push("no suspectMinted noted at G0 (gates.toml old_suspect_minted): the final point's guard is not checked".into());
+    }
+    if t.l_new.is_none() {
+        why.push("L_new not read (no new_bridge, or its genesis not installed): the final point's guard is not checked".into());
+    }
+    match &t.paused {
+        Ok(true) => {}
+        Ok(false) => why.push(format!("the old bridge is not paused now (pausedUntil {}): a point above its final point can be finalized", t.paused_until)),
+        Err(e) => why.push(format!("the old bridge's paused() unreadable: {e}")),
+    }
+    if !t.pending.iter().any(|p| p.id == t.tip_id) {
+        why.push(format!("the tip 0x{} is not among the points read above the final point (accepted after the logs read?)", hex::encode(t.tip_id)));
+    }
+    let last_switch_at = match &t.last_switch_at {
+        Ok(at) => Some(*at),
+        Err(e) => {
+            why.push(format!("the old bridge's lastSwitchAt() unreadable: {e}"));
+            None
+        }
+    };
+    let d_slow = match &t.d_slow {
+        Ok(d) => Some(*d),
+        Err(e) => {
+            why.push(format!("the old bridge's D_SLOW() unreadable: {e}"));
+            None
+        }
+    };
+    let deadline = root_deadline(t.g0, t.paused_until);
+    let mut points = Vec::new();
+    for p in &t.pending {
+        let name = format!("old bridge point 0x{} above the final point (height {}, lockedHeight {}", hex::encode(p.id), p.height, p.locked_height);
+        let deposits: Vec<String> = p
+            .deposit_blocks
+            .iter()
+            .map(|h| match archive.get(h).map(read_deposits) {
+                None => format!("{h}: not in the archive"),
+                Some(None) => format!("{h}: deposits unknown in the archive"),
+                Some(Some([])) => format!("{h}: no deposit in the archive"),
+                Some(Some(d)) => format!("{h}: {}", d.iter().map(|d| format!("0x{} ({} µJTM)", hex::encode(d.txid), d.amount)).collect::<Vec<_>>().join(", ")),
+            })
+            .collect();
+        let carries = format!("deposit blocks {:?}{}{}", p.deposit_blocks, if deposits.is_empty() { "" } else { ": " }, deposits.join("; "));
+        match (&p.accepted_at, last_switch_at, d_slow) {
+            (Err(e), ..) => {
+                why.push(format!("{name}): nodeOf unreadable: {e}"));
+                points.push(format!("{name}); {carries}"));
+            }
+            (Ok(0), ..) => {
+                why.push(format!("{name}): nodeOf gives no acceptedAt (the old bridge does not know it now)"));
+                points.push(format!("{name}); {carries}"));
+            }
+            (Ok(accepted_at), Some(switch), Some(d)) => {
+                let earliest = (*accepted_at).max(switch).max(t.paused_until).saturating_add(d);
+                if earliest <= deadline {
+                    why.push(format!("{name}): its earliest finalization {earliest} is not after the root's deadline {deadline}"));
+                }
+                points.push(format!("{name}, acceptedAt {accepted_at}, earliest {earliest}, deadline {deadline}); {carries}"));
+            }
+            (Ok(accepted_at), ..) => points.push(format!("{name}, acceptedAt {accepted_at}); {carries}")),
+        }
+    }
+    if why.is_empty() {
+        c.alerts = points
+            .into_iter()
+            .map(|p| {
+                format!(
+                    "ALERT: {p}: tolerated, it cannot be final before the root's deadline while the old bridge is paused (F02-P2-DESIGN.md §17); \
+                     its deposits are above L_old, the new bridge's: follow them by hand"
+                )
+            })
+            .collect();
+    } else {
+        c.red.push("the old bridge's tip is not its final point: a point is still pending (L_old not final)".into());
+        c.red.extend(why);
+        c.red.extend(points);
+    }
+    c
 }
 
 /// Gate A (see the module). `archive_red`: [`archive_reverified`]; `minted(txid)`: `isMinted` on the old bridge.
@@ -238,7 +421,7 @@ pub fn gate_a(
     archive: &BTreeMap<u64, Body>,
     gl: u64,
     l_old: u64,
-    tip_is_final: bool,
+    tip: &TipCheck,
     listed: &BTreeSet<u64>,
     archive_red: &[String],
     nodes: &[NodeRead],
@@ -248,9 +431,8 @@ pub fn gate_a(
 ) -> Gate {
     let mut g = Gate::named("A (every deposit up to L_old is minted on the old bridge, and nothing else)");
     let mut minted_sum: u128 = 0;
-    if !tip_is_final {
-        g.red.push("the old bridge's tip is not its final point: a point is still pending (L_old not final)".into());
-    }
+    g.red.extend(tip.red.iter().cloned());
+    g.orange.extend(tip.alerts.iter().cloned());
     g.red.extend(archive_red.iter().cloned());
     for n in nodes.iter().filter(|n| n.unreachable.is_none()) {
         g.red.extend(n.check.disagree.iter().cloned());
@@ -326,12 +508,20 @@ pub fn gate_a(
                 g.notes.push(format!("old wJTM totalSupply {} µJTM = deposits minted {minted_sum} − burned {} ({} burns)", s.total_supply, s.burned, s.burns));
             }
             // jetsamDEV (15/12): the snapshot refuses a supply above the one recorded, which must be the real one; P2
-            // (§15): recorded during the old bridge's pause, and again after a pause that rewrote pausedUntil
+            // (§15): recorded during the old bridge's pause, and again after a pause that rewrote pausedUntil; §17 point 2:
+            // once the root is deposited depositRoot is not called again, a pause posed after it is expected
+            if let Some(r) = s.recorded.filter(|r| r.root && r.paused_until != r.old_paused_until) {
+                g.orange.push(format!(
+                    "ALERT: pause after the root: expected (the minter recorded the supply under the old bridge's pause until {}, the old bridge is \
+                     paused until {} now; the root is deposited, depositRoot is not called again)",
+                    r.paused_until, r.old_paused_until
+                ));
+            }
             match (s.recorded, expected) {
                 (None, _) => g.notes.push(
                     "the supply the new bridge's minter recorded: not read (no new_bridge, its genesis not installed yet, or recordGenesisSupply not called yet)".into(),
                 ),
-                (Some(r), _) if r.paused_until != r.old_paused_until => g.red.push(format!(
+                (Some(r), _) if r.paused_until != r.old_paused_until && !r.root => g.red.push(format!(
                     "the minter recorded the supply under the old bridge's pause until {}, but the old bridge is paused until {} now: \
                      call recordGenesisSupply again (§15, after pause n° 2), else depositRoot reverts (PauseChanged)",
                     r.paused_until, r.old_paused_until
@@ -347,6 +537,7 @@ pub fn gate_a(
             }
         }
     }
+    g.notes.extend(tip.notes.iter().cloned());
     g
 }
 
@@ -415,6 +606,52 @@ pub fn height_at_time(headers: &[(u64, u64)], t: u64) -> Option<u64> {
     headers.iter().filter(|(_, ts)| *ts <= t).map(|(h, _)| *h).max()
 }
 
+/// What `g-gates` reads of the headers of the first node that answers: the canonical ids of ]start ; L_old], the
+/// (height, timestamp) of the blocks up to [`MAX_HEADERS_BACK`] below its tip, H(G0 − 24 h).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeadersRead {
+    pub ids: BTreeMap<u64, [u8; 32]>,
+    pub stamps: Vec<(u64, u64)>,
+    pub h_cut: Option<u64>,
+}
+
+/// A node's `getHeaderByHeight`, by heights (`None`: no header there).
+pub type HeadersOf<'a> = dyn Fn(&[u64]) -> anyhow::Result<Vec<Option<crate::chain::HeaderInfo>>> + 'a;
+
+/// The headers of one node (`headers`: its `getHeaderByHeight`, by heights) into `kept` (F02-P2-DESIGN.md §17, "Même
+/// lot"): the canonical ids of ]`start` ; `l_old`], the stamps of the blocks up to [`MAX_HEADERS_BACK`] below its
+/// `tip`, H(`cut_time`). Read once: a node asked after the ids are read reads nothing. Kept only when the read is
+/// complete: otherwise nothing of it is kept, the error makes the node unreachable, and the next one reads everything.
+pub fn read_headers_once(
+    headers: &HeadersOf<'_>,
+    start: u64,
+    l_old: u64,
+    tip: u64,
+    cut_time: u64,
+    kept: &mut HeadersRead,
+) -> anyhow::Result<()> {
+    if !kept.ids.is_empty() {
+        return Ok(());
+    }
+    // read into `read`, kept only once complete: a node that stops in the middle keeps nothing (it is unreachable)
+    let mut read = HeadersRead::default();
+    let ids: Vec<u64> = (start + 1..=l_old).collect();
+    for (h, hd) in ids.iter().zip(headers(&ids)?) {
+        let hd = hd.ok_or_else(|| anyhow::anyhow!("no header at {h}"))?;
+        read.ids.insert(*h, hd.id);
+    }
+    anyhow::ensure!(read.ids.len() == ids.len(), "{} headers of the {} asked in ]{start} ; {l_old}]", read.ids.len(), ids.len());
+    let back: Vec<u64> = (tip.saturating_sub(MAX_HEADERS_BACK)..=tip).collect();
+    for (h, hd) in back.iter().zip(headers(&back)?) {
+        if let Some(hd) = hd {
+            read.stamps.push((*h, hd.timestamp));
+        }
+    }
+    read.h_cut = height_at_time(&read.stamps, cut_time);
+    *kept = read;
+    Ok(())
+}
+
 /// R's deadline after G0 (F02-P2-DESIGN.md §15, the lead's decision 19/12): G0 + 85 h at the pace slowed by 30 %, so
 /// that the root (after R: the co-signers sign it from R on) is deposited before the old bridge's pause n° 2 is over
 /// (near G0 + 94 h).
@@ -469,6 +706,65 @@ pub const PAUSE_AT_G0_GRACE_SECS: u64 = 3600;
 /// How gate ROOT's reason for an old bridge not paused since G0 starts (the last line of `g-gates` reads it).
 pub const NOT_PAUSED_SINCE_G0: &str = "old bridge not paused since G0";
 
+/// The root's deadline (§15): min(the old bridge's `pausedUntil` − 1 h, G0 + 94 h); a pause that ends at or before G0
+/// is not the snapshot's: G0 + 94 h.
+pub fn root_deadline(g0: u64, old_paused_until: u64) -> u64 {
+    let bound = g0.saturating_add(ROOT_SAFETY_BOUND_SECS);
+    if old_paused_until > g0 {
+        bound.min(old_paused_until.saturating_sub(ROOT_BEFORE_PAUSE_END_SECS))
+    } else {
+        bound
+    }
+}
+
+/// §17 point 3: from this long before the old bridge's `pausedUntil` on, `g-gates` says a Jetsam tip still below R.
+pub const R_LATE_BEFORE_PAUSE_END_SECS: u64 = 12 * 3600;
+/// The old bridge's freeze budget (d56ca97:245-254): the declared durations of the pauses started in the last
+/// `GEL_WINDOW` stay within `GEL_BUDGET`, at most `PAUSE_COUNT_MAX` of them.
+pub const OLD_GEL_BUDGET_SECS: u64 = 96 * 3600;
+pub const OLD_GEL_WINDOW_SECS: u64 = 30 * 86_400;
+pub const OLD_PAUSE_COUNT_MAX: usize = 4;
+
+/// Whether the old bridge refuses any further pause at `now` (`GelBudgetExhausted`, d56ca97:792-803), `pauses` being
+/// (start, declared duration) of every pause read.
+pub fn gel_budget_spent(pauses: &[(u64, u64)], now: u64) -> bool {
+    let live: Vec<u64> = pauses.iter().filter(|(start, _)| start.saturating_add(OLD_GEL_WINDOW_SECS) > now).map(|(_, d)| *d).collect();
+    live.iter().sum::<u64>() >= OLD_GEL_BUDGET_SECS || live.len() >= OLD_PAUSE_COUNT_MAX
+}
+
+/// A unix time as `YYYY-MM-DD HH:MM:SS UTC`.
+fn utc(t: u64) -> String {
+    format!("{} {:02}:{:02}:{:02} UTC", crate::feed::utc_day(t), t % 86_400 / 3600, t % 3600 / 60, t % 60)
+}
+
+/// §17 point 3: the ALERT lines of `g-gates` at `now` about the Jetsam `tip` (None: not read) still below R, from the
+/// old bridge's `paused_until` − [`R_LATE_BEFORE_PAUSE_END_SECS`] on (a pause that ends at or before `g0` is not the
+/// snapshot's: nothing said): "pause n° 2 before <its end>" while fewer than two pauses are in the freeze window and
+/// the budget allows one; once the budget is spent ([`gel_budget_spent`] of `pauses`, (start, declared duration)), the
+/// freeze cannot be extended and the old fast lane is cut at pausedUntil + `d_slow` (runbook, §17 point 5).
+pub fn pause_alerts(now: u64, g0: u64, paused_until: u64, d_slow: &Result<u64, String>, tip: Option<u64>, r: u64, pauses: &[(u64, u64)]) -> Vec<String> {
+    if paused_until <= g0 || now < paused_until.saturating_sub(R_LATE_BEFORE_PAUSE_END_SECS) || tip.is_some_and(|t| t >= r) {
+        return Vec::new();
+    }
+    let tip = tip.map_or("not read".to_string(), |t| t.to_string());
+    let in_window = pauses.iter().filter(|(start, _)| start.saturating_add(OLD_GEL_WINDOW_SECS) > now).count();
+    if gel_budget_spent(pauses, now) {
+        let cut = match d_slow {
+            Ok(d) => utc(paused_until.saturating_add(*d)),
+            Err(e) => format!("? (D_SLOW() unreadable: {e})"),
+        };
+        vec![format!(
+            "ALERT: tip < R at pausedUntil − 12 h: freeze cannot be extended (GEL_BUDGET), old fast lane cut at pausedUntil + D_SLOW = {cut} \
+             (tip {tip}, R {r}, the old bridge paused until {}; F02-P2-DESIGN.md §17)",
+            utc(paused_until)
+        )]
+    } else if in_window < 2 {
+        vec![format!("ALERT: tip < R: pause n° 2 before {} (tip {tip}, R {r}; F02-P2-DESIGN.md §15, §17)", utc(paused_until))]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Gate ROOT (see the module, F02-P2-DESIGN.md §15; the lead's decision 19/12): at `now`, for the planned `g0`, the old
 /// bridge's `pausedUntil` read now (`old_paused_until`; a pause that ends at or before G0 is not the snapshot's: no
 /// bound from it) and whether the minter holds a root (`root`: its `snapshotBurnIndex` is not 0; None: not read).
@@ -476,7 +772,7 @@ pub const NOT_PAUSED_SINCE_G0: &str = "old bridge not paused since G0";
 pub fn gate_root(now: u64, g0: u64, old_paused_until: u64, root: Option<bool>) -> Gate {
     let mut gate = Gate::named("ROOT (the snapshot's root is deposited before min(the old bridge's pausedUntil - 1 h, G0 + 94 h))");
     let bound = g0.saturating_add(ROOT_SAFETY_BOUND_SECS);
-    let deadline = if old_paused_until > g0 { bound.min(old_paused_until.saturating_sub(ROOT_BEFORE_PAUSE_END_SECS)) } else { bound };
+    let deadline = root_deadline(g0, old_paused_until);
     gate.notes.push(format!("the root's deadline: {deadline} (the old bridge paused until {old_paused_until}, G0 + 94 h = {bound}); now {now}"));
     if root != Some(true) && now >= g0.saturating_add(PAUSE_AT_G0_GRACE_SECS) && (old_paused_until <= now || old_paused_until <= g0) {
         gate.red.push(format!(
@@ -526,6 +822,10 @@ pub struct GatesConfig {
     /// The new bridge (v1.7.4), once its genesis is installed (G0): the supply its snapshotter recorded is checked.
     #[serde(default)]
     pub new_bridge: Option<String>,
+    /// The old bridge's `suspectMinted()` noted at G0 (F02-P2-DESIGN.md §17, the final point's guard; 0 on 19/12):
+    /// gate A is RED when it changes, and tolerates no point above the final one without it.
+    #[serde(default)]
+    pub old_suspect_minted: Option<u64>,
     /// The planned G0, unix seconds.
     pub g0: u64,
     /// The switch height R.
@@ -551,6 +851,8 @@ fn default_logs_span() -> u64 {
 
 /// topic0 of the old bridge's `Burned(uint64,address,bytes32,uint64)` (`cast keccak`, 15/12).
 pub const TOPIC_BURNED: &str = "0x2097fd5befd53bc27f6f6deb7fca7b5af11abe9c76273392b181d042cf70c0ef";
+/// topic0 of the old bridge's `Paused(uint256,uint256)` (`cast keccak`, 19/12).
+pub const TOPIC_PAUSED: &str = "0x71fadc84eac8319a0023578765c6569aaa883615cfab3992b163d5a986ab9dd5";
 
 /// A node keeps a deposit block this long; the gates ask it only this far back, less a margin.
 const RETENTION_MARGIN: u64 = 100;
@@ -579,6 +881,8 @@ pub struct OldBridgeLogs {
     pub burned: u128,
     pub burns: u64,
     pub burn_indices: BTreeSet<u64>,
+    /// The `Paused` events: (L1 block, declared duration).
+    pub pauses: Vec<(u64, u64)>,
 }
 
 impl OldBridgeLogs {
@@ -626,7 +930,7 @@ impl OldBridgeLogs {
             "address": bridge,
             "fromBlock": format!("0x{from:x}"),
             "toBlock": format!("0x{to:x}"),
-            "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED]],
+            "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED]],
         }]);
         let logs = match l1.rpc("eth_getLogs", filter)? {
             serde_json::Value::Array(logs) => logs,
@@ -644,6 +948,13 @@ impl OldBridgeLogs {
                 self.burns += 1;
                 continue;
             }
+            if topics.first().map(String::as_str) == Some(TOPIC_PAUSED) {
+                // Paused(uint256 until, uint256 duration)
+                let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
+                anyhow::ensure!(data.len() == 64, "Paused data of {} bytes", data.len());
+                self.pauses.push((crate::l1::hex_u64(&lg["blockNumber"])?, word_u64(&data, 1)));
+                continue;
+            }
             let (Some(id), Some(parent)) = (topics.get(1).and_then(|t| crate::parse32(t).ok()), topics.get(2).and_then(|t| crate::parse32(t).ok())) else { continue };
             let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
             let (cp, _, deposit_blocks) = crate::l1::checkpoint_accepted(&data)?;
@@ -659,6 +970,15 @@ fn block_hash(l1: &dyn crate::base_capture::BaseRpc, n: u64) -> anyhow::Result<S
     let b = l1.rpc("eth_getBlockByNumber", serde_json::json!([format!("0x{n:x}"), false]))?;
     match (crate::l1::hex_u64(&b["number"]).ok(), b["hash"].as_str()) {
         (Some(m), Some(h)) if m == n => Ok(h.to_string()),
+        _ => anyhow::bail!("the L1 endpoint does not serve block {n}"),
+    }
+}
+
+/// The time of L1 block `n` (an error when the endpoint does not serve it).
+fn block_time(l1: &dyn crate::base_capture::BaseRpc, n: u64) -> anyhow::Result<u64> {
+    let b = l1.rpc("eth_getBlockByNumber", serde_json::json!([format!("0x{n:x}"), false]))?;
+    match (crate::l1::hex_u64(&b["number"]).ok(), crate::l1::hex_u64(&b["timestamp"]).ok()) {
+        (Some(m), Some(t)) if m == n => Ok(t),
         _ => anyhow::bail!("the L1 endpoint does not serve block {n}"),
     }
 }
@@ -739,28 +1059,41 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
     // initGenesis, read once called: recordedPausedUntil not 0), and the old bridge's pause now; gate ROOT (§15): the
     // same pause, and whether the minter holds the root (its snapshotBurnIndex not 0)
     let old_paused_until = word_u64(&view("pausedUntil()", &[])?, 0);
-    let (recorded, root) = match &cfg.new_bridge {
-        None => (None, None),
+    // §17: L_new, the new bridge's anchorBase() − 1 (its genesis installed), for the old final point's guard
+    let (recorded, root, l_new) = match &cfg.new_bridge {
+        None => (None, None, None),
         Some(nb) => {
             let call = |to: &str, sig: &str| -> anyhow::Result<[u8; 32]> { Ok(word(&l1.call(to, &crate::l1::selector(sig))?, 0)) };
             let u64_of = |w: [u8; 32]| u64::from_be_bytes(w[24..].try_into().expect("8 bytes"));
             if call(nb, "genesisId()")? == [0u8; 32] {
-                (None, None)
+                (None, None, None)
             } else {
+                let l_new = call(nb, "anchorBase()")
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(|w| u64_of(w).checked_sub(1).ok_or_else(|| "anchorBase() is 0".to_string()));
                 let minter = format!("0x{}", hex::encode(&call(nb, "snapshotter()")?[12..]));
-                let root = Some(u64_of(call(&minter, "snapshotBurnIndex()")?) != 0);
+                let root_deposited = u64_of(call(&minter, "snapshotBurnIndex()")?) != 0;
+                let root = Some(root_deposited);
                 let recorded = match u64_of(call(&minter, "recordedPausedUntil()")?) {
                     0 => None,
                     paused_until => Some(Recorded {
                         supply: u128::from_be_bytes(call(&minter, "genesisSupply()")?[16..].try_into().expect("16 bytes")),
                         paused_until,
                         old_paused_until,
+                        root: root_deposited,
                     }),
                 };
-                (recorded, root)
+                (recorded, root, Some(l_new))
             }
         }
     };
+    // §17: what judges the points above the final one, read live like the rest of the gate (a failing read is RED)
+    let read_word = |sig: &str| view(sig, &[]).map(|d| word(&d, 0)).map_err(|e| format!("{e:#}"));
+    let u64_at = |w: [u8; 32]| u64::from_be_bytes(w[24..].try_into().expect("8 bytes"));
+    let paused = read_word("paused()").map(|w| w[31] == 1);
+    let last_switch_at = read_word("lastSwitchAt()").map(u64_at);
+    let d_slow = read_word("D_SLOW()").map(u64_at);
+    let suspect_minted = read_word("suspectMinted()").map(|w| u128::from_be_bytes(w[16..].try_into().expect("16 bytes")));
     let supply = Supply { total_supply, burned, burns, first_burn_index: cfg.first_burn_index, next_burn_index, recorded };
     say(&format!("old wJTM {token}: totalSupply {total_supply} µJTM; {burns} burns of {burned} µJTM read, nextBurnIndex {next_burn_index}"));
     let canon = canonical(points, genesis, final_id)?;
@@ -779,9 +1112,7 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
 
     // H(G0 − 24 h) and the pace, from the first required node that answers
     let mut reads: Vec<NodeRead> = Vec::new();
-    let mut canonical_ids: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
-    let mut stamps: Vec<(u64, u64)> = Vec::new();
-    let mut h_cut: Option<u64> = None;
+    let mut kept = HeadersRead::default();
     let cut_time = cfg.g0.saturating_sub(24 * 3600);
     let too_early = crate::now_unix() < cut_time;
     let order: Vec<&GateNodeConfig> = cfg.nodes.iter().filter(|n| n.required).chain(cfg.nodes.iter().filter(|n| !n.required)).collect();
@@ -797,21 +1128,10 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
             }
         };
         let result = (|| -> anyhow::Result<()> {
-            if canonical_ids.is_empty() {
+            if kept.ids.is_empty() {
                 say(&format!("node {}: tip {tip}; reading the canonical ids of ]{start} ; {l_old}] and {} headers back", n.name, MAX_HEADERS_BACK));
-                let ids: Vec<u64> = (start + 1..=l_old).collect();
-                for (h, hd) in ids.iter().zip(c.headers(&ids)?) {
-                    let hd = hd.ok_or_else(|| anyhow::anyhow!("no header at {h}"))?;
-                    canonical_ids.insert(*h, hd.id);
-                }
-                let back: Vec<u64> = (tip.saturating_sub(MAX_HEADERS_BACK)..=tip).collect();
-                for (h, hd) in back.iter().zip(c.headers(&back)?) {
-                    if let Some(hd) = hd {
-                        stamps.push((*h, hd.timestamp));
-                    }
-                }
-                h_cut = height_at_time(&stamps, cut_time);
             }
+            read_headers_once(&|hs| c.headers(hs), start, l_old, tip, cut_time, &mut kept)?;
             let retained_from = (start + 1).max(tip.saturating_sub(jetsam_chain::consensus::params::BRIDGE_DEPOSIT_BODY_RETENTION_DEPTH - RETENTION_MARGIN));
             let ask = |c: &crate::rpc::NodeClient, h: u64, expected: Option<[u8; 32]>| -> Result<Option<Vec<FoundDeposit>>, String> {
                 match c.raw_deposit_block(h) {
@@ -830,7 +1150,7 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
                 }
             }
             read.check = node_against_archive(&index, &n.name, &against, retained_from, archive_top.min(tip));
-            if let Some(cut) = h_cut.filter(|_| !too_early) {
+            if let Some(cut) = kept.h_cut.filter(|_| !too_early) {
                 for h in l_old + 1..=cut {
                     read.answers.insert(h, ask(&c, h, index.get(&h).map(|b| b.block_id())));
                 }
@@ -844,6 +1164,7 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
         say(&format!("node {}: {}", n.name, match &read.unreachable { Some(e) => format!("unreachable: {e}"), None => format!("{} missing, {} disagree", read.check.missing.len(), read.check.disagree.len()) }));
         reads.push(read);
     }
+    let HeadersRead { ids: canonical_ids, stamps, h_cut } = kept;
 
     // the gates
     let body = |h: u64, id: &[u8; 32]| -> anyhow::Result<Option<Vec<u8>>> {
@@ -864,7 +1185,36 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
         archive_red.push(format!("block {h}: a canonical point lists it as a deposit block, at or below depositsFromHeight {f_old} or the genesis"));
     }
     let minted = |txid: &[u8; 32]| -> anyhow::Result<bool> { Ok(word(&view("isMinted(bytes32)", txid)?, 0)[31] == 1) };
-    let a = gate_a(&index, start, l_old, tip_id == final_id, &listed, &archive_red, &reads, Some(supply), Some(canon_final_count), &minted);
+    // §17: every point above the final one (canonical or not), its acceptedAt read now (`nodeOf`: height, depositCount,
+    // depth, acceptedAt, canonical, lockedHeight)
+    let pending = above_final(points, final_id)
+        .into_iter()
+        .map(|id| PendingPoint {
+            id,
+            height: points[&id].cp.height,
+            locked_height: points[&id].cp.locked_height,
+            deposit_blocks: points[&id].deposit_blocks.clone(),
+            accepted_at: match view("nodeOf(bytes32)", &id) {
+                Ok(d) if d.len() >= 6 * 32 => Ok(word_u64(&d, 3)),
+                Ok(d) => Err(format!("nodeOf answered {} bytes", d.len())),
+                Err(e) => Err(format!("{e:#}")),
+            },
+        })
+        .collect();
+    let old_tip = OldTip {
+        tip_id,
+        final_id,
+        pending,
+        paused,
+        paused_until: old_paused_until,
+        last_switch_at,
+        d_slow: d_slow.clone(),
+        suspect_minted,
+        suspect_minted_at_g0: cfg.old_suspect_minted.map(u128::from),
+        l_new,
+        g0: cfg.g0,
+    };
+    let a = gate_a(&index, start, l_old, &judge_tip(&old_tip, l_old, &index), &listed, &archive_red, &reads, Some(supply), Some(canon_final_count), &minted);
     let b = match h_cut {
         _ if too_early => Gate { red: vec![format!("too early: G0 − 24 h = {cut_time} is still to come (now {})", crate::now_unix())], ..Gate::named("B") },
         None => Gate { red: vec![format!("H(G0 − 24 h) not found within {MAX_HEADERS_BACK} blocks of the first required node's tip")], ..Gate::named("B") },
@@ -872,7 +1222,16 @@ pub fn read(cfg: &GatesConfig, logs: &mut OldBridgeLogs, say: &dyn Fn(&str)) -> 
     };
     let recent: Vec<(u64, u64)> = stamps.iter().rev().take(PACE_BLOCKS as usize + 1).rev().copied().collect();
     let r = gate_r(&recent, cfg.r, cfg.g0);
-    let root = gate_root(crate::now_unix(), cfg.g0, old_paused_until, root);
+    let now = crate::now_unix();
+    let mut root = gate_root(now, cfg.g0, old_paused_until, root);
+    // §17 point 3: the Jetsam tip (the first node read) below R as the old bridge's pause ends; each pause's start is
+    // its L1 block's time
+    let pauses: Result<Vec<(u64, u64)>, String> = logs.pauses.iter().map(|(b, d)| block_time(&l1, *b).map(|t| (t, *d)).map_err(|e| format!("{e:#}"))).collect();
+    let pauses = pauses.unwrap_or_else(|e| {
+        root.orange.push(format!("ALERT: the old bridge's pauses not read ({e}): its freeze budget is not known"));
+        Vec::new()
+    });
+    root.orange.extend(pause_alerts(now, cfg.g0, old_paused_until, &d_slow, stamps.iter().map(|s| s.0).max(), cfg.r, &pauses));
     Ok(Gates { a, b, r, root, l_old, h_cut })
 }
 

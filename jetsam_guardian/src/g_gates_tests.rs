@@ -69,7 +69,7 @@ fn nodes(a: &BTreeMap<u64, Body>) -> Vec<NodeRead> {
 #[test]
 fn gate_a_is_green_when_every_deposit_up_to_l_old_is_minted() {
     let a = archive();
-    let g = gate_a(&a, GL, L_OLD, true, &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
     assert!(g.green(), "{}", g.report());
     assert!(g.orange.is_empty());
     assert!(g.notes[0].starts_with("4 deposits"), "{:?}", g.notes);
@@ -79,12 +79,12 @@ fn gate_a_is_green_when_every_deposit_up_to_l_old_is_minted() {
 fn gate_a_is_red_on_one_deposit_not_minted_or_unreadable() {
     let a = archive();
     let not_22 = |t: &[u8; 32]| -> anyhow::Result<bool> { Ok(*t != [3; 32]) };
-    let g = gate_a(&a, GL, L_OLD, true, &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &not_22);
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &not_22);
     assert_eq!(g.red.len(), 2, "{}", g.report());
     assert!(g.red[0].contains("NOT minted") && g.red[0].contains(" at 22 "));
     assert!(g.red[1].contains("totalSupply"), "the supply holds wJTM no deposit minted counts: {}", g.report());
     let unreadable = |_: &[u8; 32]| -> anyhow::Result<bool> { anyhow::bail!("L1 down") };
-    assert_eq!(gate_a(&a, GL, L_OLD, true, &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &unreadable).red.len(), 5);
+    assert_eq!(gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &unreadable).red.len(), 5);
 }
 
 /// Deposits above L_old are not gate A's (they are the new bridge's, gate B keeps them out of ]L_old ; H]).
@@ -92,14 +92,27 @@ fn gate_a_is_red_on_one_deposit_not_minted_or_unreadable() {
 fn gate_a_does_not_judge_deposits_above_l_old() {
     let a = archive();
     let none = |_: &[u8; 32]| -> anyhow::Result<bool> { Ok(false) };
-    let g = gate_a(&a, GL, 14, true, &listed(), &[], &[], sup(&a, 14), None, &none);
+    let g = gate_a(&a, GL, 14, &TipCheck::default(), &listed(), &[], &[], sup(&a, 14), None, &none);
     assert!(g.green(), "{}", g.report());
 }
 
 #[test]
 fn gate_a_is_red_when_the_old_bridge_has_a_pending_point() {
     let a = archive();
-    let g = gate_a(&a, GL, L_OLD, false, &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
+    let t = OldTip {
+        tip_id: [2; 32],
+        final_id: [1; 32],
+        pending: vec![],
+        paused: Ok(false),
+        paused_until: 0,
+        last_switch_at: Ok(0),
+        d_slow: Ok(86_400),
+        suspect_minted: Ok(0),
+        suspect_minted_at_g0: None,
+        l_new: None,
+        g0: 1_800_000_000,
+    };
+    let g = gate_a(&a, GL, L_OLD, &judge_tip(&t, L_OLD, &a), &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
     assert!(g.red[0].contains("pending"));
 }
 
@@ -107,13 +120,13 @@ fn gate_a_is_red_when_the_old_bridge_has_a_pending_point() {
 fn gate_a_is_red_on_a_hole_or_an_unknown_body_in_the_archive() {
     let mut a = archive();
     a.remove(&27);
-    let g = gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], sup(&a, L_OLD), None, &all_minted);
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &[], sup(&a, L_OLD), None, &all_minted);
     assert!(g.red.iter().any(|r| r.contains("block 27: not in the archive")), "{}", g.report());
     let mut a = archive();
     a.insert(27, Body::Missing { block_id: id(27), reason: "not served".into() });
-    assert!(gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], sup(&a, L_OLD), None, &all_minted).red.iter().any(|r| r.contains("block 27: its deposits are unknown")));
+    assert!(gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &[], sup(&a, L_OLD), None, &all_minted).red.iter().any(|r| r.contains("block 27: its deposits are unknown")));
     a.insert(27, Body::Acknowledged { block_id: id(27), reason: "operator".into() });
-    assert!(!gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], sup(&a, L_OLD), None, &all_minted).green(), "acknowledged = deposits unknown");
+    assert!(!gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &[], sup(&a, L_OLD), None, &all_minted).green(), "acknowledged = deposits unknown");
 }
 
 #[test]
@@ -121,7 +134,7 @@ fn gate_a_is_red_when_a_point_lists_a_deposit_block_the_archive_has_none_in() {
     let a = archive();
     let mut l = listed();
     l.insert(30);
-    let g = gate_a(&a, GL, L_OLD, true, &l, &[], &[], sup(&a, L_OLD), None, &all_minted);
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &l, &[], &[], sup(&a, L_OLD), None, &all_minted);
     assert!(g.red.iter().any(|r| r.contains("block 30: a canonical point lists it")), "{}", g.report());
 }
 
@@ -130,23 +143,23 @@ fn gate_a_is_red_when_a_point_lists_a_deposit_block_the_archive_has_none_in() {
 fn gate_a_shows_the_omitted_deposit_blocks_in_orange() {
     let a = archive();
     let l: BTreeSet<u64> = [15, 33].into();
-    let g = gate_a(&a, GL, L_OLD, true, &l, &[], &[], sup(&a, L_OLD), None, &all_minted);
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &l, &[], &[], sup(&a, L_OLD), None, &all_minted);
     assert!(g.green(), "{}", g.report());
     assert_eq!(g.orange.len(), 1);
     assert!(g.orange[0].contains("[22]"), "{:?}", g.orange);
     assert!(g.report().contains("  ORANGE: 1 deposit block(s)"));
     let not_22 = |t: &[u8; 32]| -> anyhow::Result<bool> { Ok(*t != [3; 32]) };
-    assert!(!gate_a(&a, GL, L_OLD, true, &l, &[], &[], sup(&a, L_OLD), None, &not_22).green(), "judged by isMinted all the same");
+    assert!(!gate_a(&a, GL, L_OLD, &TipCheck::default(), &l, &[], &[], sup(&a, L_OLD), None, &not_22).green(), "judged by isMinted all the same");
 }
 
 #[test]
 fn gate_a_is_red_on_the_archive_check_or_a_node_that_disagrees() {
     let a = archive();
-    let g = gate_a(&a, GL, L_OLD, true, &listed(), &["archive: block 22: x".into()], &[], sup(&a, L_OLD), None, &all_minted);
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &["archive: block 22: x".into()], &[], sup(&a, L_OLD), None, &all_minted);
     assert_eq!(g.red, vec!["archive: block 22: x".to_string()]);
     let mut ns = nodes(&a);
     ns[2].check.disagree.push("node mseed2: the deposits of block 33 differ".into());
-    assert!(!gate_a(&a, GL, L_OLD, true, &listed(), &[], &ns, sup(&a, L_OLD), None, &all_minted).green(), "even an optional node");
+    assert!(!gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &ns, sup(&a, L_OLD), None, &all_minted).green(), "even an optional node");
 }
 
 // ---------------------------------------------------------------- the archive read again
@@ -413,7 +426,7 @@ fn gate_a_is_read_again_in_its_own_thread_and_taken_only_fresh() {
 fn gate_a_checks_the_old_wjtm_supply_against_the_real_deposits_and_the_burns() {
     let a = archive();
     let total = sup(&a, L_OLD).unwrap().total_supply;
-    let with = |s: Supply| gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], Some(s), None, &all_minted);
+    let with = |s: Supply| gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &[], Some(s), None, &all_minted);
     let ok = Supply { total_supply: total - 2_000_000, burned: 2_000_000, burns: 2, first_burn_index: 1, next_burn_index: 3, recorded: None };
     assert!(with(ok).green(), "{}", with(ok).report());
     assert!(with(ok).notes.iter().any(|n| n.contains("totalSupply") && n.contains("2 burns")));
@@ -426,7 +439,7 @@ fn gate_a_checks_the_old_wjtm_supply_against_the_real_deposits_and_the_burns() {
     assert!(!with(Supply { first_burn_index: 4, ..ok }).green(), "an index below the first");
     let over = Supply { total_supply: 0, burned: total + 1, burns: 1, first_burn_index: 1, next_burn_index: 2, recorded: None };
     assert!(with(over).red.iter().any(|r| r.contains("negative")));
-    assert!(gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], None, None, &all_minted).red.iter().any(|r| r.contains("supply was not read")));
+    assert!(gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &[], None, None, &all_minted).red.iter().any(|r| r.contains("supply was not read")));
 }
 
 /// jetsamDEV (15/12): the new bridge's minter records the old wJTM's supply, and depositRoot refuses a higher one; gate
@@ -437,8 +450,8 @@ fn gate_a_checks_the_old_wjtm_supply_against_the_real_deposits_and_the_burns() {
 fn gate_a_checks_the_supply_the_new_bridges_minter_recorded_and_under_the_pause_in_force() {
     let a = archive();
     let total = sup(&a, L_OLD).unwrap().total_supply;
-    let with = |s: Supply| gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], Some(s), None, &all_minted);
-    let rec = |supply: u128, paused_until: u64, old_paused_until: u64| Some(Recorded { supply, paused_until, old_paused_until });
+    let with = |s: Supply| gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &[], Some(s), None, &all_minted);
+    let rec = |supply: u128, paused_until: u64, old_paused_until: u64| Some(Recorded { supply, paused_until, old_paused_until, root: false });
     const P1: u64 = 1_800_000_000;
     const P2: u64 = P1 + 46 * 3600;
     let ok = Supply { total_supply: total - 2_000_000, burned: 2_000_000, burns: 2, first_burn_index: 1, next_burn_index: 3, recorded: rec(total - 2_000_000, P1, P1) };
@@ -463,7 +476,7 @@ fn gate_a_settles_unknown_blocks_by_the_final_points_proven_count() {
     let mut a = archive();
     a.insert(27, Body::Acknowledged { block_id: id(27), reason: "operator assertion".into() });
     let known = a.range(..=L_OLD).filter_map(|(_, b)| read_deposits(b)).flatten().count() as u64;
-    let with = |c: Option<u64>| gate_a(&a, GL, L_OLD, true, &listed(), &[], &[], sup(&a, L_OLD), c, &all_minted);
+    let with = |c: Option<u64>| gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &[], sup(&a, L_OLD), c, &all_minted);
     assert!(with(Some(known)).green(), "{}", with(Some(known)).report());
     assert!(with(Some(known)).notes.iter().any(|n| n.contains("hold none") && n.contains("[27]")));
     assert!(with(Some(known + 1)).red.iter().any(|r| r.contains("proven depositCount")), "one deposit more proven than known");
@@ -476,6 +489,8 @@ fn gate_a_settles_unknown_blocks_by_the_final_points_proven_count() {
 /// block is answered an error.
 struct L1Logs {
     burns: Vec<(u64, u64, u64)>,
+    /// `Paused` logs: (block, until, duration).
+    pauses: Vec<(u64, u64, u64)>,
     st: Mutex<L1LogsState>,
 }
 
@@ -512,6 +527,13 @@ impl crate::base_capture::BaseRpc for L1Logs {
                             "data": format!("0x{}{a:064x}", "11".repeat(32)),
                         })
                     })
+                    .chain(self.pauses.iter().filter(|(b, ..)| (from..=to).contains(b)).map(|(b, until, duration)| {
+                        serde_json::json!({
+                            "blockNumber": format!("0x{b:x}"),
+                            "topics": [TOPIC_PAUSED],
+                            "data": format!("0x{until:064x}{duration:064x}"),
+                        })
+                    }))
                     .collect();
                 Ok(serde_json::Value::Array(logs))
             }
@@ -531,7 +553,7 @@ fn windows(l1: &L1Logs) -> Vec<(u64, u64)> {
 /// itself (the next one asks the same blocks again, nothing is counted twice).
 #[test]
 fn gate_a_reads_the_old_bridges_logs_on_from_the_last_block_read() {
-    let l1 = L1Logs { burns: vec![(1_500, 1, 10), (7_000, 2, 20), (13_000, 3, 30), (16_000, 4, 40)], st: Default::default() };
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10), (7_000, 2, 20), (13_000, 3, 30), (16_000, 4, 40)], pauses: vec![], st: Default::default() };
     let mut logs = OldBridgeLogs::default();
     logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 12_000, &|_| {}).unwrap();
     assert_eq!(windows(&l1), vec![(1_000, 5_999), (6_000, 10_999), (11_000, 12_000)]);
@@ -556,7 +578,7 @@ fn gate_a_reads_the_old_bridges_logs_on_from_the_last_block_read() {
 /// again from the old bridge's deployment block, nothing counted twice; then only the new blocks again.
 #[test]
 fn gate_a_reads_the_old_bridges_logs_again_from_the_start_when_the_last_block_read_changed() {
-    let l1 = L1Logs { burns: vec![(1_500, 1, 10), (7_000, 2, 20)], st: Default::default() };
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10), (7_000, 2, 20)], pauses: vec![], st: Default::default() };
     let mut logs = OldBridgeLogs::default();
     logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 12_000, &|_| {}).unwrap();
     windows(&l1);
@@ -628,4 +650,345 @@ fn gate_a_is_read_every_1800_s_and_the_next_read_ends_before_the_last_is_too_old
         GATE_A_EVERY_SECS + GATE_A_READ_SECS_MEASURED < GATE_A_MAX_AGE_SECS,
         "{GATE_A_EVERY_SECS} s + a read of {GATE_A_READ_SECS_MEASURED} s is not within {GATE_A_MAX_AGE_SECS} s"
     );
+}
+
+// ---------------------------------------------------------------- §17: points above the old bridge's final point
+
+const G0: u64 = 1_800_000_000;
+const D_SLOW: u64 = 86_400;
+
+fn pending_point(byte: u8, height: u64, deposit_blocks: Vec<u64>, accepted_at: u64) -> PendingPoint {
+    PendingPoint { id: [byte; 32], height, locked_height: height - 8, deposit_blocks, accepted_at: Ok(accepted_at) }
+}
+
+/// The old bridge in pause n° 1 (until G0 + 48 h) with a point P (0x50…, height 58, deposit block 45) accepted at
+/// G0 + 2 h above its final point (0x40…); the final point's guard as noted at G0 (suspectMinted 0, L_new = L_old).
+fn paused_with_p() -> OldTip {
+    OldTip {
+        tip_id: [0x50; 32],
+        final_id: [0x40; 32],
+        pending: vec![pending_point(0x50, 58, vec![45], G0 + 2 * 3600)],
+        paused: Ok(true),
+        paused_until: G0 + 48 * 3600,
+        last_switch_at: Ok(G0 - 30 * 86_400),
+        d_slow: Ok(D_SLOW),
+        suspect_minted: Ok(0),
+        suspect_minted_at_g0: Some(0),
+        l_new: Some(Ok(L_OLD)),
+        g0: G0,
+    }
+}
+
+/// The archive with a deposit at 45 (above L_old: P's).
+fn archive_with_45() -> BTreeMap<u64, Body> {
+    let mut a = archive();
+    a.insert(45, Body::Read { block_id: id(45), deposits: vec![dep(45, 7)] });
+    a
+}
+
+/// §17 (Q1, the lead's answer 19/12): the points above the final one are its descendants, canonical or not; a branch
+/// from below the final point is not above it.
+#[test]
+fn the_points_above_the_final_one_are_its_descendants_canonical_or_not() {
+    let mut p = HashMap::new();
+    let mut add = |id: u8, parent: u8, l: u64| p.insert([id; 32], Accepted { parent: [parent; 32], cp: cp(l), deposit_blocks: vec![] });
+    add(1, 0, 10); // genesis
+    add(2, 1, 20); // final
+    add(3, 2, 30); // canonical, above the final point
+    add(4, 3, 40); // the tip
+    add(5, 2, 31); // another branch above the final point (not canonical)
+    add(6, 1, 21); // a branch from below the final point: not above it
+    assert_eq!(above_final(&p, [2; 32]), vec![[3; 32], [5; 32], [4; 32]], "by height");
+    assert!(above_final(&p, [4; 32]).is_empty(), "the tip final: nothing above it");
+}
+
+/// §17 red 1: the old bridge paused, a point P above its final point whose earliest finalization (max(acceptedAt,
+/// lastSwitchAt, pausedUntil) + D_SLOW) comes after the root's deadline (gate ROOT's): gate A stays GREEN, with an
+/// ALERT that names P (id, height, lockedHeight, acceptedAt, earliest) and the deposits it carries; the report line
+/// "old bridge tipId / finalId" names both (Q3).
+#[test]
+fn gate_a_stays_green_with_an_alert_naming_a_point_above_the_final_one_that_cannot_be_final_before_the_root() {
+    let a = archive_with_45();
+    let c = judge_tip(&paused_with_p(), L_OLD, &a);
+    assert!(c.red.is_empty(), "{c:?}");
+    assert_eq!(c.alerts.len(), 1, "{c:?}");
+    // earliest = max(G0 + 2 h, G0 − 30 d, G0 + 48 h) + 24 h = G0 + 72 h; deadline = min(G0 + 48 h − 1 h, G0 + 94 h)
+    let alert = &c.alerts[0];
+    for want in [
+        "ALERT".to_string(),
+        hex::encode([0x50; 32]),
+        "height 58".into(),
+        "lockedHeight 50".into(),
+        format!("acceptedAt {}", G0 + 2 * 3600),
+        format!("earliest {}", G0 + 72 * 3600),
+        format!("deadline {}", G0 + 47 * 3600),
+        "deposit blocks [45]".into(),
+        hex::encode([7; 32]),
+        "7000000 µJTM".into(),
+    ] {
+        assert!(alert.contains(&want), "{want} not in: {alert}");
+    }
+    assert!(c.notes.iter().any(|n| n.contains("old bridge tipId") && n.contains(&hex::encode([0x50; 32])) && n.contains(&hex::encode([0x40; 32]))), "{c:?}");
+    let g = gate_a(&a, GL, L_OLD, &c, &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
+    assert!(g.green(), "{}", g.report());
+    assert!(g.report().contains("  ORANGE: ALERT: old bridge point"), "{}", g.report());
+    assert!(g.report().contains("  note: old bridge tipId"), "{}", g.report());
+    // a deposit block the archive does not hold is said so
+    let mut t = paused_with_p();
+    t.pending[0].deposit_blocks = vec![45, 70];
+    let c = judge_tip(&t, L_OLD, &a);
+    assert!(c.red.is_empty() && c.alerts[0].contains("70: not in the archive"), "{c:?}");
+}
+
+/// §17 red 2a (the existing check, locked): pausedUntil read ≠ the minter's recordedPausedUntil (a pause rewritten, or an
+/// unpause) is RED, even with every point above the final one tolerated.
+#[test]
+fn gate_a_with_a_tolerated_point_is_still_red_when_the_pause_is_not_the_recorded_one() {
+    let a = archive_with_45();
+    let c = judge_tip(&paused_with_p(), L_OLD, &a);
+    assert!(c.red.is_empty(), "{c:?}");
+    let total = sup(&a, L_OLD).unwrap().total_supply;
+    let pu = G0 + 48 * 3600;
+    let s = |paused_until: u64| Supply {
+        total_supply: total,
+        burned: 0,
+        burns: 0,
+        first_burn_index: 1,
+        next_burn_index: 1,
+        recorded: Some(Recorded { supply: total, paused_until, old_paused_until: pu, root: false }),
+    };
+    let g = gate_a(&a, GL, L_OLD, &c, &listed(), &[], &nodes(&a), Some(s(pu - 46 * 3600)), None, &all_minted);
+    assert!(g.red.iter().any(|r| r.contains("recordGenesisSupply again")), "{}", g.report());
+    assert!(gate_a(&a, GL, L_OLD, &c, &listed(), &[], &nodes(&a), Some(s(pu)), None, &all_minted).green());
+}
+
+/// §17 red 2, NOT REACHABLE ON CHAIN (Ajout 3, 2b): during a real pause earliest(P) ≥ pausedUntil + D_SLOW, and the
+/// deadline is at most pausedUntil − 1 h, so earliest > deadline always holds. This test gives the pure function
+/// INCONSISTENT inputs (paused() true with a pausedUntil before G0, a D_SLOW of 1 s) to lock the explicit computation:
+/// a point whose earliest finalization is not after the deadline is RED.
+#[test]
+fn unreachable_on_chain_inconsistent_inputs_a_point_finalizable_by_the_deadline_is_red() {
+    let t = OldTip { paused_until: G0 - 3600, d_slow: Ok(1), pending: vec![pending_point(0x50, 58, vec![45], G0 + 3600)], ..paused_with_p() };
+    // deadline: G0 + 94 h (a pause ending before G0 gives no bound); earliest = G0 + 1 h + 1 s
+    let c = judge_tip(&t, L_OLD, &archive_with_45());
+    assert!(c.alerts.is_empty(), "{c:?}");
+    assert!(c.red.iter().any(|r| r.contains("not after the root's deadline")), "{c:?}");
+    assert!(c.red.iter().any(|r| r.contains(&hex::encode([0x50; 32]))), "the point named: {c:?}");
+}
+
+/// §17 red 3: an unpause (pausedUntil set to now: paused() false) makes P finalizable: RED.
+#[test]
+fn gate_a_is_red_when_an_unpause_makes_a_point_above_the_final_one_finalizable() {
+    let now = G0 + 10 * 3600;
+    let t = OldTip { paused: Ok(false), paused_until: now, ..paused_with_p() };
+    let c = judge_tip(&t, L_OLD, &archive_with_45());
+    assert!(c.alerts.is_empty(), "{c:?}");
+    assert!(c.red.iter().any(|r| r.contains("not paused")), "{c:?}");
+    let a = archive_with_45();
+    assert!(!gate_a(&a, GL, L_OLD, &c, &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted).green());
+}
+
+/// §17 red 4: no pause (before G0) and the tip is not the final point: RED, today's rule unchanged.
+#[test]
+fn gate_a_is_red_before_g0_when_the_tip_is_not_final() {
+    let t = OldTip { paused: Ok(false), paused_until: 0, suspect_minted_at_g0: None, l_new: None, ..paused_with_p() };
+    let c = judge_tip(&t, L_OLD, &archive_with_45());
+    assert!(c.alerts.is_empty(), "{c:?}");
+    assert!(c.red[0].contains("pending"), "{c:?}");
+    assert!(c.red.iter().any(|r| r.contains("not paused")), "{c:?}");
+    // the guard read and checked: the missing pause alone is RED
+    let guarded = OldTip { paused: Ok(false), paused_until: 0, ..paused_with_p() };
+    let c = judge_tip(&guarded, L_OLD, &archive_with_45());
+    assert!(c.alerts.is_empty() && c.red[0].contains("pending") && c.red.iter().any(|r| r.contains("not paused")), "{c:?}");
+    // the tip final, before G0 (nothing noted, no new bridge): no reason at all
+    let t = OldTip { tip_id: [0x40; 32], pending: vec![], ..t };
+    assert!(judge_tip(&t, L_OLD, &archive_with_45()).red.is_empty());
+}
+
+/// §17 red 5: the final point moved back (MN-3b: suspectMinted rose, or L_old is not the new bridge's L_new =
+/// anchorBase() − 1): RED, with a point above it or not; and a point above it is tolerated only with the guard read.
+#[test]
+fn gate_a_is_red_when_the_old_bridges_final_point_moved_back() {
+    let a = archive_with_45();
+    let red = |t: OldTip, why: &str| {
+        let c = judge_tip(&t, L_OLD, &a);
+        assert!(c.alerts.is_empty() && c.red.iter().any(|r| r.contains(why)), "{why}: {c:?}");
+    };
+    red(OldTip { suspect_minted: Ok(5_000_000), ..paused_with_p() }, "suspectMinted");
+    red(OldTip { l_new: Some(Ok(L_OLD + 1)), ..paused_with_p() }, "L_new");
+    // the tip final (a rollback then a new final): RED all the same
+    let at_final = OldTip { tip_id: [0x40; 32], pending: vec![], ..paused_with_p() };
+    red(OldTip { suspect_minted: Ok(5_000_000), ..at_final.clone() }, "suspectMinted");
+    red(OldTip { l_new: Some(Ok(L_OLD - 1)), ..at_final.clone() }, "L_new");
+    assert!(judge_tip(&at_final, L_OLD, &a).red.is_empty());
+    // the guard not readable: suspectMinted not noted at G0, or no new bridge genesis: a point is not tolerated
+    red(OldTip { suspect_minted_at_g0: None, ..paused_with_p() }, "old_suspect_minted");
+    red(OldTip { l_new: None, ..paused_with_p() }, "L_new not read");
+}
+
+/// §17 red 6: a read that fails (nodeOf, lastSwitchAt, D_SLOW, paused, suspectMinted, the new bridge's anchorBase): RED.
+#[test]
+fn gate_a_is_red_when_a_read_of_the_tolerance_fails() {
+    let a = archive_with_45();
+    let red = |t: OldTip, why: &str| {
+        let c = judge_tip(&t, L_OLD, &a);
+        assert!(c.alerts.is_empty() && c.red.iter().any(|r| r.contains(why)), "{why}: {c:?}");
+    };
+    let mut no_node = paused_with_p();
+    no_node.pending[0].accepted_at = Err("timeout".into());
+    red(no_node, "nodeOf");
+    let mut unknown = paused_with_p();
+    unknown.pending[0].accepted_at = Ok(0);
+    red(unknown, "nodeOf");
+    red(OldTip { last_switch_at: Err("timeout".into()), ..paused_with_p() }, "lastSwitchAt");
+    red(OldTip { d_slow: Err("timeout".into()), ..paused_with_p() }, "D_SLOW");
+    red(OldTip { paused: Err("timeout".into()), ..paused_with_p() }, "paused()");
+    red(OldTip { suspect_minted: Err("timeout".into()), ..paused_with_p() }, "suspectMinted");
+    red(OldTip { l_new: Some(Err("timeout".into())), ..paused_with_p() }, "anchorBase");
+    // the tip final: the guard's reads still count
+    let at_final = OldTip { tip_id: [0x40; 32], pending: vec![], ..paused_with_p() };
+    red(OldTip { l_new: Some(Err("timeout".into())), ..at_final.clone() }, "anchorBase");
+    red(OldTip { suspect_minted: Err("timeout".into()), ..at_final }, "suspectMinted");
+    // the tip not among the points read above the final one (accepted after the logs read): RED
+    red(OldTip { tip_id: [0x51; 32], ..paused_with_p() }, "not among the points");
+}
+
+/// §17: gates.toml notes suspectMinted at G0 (`old_suspect_minted`, optional before G0).
+#[test]
+fn gates_toml_takes_the_suspect_minted_noted_at_g0() {
+    let base = "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x02\"\nl1_rpc = \"http://127.0.0.1:1\"\nl1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nnodes = []\n";
+    assert_eq!(toml::from_str::<GatesConfig>(base).unwrap().old_suspect_minted, None);
+    assert_eq!(toml::from_str::<GatesConfig>(&format!("old_suspect_minted = 0\n{base}")).unwrap().old_suspect_minted, Some(0));
+}
+
+// ---------------------------------------------------------------- §17 "Même lot": the ids read by the second node
+
+fn header_at(h: u64) -> crate::chain::HeaderInfo {
+    crate::chain::HeaderInfo { height: h, id: id(h), prev: [0; 32], tx_root: [0; 32], timestamp: 1_000 + 180 * h, target: [0; 32], work: [0; 32], alloc_counter: 0, raw: vec![] }
+}
+
+/// §17 "Même lot": the first required node stops in the middle of the headers: nothing of its read is kept, the node
+/// is unreachable, and the next one reads every id, the stamps and H(G0 − 24 h): gate A GREEN (it was RED: the ids
+/// the first node read were kept and the second read none).
+#[test]
+fn a_node_that_stops_in_the_middle_of_the_headers_keeps_nothing_and_the_next_one_reads_them_all() {
+    let a = archive();
+    let cut_time = 1_000 + 180 * CUT;
+    let healthy = |hs: &[u64]| -> anyhow::Result<Vec<Option<crate::chain::HeaderInfo>>> { Ok(hs.iter().map(|&h| Some(header_at(h))).collect()) };
+    // the node answers the ids up to 25, then no more
+    let stops = |hs: &[u64]| -> anyhow::Result<Vec<Option<crate::chain::HeaderInfo>>> { Ok(hs.iter().map(|&h| (h <= 25).then(|| header_at(h))).collect()) };
+    let mut kept = HeadersRead::default();
+    assert!(read_headers_once(&stops, GL, L_OLD, 60, cut_time, &mut kept).is_err(), "the first node is unreachable");
+    read_headers_once(&healthy, GL, L_OLD, 60, cut_time, &mut kept).unwrap();
+    assert_eq!(kept.ids, (GL + 1..=L_OLD).map(|h| (h, id(h))).collect::<BTreeMap<_, _>>(), "the second node read every id");
+    assert_eq!((kept.stamps.len(), kept.h_cut), (61, Some(CUT)));
+    let body = |h: u64, _: &[u8; 32]| -> anyhow::Result<Option<Vec<u8>>> { Ok(Some(vec![h as u8])) };
+    let decode = |raw: &[u8], _: &[u8; 32]| -> anyhow::Result<Vec<FoundDeposit>> { Ok(read_deposits(&archive()[&(raw[0] as u64)]).unwrap().to_vec()) };
+    let red = archive_reverified(&a, GL, L_OLD, &kept.ids, &body, &decode);
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &red, &nodes(&a), sup(&a, L_OLD), None, &all_minted);
+    assert!(g.green(), "{}", g.report());
+    // the node reads every id, then fails on the headers back from its tip: none of its ids kept either
+    let back_fails = |hs: &[u64]| -> anyhow::Result<Vec<Option<crate::chain::HeaderInfo>>> {
+        anyhow::ensure!(hs.first() == Some(&(GL + 1)), "connection reset");
+        healthy(hs)
+    };
+    let mut kept = HeadersRead::default();
+    assert!(read_headers_once(&back_fails, GL, L_OLD, 60, cut_time, &mut kept).is_err());
+    assert_eq!(kept, HeadersRead::default(), "nothing kept");
+    read_headers_once(&healthy, GL, L_OLD, 60, cut_time, &mut kept).unwrap();
+    assert_eq!((kept.ids.len(), kept.stamps.len(), kept.h_cut), ((L_OLD - GL) as usize, 61, Some(CUT)));
+    // read once: a node asked after a complete read reads nothing
+    let never = |_: &[u64]| -> anyhow::Result<Vec<Option<crate::chain::HeaderInfo>>> { anyhow::bail!("not asked") };
+    read_headers_once(&never, GL, L_OLD, 60, cut_time, &mut kept).unwrap();
+}
+
+// ---------------------------------------------------------------- §17 point 2: a pause after the root
+
+/// §17 point 2: once the root is deposited, the minter's recordedPausedUntil ≠ the old bridge's pausedUntil (a pause
+/// posed after the root) is an expected ALERT, not RED (depositRoot is not called again).
+#[test]
+fn a_pause_after_the_root_is_an_expected_alert_not_red() {
+    let a = archive();
+    let total = sup(&a, L_OLD).unwrap().total_supply;
+    let s = |root: bool| Supply {
+        total_supply: total,
+        burned: 0,
+        burns: 0,
+        first_burn_index: 1,
+        next_burn_index: 1,
+        recorded: Some(Recorded { supply: total, paused_until: G0 + 94 * 3600, old_paused_until: G0 + 30 * 86_400 + 48 * 3600, root }),
+    };
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &nodes(&a), Some(s(true)), None, &all_minted);
+    assert!(g.green(), "{}", g.report());
+    assert!(g.orange.iter().any(|o| o.contains("pause after the root: expected")), "{}", g.report());
+}
+
+/// §17 point 2: no root deposited, the same gap stays RED (depositRoot would revert PauseChanged).
+#[test]
+fn a_pause_rewritten_before_the_root_stays_red() {
+    let a = archive();
+    let total = sup(&a, L_OLD).unwrap().total_supply;
+    let s = Supply {
+        total_supply: total,
+        burned: 0,
+        burns: 0,
+        first_burn_index: 1,
+        next_burn_index: 1,
+        recorded: Some(Recorded { supply: total, paused_until: G0 + 48 * 3600, old_paused_until: G0 + 94 * 3600, root: false }),
+    };
+    let g = gate_a(&a, GL, L_OLD, &TipCheck::default(), &listed(), &[], &nodes(&a), Some(s), None, &all_minted);
+    assert!(g.red.iter().any(|r| r.contains("recordGenesisSupply again")), "{}", g.report());
+    assert!(!g.orange.iter().any(|o| o.contains("pause after the root")), "{}", g.report());
+}
+
+// ---------------------------------------------------------------- §17 point 3: tip < R near the end of the pause
+
+const R: u64 = 75_000;
+
+/// §17 point 3: from the old bridge's pausedUntil − 12 h on, with the Jetsam tip below R: ALERT "tip < R: pause n° 2
+/// before <UTC>" while pause n° 2 is not posed; once the freeze budget is spent, ALERT "freeze cannot be extended
+/// (GEL_BUDGET)". The tip at or above R: no alert.
+#[test]
+fn g_gates_alerts_when_the_tip_is_below_r_twelve_hours_before_the_pause_ends() {
+    let p1 = G0 + 48 * 3600; // pause n° 1 only
+    let one = [(G0, 48 * 3600)];
+    let at = p1 - 12 * 3600;
+    let al = pause_alerts(at, G0, p1, &Ok(D_SLOW), Some(R - 1), R, &one);
+    assert_eq!(al.len(), 1, "{al:?}");
+    assert!(al[0].starts_with("ALERT: tip < R: pause n° 2 before 2027-01-17 08:00:00 UTC"), "{al:?}");
+    assert!(pause_alerts(at, G0, p1, &Ok(D_SLOW), Some(R), R, &one).is_empty(), "the tip at R");
+    assert!(pause_alerts(at - 1, G0, p1, &Ok(D_SLOW), Some(R - 1), R, &one).is_empty(), "before pausedUntil − 12 h");
+    assert!(!pause_alerts(at, G0, p1, &Ok(D_SLOW), None, R, &one).is_empty(), "the tip not read: not known to be at R");
+    // pause n° 2 posed near G0 + 46 h: the budget (96 h in 30 days) is spent
+    let p2 = G0 + 94 * 3600;
+    let two = [(G0, 48 * 3600), (G0 + 46 * 3600, 48 * 3600)];
+    let al = pause_alerts(p2 - 12 * 3600, G0, p2, &Ok(D_SLOW), Some(R - 1), R, &two);
+    assert_eq!(al.len(), 1, "{al:?}");
+    assert!(al[0].starts_with("ALERT: tip < R at pausedUntil − 12 h: freeze cannot be extended (GEL_BUDGET), old fast lane cut at pausedUntil + D_SLOW"), "{al:?}");
+    assert!(al[0].contains("2027-01-20 06:00:00 UTC"), "pausedUntil + D_SLOW = G0 + 118 h: {al:?}");
+    assert!(pause_alerts(p2 - 12 * 3600, G0, p2, &Ok(D_SLOW), Some(R), R, &two).is_empty(), "the tip at R");
+    // before G0 (a pause over before G0, or none): no pause of the snapshot's, nothing said
+    assert!(pause_alerts(G0 - 3600, G0, 0, &Ok(D_SLOW), Some(R - 1), R, &[]).is_empty());
+}
+
+/// The freeze budget as the old bridge counts it (d56ca97:792-803): the declared durations of the pauses started in
+/// the last 30 days, at most 96 h and 4 pauses.
+#[test]
+fn the_freeze_budget_counts_the_pauses_started_in_the_last_30_days() {
+    let now = G0 + 50 * 3600;
+    assert!(!gel_budget_spent(&[(G0, 48 * 3600)], now));
+    assert!(gel_budget_spent(&[(G0, 48 * 3600), (G0 + 46 * 3600, 48 * 3600)], now));
+    assert!(!gel_budget_spent(&[(now - 30 * 86_400, 48 * 3600), (G0, 48 * 3600)], now), "a pause started 30 days ago is out of the window");
+    assert!(gel_budget_spent(&[(G0, 3600), (G0 + 1, 3600), (G0 + 2, 3600), (G0 + 3, 3600)], now), "4 pauses in the window");
+}
+
+/// §17 point 3: the old bridge's `Paused(until, duration)` logs are read with the others (their block and declared
+/// duration).
+#[test]
+fn the_old_bridges_pauses_are_read_with_its_logs() {
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10)], pauses: vec![(7_000, 1_800_172_800, 48 * 3600)], st: Default::default() };
+    let mut logs = OldBridgeLogs::default();
+    logs.read_on(&l1, OLD_BRIDGE, 1_000, 5_000, 12_000, &|_| {}).unwrap();
+    assert_eq!(logs.pauses, vec![(7_000, 48 * 3600)]);
+    assert_eq!(logs.burns, 1);
 }
