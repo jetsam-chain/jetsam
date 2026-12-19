@@ -6,7 +6,11 @@
 //! * `build`: the old wJTM's holders at Base block B, read from two Base endpoints at least with the co-signer's own
 //!   code ([`crate::snapshot`]: the same scan, the same endpoint selection, the same signing rule, the same tree of
 //!   §16), into ONE file: the request the co-signers are asked, its digest, every leaf with its proof; a holder that is
-//!   a contract at B is flagged (F-10.4), never dropped.
+//!   a contract at B is flagged (F-10.4), never dropped. With `--scan-state <dir>` (the lead, 19/12) each endpoint's
+//!   scan is kept there between runs ([`crate::snapshot::StateFile`]: bound to the chain, the contracts, the first
+//!   block and the endpoint's URL, sha256-sealed, finalized blocks only): the bulk of the logs is read days before the
+//!   pause, and the run after B reads again only the [`crate::snapshot::OVERLAP`] before the state's end (the same
+//!   logs, else the state is discarded and every block read again) and the tail; the checks at B are unchanged.
 //! * `collect`: the co-signers asked for that request until the new bridge's `QUORUM()` (3) of signatures of distinct
 //!   expected signers are held, each co-signer one of the bridge's `signers()` at B (read first on two Base endpoints
 //!   that agree; not: stopped before anyone is asked) (NOT_READY: asked again, with a bounded backoff, until the
@@ -25,7 +29,7 @@ use serde_json::json;
 
 use crate::base_capture::BaseRpc;
 use crate::cosign::{Refusal, Response, SnapshotRootRequest};
-use crate::snapshot::{EndpointAtB, LogScan, RootSnapshot, DEADLINE_MAX_SECS};
+use crate::snapshot::{EndpointAtB, LogScan, RootSnapshot, ScanBinding, StateFile, DEADLINE_MAX_SECS};
 
 #[cfg(test)]
 #[path = "snapshot_tool_tests.rs"]
@@ -109,6 +113,9 @@ pub struct Wanted {
     pub code_batch: usize,
     /// The blocks of the first `eth_getLogs` of the scan (`--log-window`, [`BUILD_WINDOW`] by default).
     pub log_window: u64,
+    /// `--scan-state <dir>`: each endpoint's scan kept there between runs ([`crate::snapshot::StateFile`]); None: read
+    /// from the first block at each run.
+    pub scan_state: Option<std::path::PathBuf>,
 }
 
 /// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
@@ -213,13 +220,23 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
         Err(e) => return Ok(Err(format!("{e:#}"))),
     };
     anyhow::ensure!(b <= fin, "baseBlock {b} is above the finalized block {fin} of Base endpoint {name}: wait until B is final on every endpoint");
-    // the co-signer's scan, read up to the finalized block (a record after B is seen, as the co-signer sees it)
-    let scan = std::sync::Mutex::new(LogScan::new(watched, w.from_block, w.log_window));
+    // the co-signer's scan, read up to the finalized block (a record after B is seen, as the co-signer sees it); the
+    // lead (19/12): with --scan-state, resumed from the endpoint's state (its overlap read again first) and written
+    // every WINDOWS_PER_PASS windows and at the end
+    let binding = ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() };
+    let mut kept = w.scan_state.as_deref().map(|dir| StateFile::new(dir, binding));
+    let mut first = match kept.as_mut() {
+        Some(k) => k.start(w.log_window, Some(fin), &mut |l| say(&format!("Base endpoint {name}: {l}"))),
+        None => LogScan::new(watched, w.from_block, w.log_window),
+    };
+    first.finalized = Some(fin);
+    let scan = std::sync::Mutex::new(first);
     let mut failed = 0;
     while scan.lock().unwrap_or_else(|p| p.into_inner()).next <= fin {
         let window = scan.lock().unwrap_or_else(|p| p.into_inner()).window;
-        match crate::snapshot::advance(&scan, rpc, fin, usize::MAX) {
-            Ok(_) => failed = 0,
+        match crate::snapshot::advance(&scan, rpc, fin, crate::snapshot::WINDOWS_PER_PASS) {
+            // a batch of windows read: kept (the failures still counted over the whole scan, as when one call read it)
+            Ok(_) => keep_state(kept.as_mut(), &scan, name, say),
             // the lead (19/12): a window the endpoint says is too large is halved (advance) and asked again at once, not
             // counted, down to the smallest window; refused there, it counts as any failure
             Err(e) if range_too_large(&e) && window > crate::snapshot::LOGS_WINDOW_FLOOR => {
@@ -235,6 +252,7 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
             }
         }
     }
+    keep_state(kept.as_mut(), &scan, name, say);
     let scan = scan.into_inner().unwrap_or_else(|p| p.into_inner());
     let scan_b = match scan.at(b) {
         Ok(s) => s,
@@ -247,9 +265,23 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
     Ok(Ok(Reading { rpc, scan, at: EndpointAtB { name: name.to_string(), finalized: fin, scan: scan_b, at } }))
 }
 
-/// `build` (see the module): the file, or why not. `endpoints`: each Base endpoint's name and its RPC.
+/// build's `--scan-state` of one endpoint written ([`StateFile::keep`]); not written: said, the scan goes on.
+fn keep_state(kept: Option<&mut StateFile>, scan: &std::sync::Mutex<LogScan>, name: &str, say: &mut dyn FnMut(&str)) {
+    if let Some(k) = kept {
+        if let Err(e) = k.keep(scan, &mut |l| say(&format!("Base endpoint {name}: {l}"))) {
+            say(&format!("Base endpoint {name}: its scan state not written: {e:#}"));
+        }
+    }
+}
+
+/// `build` (see the module): the file, or why not. `endpoints`: each Base endpoint's name and its RPC (the name is
+/// the identity its `--scan-state` is bound to: the URL as given).
 pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnMut(&str)) -> anyhow::Result<SnapshotFile> {
     let b = w.block;
+    // F-7's rule for a state directory: created 0700, an existing one this user's and private
+    if let Some(dir) = &w.scan_state {
+        crate::private_state_dir(dir, true).map_err(|e| anyhow::anyhow!("--scan-state: {e:#}"))?;
+    }
     let mut readings = Vec::with_capacity(endpoints.len());
     for (name, rpc) in endpoints {
         let r = read_endpoint(name, *rpc, w, say)?;
@@ -694,7 +726,10 @@ pub struct ToolConfig {
 pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
      --minter <0x…> --bridge <0x…> --from-block <n> --block <B> --out <file> [--chain-id <id>, this build's Base] \
      [--deadline <unix time>] [--code-batch <n>, 25: eth_getCode calls a JSON-RPC batch, at most 100] \
-     [--log-window <n>, 10000: blocks of the first eth_getLogs, 100 to 10000]\n\
+     [--log-window <n>, 10000: blocks of the first eth_getLogs, 100 to 10000] \
+     [--scan-state <dir>, each endpoint's scan of the old wJTM's logs kept there (0700, a file 0600 an endpoint, finalized \
+     blocks only): a later run reads again the 1000 blocks before it and the blocks after; the bulk can be read days \
+     before the pause by a run with a --block already final (that run's file may be refused: its scan is kept all the same)]\n\
      jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…, each on another host]\n\
      jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…, each on another host] [--send [--mainnet] \
      --config <jg-snapshot.toml> --state-dir <dir>]\n\
@@ -880,6 +915,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 deadline: a.value("--deadline").map(|d| d.parse()).transpose().map_err(|_| anyhow::anyhow!("--deadline: not a number"))?,
                 code_batch: code_batch(&a)?,
                 log_window: log_window(&a)?,
+                scan_state: a.value("--scan-state").map(std::path::PathBuf::from),
             };
             let urls = a.values("--base");
             // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at

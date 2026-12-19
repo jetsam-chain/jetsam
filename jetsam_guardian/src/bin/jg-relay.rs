@@ -1782,7 +1782,20 @@ fn run() -> anyhow::Result<()> {
                         rpcs.len()
                     ));
                     let pause = Duration::from_secs(cfg.poll_secs.max(1));
-                    Some(snapshot::Scanner::spawn(rpcs, snapshot::ScanConfig { chain_id, minter, bridge, from, window, pause })?)
+                    // the lead (19/12): each endpoint's scan kept in [cosign] scan_state_dir (F-7: created 0700, private on
+                    // the public networks), resumed at the start
+                    let keep = match &x.scan_state_dir {
+                        None => {
+                            log(&format!("COSIGN snapshot: [cosign] scan_state_dir is not configured: the scan is read again from block {from} at each start"));
+                            None
+                        }
+                        Some(dir) => {
+                            jetsam_guardian::private_state_dir(dir, profile.strict()).map_err(|e| anyhow::anyhow!("[cosign] scan_state_dir: {e:#}: jg-relay does not start"))?;
+                            log(&format!("COSIGN snapshot: each endpoint's scan kept in {} (resumed at the start, its last blocks read again)", dir.display()));
+                            Some(snapshot::ScanKeep { dir: dir.clone(), urls: x.base_rpcs.clone(), log })
+                        }
+                    };
+                    Some(snapshot::Scanner::spawn_kept(rpcs, snapshot::ScanConfig { chain_id, minter, bridge, from, window, pause }, keep)?)
                 }
                 (None, _) => None,
                 (Some(_), None) => {

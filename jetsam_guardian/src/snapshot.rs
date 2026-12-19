@@ -11,10 +11,17 @@
 //!   new bridge's `BridgeGenesis`, one `eth_getLogs` a window, never an `eth_call` per address ([`LogScan`],
 //!   [`advance`]); one thread per Base endpoint, apart from the one that answers the requests ([`Scanner`]); a few
 //!   `eth_call` at B ([`read_at_b`]).
+//! * The scan kept between runs (the lead, 19/12; `jg-snapshot build --scan-state`, `[cosign] scan_state_dir`): one
+//!   file an endpoint ([`StateFile`], [`ScanStateFile`]), bound to the chain, the contracts watched, the first block
+//!   and the endpoint's URL as given, sealed by the sha256 of its content, finalized blocks only (`next − 1` at or
+//!   below the endpoint's finalized block the reads were bounded by), written whole (0600, a temporary renamed); a
+//!   resumed scan reads the [`OVERLAP`] before the state's `next` again and must find the same logs, else the state is
+//!   discarded and the scan starts again from the first block; a state refused for any reason is said and removed.
 //! * The signing rule over two independent endpoints ([`verdict`]); F-03 for the old bridge's fast lane too, over two
 //!   independent endpoints as well ([`no_mint_since_genesis_on`]).
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -249,6 +256,26 @@ pub struct LogScan {
     pub genesis: Vec<u64>,
     /// The minter's `snapshotBurnIndex` was found not 0 (the root is deposited): the scan stopped for good.
     pub stopped: bool,
+    /// The endpoint's finalized block its reads were bounded by, the highest read (None: none read yet): the scan
+    /// never reads above it, and its state is written at or below it ([`StateFile::keep`]).
+    pub finalized: Option<u64>,
+    /// A scan resumed from its state: the state's logs in the [`OVERLAP`] before its `next`, read again before the
+    /// scan is used ([`LogScan::balances_at`] is NOT_READY until then).
+    pub overlap: Option<Overlap>,
+    /// Why the state this scan was resumed from was discarded by its overlap (the scan then started again from
+    /// `from`), until [`StateFile::keep`] says it.
+    pub discarded: Option<String>,
+}
+
+/// The logs a resumed scan's state held in blocks `from..until` (`until`: the state's `next`): read again, they must
+/// be the same, or the state is discarded and the scan starts again from its first block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlap {
+    pub from: u64,
+    pub until: u64,
+    pub transfers: Vec<Transfer>,
+    pub records: Vec<Record>,
+    pub genesis: Vec<u64>,
 }
 
 fn word_at(data: &[u8], i: usize) -> anyhow::Result<[u8; 32]> {
@@ -362,6 +389,9 @@ impl LogScan {
             records: Vec::new(),
             genesis: Vec::new(),
             stopped: false,
+            finalized: None,
+            overlap: None,
+            discarded: None,
         }
     }
 
@@ -370,7 +400,9 @@ impl LogScan {
         (self.next > self.from).then(|| self.next - 1)
     }
 
-    /// Keeps what the window `from..=to` read (in chain order); a window that is not the next one is not kept.
+    /// Keeps what the window `from..=to` read (in chain order); a window that is not the next one is not kept. A scan
+    /// resumed from its state checks its overlap once read again through it: the same logs, the scan goes on; others,
+    /// the state is discarded and the scan starts again from `from` (said by [`StateFile::keep`]).
     pub fn apply(&mut self, from: u64, to: u64, events: Vec<Event>) {
         if from != self.next || to < from {
             return;
@@ -383,12 +415,36 @@ impl LogScan {
             }
         }
         self.next = to + 1;
+        if let Some(o) = self.overlap.take_if(|o| self.next >= o.until) {
+            let r = o.from..o.until;
+            let same = self.transfers.iter().filter(|t| r.contains(&t.block)).eq(o.transfers.iter())
+                && self.records.iter().filter(|x| r.contains(&x.block)).eq(o.records.iter())
+                && self.genesis.iter().filter(|g| r.contains(*g)).eq(o.genesis.iter());
+            if !same {
+                let why = format!(
+                    "blocks {}..={} read again do not give the state's logs (Transfer, GenesisSupplyRecorded, BridgeGenesis): the state \
+                     discarded, the scan starts again from block {}",
+                    o.from,
+                    o.until - 1,
+                    self.from
+                );
+                *self = LogScan { finalized: self.finalized, discarded: Some(why), ..LogScan::new(self.watched, self.from, self.window) };
+            }
+        }
     }
 
     /// F-04: the balances at the end of block `b`, from the `Transfer` logs alone (§16.1): the map [`LogScan::at`] builds
-    /// its leaves from (jg-snapshot builds the file's leaves and proofs from it). The scan must have read through `b`
-    /// (else NOT_READY).
+    /// its leaves from (jg-snapshot builds the file's leaves and proofs from it). The scan must have read through `b`,
+    /// and a scan resumed from its state must have read its overlap again (else NOT_READY).
     pub fn balances_at(&self, b: u64) -> Result<BTreeMap<[u8; 20], u128>, Refusal> {
+        if let Some(o) = &self.overlap {
+            return Err(Refusal::NotReady(format!(
+                "the scan of the old wJTM's logs, resumed from its state, reads blocks {}..={} again first (read up to block {})",
+                o.from,
+                o.until - 1,
+                self.read_to().map_or("(none)".to_string(), |x| x.to_string())
+            )));
+        }
         if self.next <= b {
             return Err(Refusal::NotReady(format!(
                 "the scan of the old wJTM's logs read up to block {}, not yet baseBlock {b}",
@@ -513,8 +569,304 @@ pub fn cosigner_pass(scan: &Mutex<LogScan>, rpc: &dyn BaseRpc, max_windows: usiz
         return Ok(Pass::Stopped);
     }
     let fin = finalized(rpc)?;
+    {
+        // the finalized block its reads are bounded by, recorded (a state is written at or below it)
+        let mut s = lock(scan);
+        s.finalized = s.finalized.max(Some(fin));
+    }
     advance(scan, rpc, fin, max_windows)?;
     Ok(if lock(scan).next > fin { Pass::Caught } else { Pass::Behind })
+}
+
+// ---------------------------------------------------------------- the scan kept between runs
+
+/// A scan resumed from its state reads this many blocks before the state's `next` again (clamped at its first block):
+/// the same logs, or the state is discarded and the scan starts again from its first block ([`StateFile::start`]).
+pub const OVERLAP: u64 = 1_000;
+/// The version of a scan state file ([`ScanState`]); another one is refused.
+pub const SCAN_STATE_VERSION: u32 = 1;
+
+/// What a scan state is bound to: Base's chain, the contracts watched, the scan's first block, the endpoint (its URL
+/// as given: `--base`, `[cosign] base_rpcs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanBinding {
+    pub chain_id: u64,
+    pub watched: Watched,
+    pub from: u64,
+    pub endpoint: String,
+}
+
+/// One `Transfer` of a state file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedTransfer {
+    pub block: u64,
+    pub index: u64,
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub from: [u8; 20],
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub to: [u8; 20],
+    /// µJTM, decimal.
+    pub value: String,
+}
+
+/// One `GenesisSupplyRecorded` of a state file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedRecord {
+    pub block: u64,
+    /// µJTM, decimal.
+    pub supply: String,
+    pub paused_until: u64,
+}
+
+/// A scan's state on disk: its binding ([`ScanBinding`]), how far it read (every block of `from..next`, `next − 1`
+/// at or below `finalized`, the endpoint's finalized block its reads were bounded by), and the logs it kept.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanState {
+    pub version: u32,
+    pub chain_id: u64,
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub token: [u8; 20],
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub old_bridge: [u8; 20],
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub minter: [u8; 20],
+    #[serde(with = "crate::checkpoint::hex20")]
+    pub bridge: [u8; 20],
+    pub from: u64,
+    pub endpoint: String,
+    pub next: u64,
+    pub finalized: u64,
+    pub transfers: Vec<SavedTransfer>,
+    pub records: Vec<SavedRecord>,
+    pub genesis: Vec<u64>,
+}
+
+impl ScanState {
+    /// The SHA-256 of the state's compact JSON (its fields in this order): the file's `sha256`.
+    pub fn sha256(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(serde_json::to_vec(self).expect("a state serializes")).into()
+    }
+}
+
+/// A scan state file: `{"state": {…}, "sha256": "0x…"}` ([`ScanState::sha256`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanStateFile {
+    pub state: ScanState,
+    #[serde(with = "crate::checkpoint::hex32")]
+    pub sha256: [u8; 32],
+}
+
+/// The state file of `endpoint`'s scan (its URL as given) in `dir`: `scan-<the first 16 hex digits of the SHA-256 of
+/// the URL>.json` (the URL itself is in the file, never in its name).
+pub fn state_path(dir: &Path, endpoint: &str) -> PathBuf {
+    use sha2::Digest as _;
+    dir.join(format!("scan-{}.json", hex::encode(&sha2::Sha256::digest(endpoint.as_bytes())[..8])))
+}
+
+fn amount_text(text: &str, what: &str) -> Result<u128, String> {
+    text.parse().map_err(|_| format!("{what} {text:?}: not a decimal amount"))
+}
+
+/// The scan a state file gives back for `binding`, from `OVERLAP` blocks before its `next` (its logs there to be read
+/// again first), with `window` blocks a window; or why it is refused. `finalized_now`: the endpoint's finalized block
+/// when it is read before the scan (build).
+fn resumed(bytes: &[u8], binding: &ScanBinding, window: u64, finalized_now: Option<u64>) -> Result<(LogScan, u64), String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("unreadable ({e})"))?;
+    match v["state"]["version"].as_u64() {
+        Some(x) if x == u64::from(SCAN_STATE_VERSION) => {}
+        other => return Err(format!("version {}: unknown (this build reads version {SCAN_STATE_VERSION})", other.map_or("(none)".to_string(), |x| x.to_string()))),
+    }
+    let file: ScanStateFile = serde_json::from_value(v).map_err(|e| format!("unreadable ({e})"))?;
+    let s = file.state;
+    if s.sha256() != file.sha256 {
+        return Err("its sha256 is not the sha256 of its content (changed after it was written)".into());
+    }
+    let watched = Watched { token: s.token, old_bridge: s.old_bridge, minter: s.minter, bridge: s.bridge };
+    if s.chain_id != binding.chain_id {
+        return Err(format!("bound to chain {}, not {}", s.chain_id, binding.chain_id));
+    }
+    if watched != binding.watched {
+        let names = |w: &Watched| format!("old wJTM 0x{}, old bridge 0x{}, minter 0x{}, bridge 0x{}", hex::encode(w.token), hex::encode(w.old_bridge), hex::encode(w.minter), hex::encode(w.bridge));
+        return Err(format!("bound to the {}, not the {}", names(&watched), names(&binding.watched)));
+    }
+    if s.from != binding.from {
+        return Err(format!("bound to the first block {}, not {}", s.from, binding.from));
+    }
+    if s.endpoint != binding.endpoint {
+        return Err("bound to another Base endpoint (not this one's URL as given)".into());
+    }
+    if s.next < s.from || s.next > s.finalized.saturating_add(1) {
+        return Err(format!("it read up to block {} from block {}, its finalized block {}: not finalized blocks only", s.next.saturating_sub(1), s.from, s.finalized));
+    }
+    if let Some(f) = finalized_now.filter(|f| s.next > f.saturating_add(1)) {
+        return Err(format!("it read up to block {}, above the endpoint's finalized block {f} now", s.next - 1));
+    }
+    let inside = |b: u64| (s.from..s.next).contains(&b);
+    let mut transfers = Vec::with_capacity(s.transfers.len());
+    for t in &s.transfers {
+        let value = amount_text(&t.value, "a Transfer value")?;
+        transfers.push(Transfer { block: t.block, index: t.index, from: t.from, to: t.to, value });
+    }
+    let mut records = Vec::with_capacity(s.records.len());
+    for r in &s.records {
+        if r.paused_until >= PAUSED_UNTIL_LIMIT {
+            return Err("a GenesisSupplyRecorded pausedUntil above 2^48".into());
+        }
+        records.push(Record { block: r.block, supply: amount_text(&r.supply, "a GenesisSupplyRecorded supply")?, paused_until: r.paused_until });
+    }
+    let ordered = transfers.windows(2).all(|p| (p[0].block, p[0].index) < (p[1].block, p[1].index))
+        && records.windows(2).all(|p| p[0].block <= p[1].block)
+        && s.genesis.windows(2).all(|p| p[0] <= p[1]);
+    let within = transfers.iter().all(|t| inside(t.block)) && records.iter().all(|r| inside(r.block)) && s.genesis.iter().all(|g| inside(*g));
+    if !ordered || !within {
+        return Err(format!("its logs are not in chain order inside blocks {}..{}", s.from, s.next));
+    }
+    let start = s.next.saturating_sub(OVERLAP).max(s.from);
+    let (r, below) = (start..s.next, |b: &u64| *b < start);
+    let overlap = (start < s.next).then(|| Overlap {
+        from: start,
+        until: s.next,
+        transfers: transfers.iter().filter(|t| r.contains(&t.block)).copied().collect(),
+        records: records.iter().filter(|x| r.contains(&x.block)).copied().collect(),
+        genesis: s.genesis.iter().copied().filter(|g| r.contains(g)).collect(),
+    });
+    let scan = LogScan {
+        next: start,
+        transfers: transfers.into_iter().filter(|t| below(&t.block)).collect(),
+        records: records.into_iter().filter(|x| below(&x.block)).collect(),
+        genesis: s.genesis.iter().copied().filter(below).collect(),
+        finalized: Some(s.finalized),
+        overlap,
+        ..LogScan::new(watched, s.from, window)
+    };
+    Ok((scan, s.next))
+}
+
+/// One endpoint's scan state file in a state directory (`jg-snapshot build --scan-state`, `[cosign] scan_state_dir`):
+/// its path ([`state_path`]), what it is bound to, the `next` of the state last written or read back.
+#[derive(Clone, Debug)]
+pub struct StateFile {
+    pub path: PathBuf,
+    pub binding: ScanBinding,
+    kept: Option<u64>,
+}
+
+impl StateFile {
+    pub fn new(dir: &Path, binding: ScanBinding) -> Self {
+        StateFile { path: state_path(dir, &binding.endpoint), binding, kept: None }
+    }
+
+    fn remove(&mut self, say: &mut dyn FnMut(&str)) {
+        self.kept = None;
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => say(&format!("scan state {}: not removed: {e}", self.path.display())),
+        }
+    }
+
+    /// The scan to start with: the state's, resumed [`OVERLAP`] blocks before its `next` (said), those blocks read again
+    /// before any reading at B; no state: from the first block; a state refused (unreadable, an unknown version, a bad
+    /// sha256, bound to another chain, contracts, first block or endpoint, above a finalized block): said, removed, and
+    /// from the first block. `finalized_now`: the endpoint's finalized block, when read before (build).
+    pub fn start(&mut self, window: u64, finalized_now: Option<u64>, say: &mut dyn FnMut(&str)) -> LogScan {
+        let from = self.binding.from;
+        let fresh = LogScan::new(self.binding.watched, from, window);
+        let refused = match std::fs::read(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fresh,
+            Err(e) => format!("unreadable ({e})"),
+            Ok(bytes) => match resumed(&bytes, &self.binding, window, finalized_now) {
+                Ok((scan, next)) => {
+                    self.kept = Some(next);
+                    say(&format!(
+                        "scan state {} resumed: read up to block {}; blocks {}..={} read again first (the same logs, else the state is discarded)",
+                        self.path.display(),
+                        next - 1,
+                        scan.next,
+                        next - 1
+                    ));
+                    return scan;
+                }
+                Err(why) => why,
+            },
+        };
+        say(&format!("scan state {} REFUSED: {refused}: the scan starts again from block {from}", self.path.display()));
+        self.remove(say);
+        fresh
+    }
+
+    /// After a pass, or a batch of windows, and at the end: a state discarded by its overlap is said and removed; then
+    /// the scan is written when it read on since the state last kept, whole (a temporary 0600, synced, renamed), never
+    /// while its overlap is not read again, never with `next` above its finalized block (an error, nothing written).
+    pub fn keep(&mut self, scan: &Mutex<LogScan>, say: &mut dyn FnMut(&str)) -> anyhow::Result<()> {
+        let state = {
+            let mut s = lock(scan);
+            if let Some(why) = s.discarded.take() {
+                say(&format!("scan state {} REFUSED: {why}", self.path.display()));
+                self.remove(say);
+            }
+            if s.overlap.is_some() || self.kept == Some(s.next) || (self.kept.is_none() && s.next == s.from) {
+                return Ok(());
+            }
+            anyhow::ensure!(s.watched == self.binding.watched && s.from == self.binding.from, "the scan is not the one its state file is bound to");
+            let fin = s.finalized.ok_or_else(|| anyhow::anyhow!("no finalized block read: the scan's state not written"))?;
+            anyhow::ensure!(
+                s.next <= fin.saturating_add(1),
+                "the scan read up to block {}, above the finalized block {fin} its reads were bounded by: its state not written",
+                s.next - 1
+            );
+            let b = &self.binding;
+            ScanState {
+                version: SCAN_STATE_VERSION,
+                chain_id: b.chain_id,
+                token: b.watched.token,
+                old_bridge: b.watched.old_bridge,
+                minter: b.watched.minter,
+                bridge: b.watched.bridge,
+                from: b.from,
+                endpoint: b.endpoint.clone(),
+                next: s.next,
+                finalized: fin,
+                transfers: s.transfers.iter().map(|t| SavedTransfer { block: t.block, index: t.index, from: t.from, to: t.to, value: t.value.to_string() }).collect(),
+                records: s.records.iter().map(|r| SavedRecord { block: r.block, supply: r.supply.to_string(), paused_until: r.paused_until }).collect(),
+                genesis: s.genesis.clone(),
+            }
+        };
+        let next = state.next;
+        let bytes = serde_json::to_vec(&ScanStateFile { sha256: state.sha256(), state })?;
+        // whole or not at all: a temporary beside it (one left there removed, never written through), created 0600
+        // whatever the umask, synced, renamed over the state, the directory synced
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let tmp = self.path.with_extension("json.tmp");
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!("{}: not removed: {e}", tmp.display()),
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", tmp.display()))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| anyhow::anyhow!("{}: sync: {e}", tmp.display()))?;
+        drop(f);
+        std::fs::rename(&tmp, &self.path).map_err(|e| anyhow::anyhow!("{} -> {}: {e}", tmp.display(), self.path.display()))?;
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| anyhow::anyhow!("{}: sync: {e}", dir.display()))?;
+        }
+        self.kept = Some(next);
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- the reads at B
@@ -771,15 +1123,33 @@ pub struct Scanner {
     stop: Arc<AtomicBool>,
 }
 
-fn run_endpoint(e: &Endpoint, cfg: &ScanConfig, stop: &AtomicBool) {
+/// One endpoint's place in `[cosign] scan_state_dir`: the directory, its URL as given, where it is said.
+type EndpointKeep = (PathBuf, String, fn(&str));
+
+fn run_endpoint(e: &Endpoint, cfg: &ScanConfig, stop: &AtomicBool, keep: Option<EndpointKeep>) {
+    let mut kept: Option<StateFile> = None;
     while !stop.load(Ordering::SeqCst) {
         let pass = (|| -> anyhow::Result<Pass> {
             if e.scan.get().is_none() {
                 let w = watched_of(&*e.rpc, cfg.chain_id, &cfg.minter, &cfg.bridge)?;
-                let _ = e.scan.set(Mutex::new(LogScan::new(w, cfg.from, cfg.window)));
+                let scan = match &keep {
+                    None => LogScan::new(w, cfg.from, cfg.window),
+                    // the lead (19/12): resumed from its state (its overlap read again first), else from the first block
+                    Some((dir, url, log)) => {
+                        let binding = ScanBinding { chain_id: cfg.chain_id, watched: w, from: cfg.from, endpoint: url.clone() };
+                        kept.insert(StateFile::new(dir, binding)).start(cfg.window, None, &mut |l| log(&format!("snapshot scan {}: {l}", e.name)))
+                    }
+                };
+                let _ = e.scan.set(Mutex::new(scan));
             }
             cosigner_pass(e.scan.get().expect("set"), &*e.rpc, WINDOWS_PER_PASS)
         })();
+        // its state written after each pass that read on (a discarded one said and removed)
+        if let (Some(file), Some(scan), Some((_, _, log))) = (kept.as_mut(), e.scan.get(), &keep) {
+            if let Err(err) = file.keep(scan, &mut |l| log(&format!("snapshot scan {}: {l}", e.name))) {
+                log(&format!("snapshot scan {}: its state not written: {err:#}", e.name));
+            }
+        }
         let wait = match pass {
             Ok(Pass::Stopped) => {
                 *lock(&e.last_error) = None;
@@ -807,15 +1177,35 @@ fn run_endpoint(e: &Endpoint, cfg: &ScanConfig, stop: &AtomicBool) {
     }
 }
 
+/// `[cosign] scan_state_dir` (the lead, 19/12): where the scanner keeps each endpoint's scan between runs of jg-relay
+/// ([`StateFile`]), bound to its endpoint's URL as given; a state resumed, refused or discarded is said with `log`.
+#[derive(Clone, Debug)]
+pub struct ScanKeep {
+    pub dir: PathBuf,
+    /// Each endpoint's URL as given, in the endpoints' order.
+    pub urls: Vec<String>,
+    pub log: fn(&str),
+}
+
 impl Scanner {
-    /// One scan thread per endpoint (`(name, rpc)`), started now.
+    /// One scan thread per endpoint (`(name, rpc)`), started now, nothing kept between runs.
     pub fn spawn(rpcs: Vec<(String, Arc<dyn BaseRpc + Send + Sync>)>, cfg: ScanConfig) -> anyhow::Result<Self> {
+        Self::spawn_kept(rpcs, cfg, None)
+    }
+
+    /// [`Scanner::spawn`], each endpoint's scan kept in `keep` (`[cosign] scan_state_dir`): resumed from its state at
+    /// the start, written after each pass that read on.
+    pub fn spawn_kept(rpcs: Vec<(String, Arc<dyn BaseRpc + Send + Sync>)>, cfg: ScanConfig, keep: Option<ScanKeep>) -> anyhow::Result<Self> {
+        if let Some(k) = &keep {
+            anyhow::ensure!(k.urls.len() == rpcs.len(), "{} URLs for {} Base endpoints", k.urls.len(), rpcs.len());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let mut endpoints = Vec::new();
         for (i, (name, rpc)) in rpcs.into_iter().enumerate() {
             let e = Arc::new(Endpoint { name, rpc, scan: OnceLock::new(), last_error: Mutex::new(None) });
             let (thread_e, thread_stop) = (e.clone(), stop.clone());
-            std::thread::Builder::new().name(format!("snapshot-scan-{i}")).spawn(move || run_endpoint(&thread_e, &cfg, &thread_stop))?;
+            let kept = keep.as_ref().map(|k| (k.dir.clone(), k.urls[i].clone(), k.log));
+            std::thread::Builder::new().name(format!("snapshot-scan-{i}")).spawn(move || run_endpoint(&thread_e, &cfg, &thread_stop, kept))?;
             endpoints.push(e);
         }
         Ok(Scanner { endpoints, stop })

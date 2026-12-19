@@ -2165,6 +2165,12 @@ pub struct CosignConfig {
     /// [`crate::snapshot::DEFAULT_LOGS_WINDOW`].
     #[serde(default)]
     pub logs_window: Option<u64>,
+    /// P2 (the lead, 19/12): where the scan of each `base_rpcs` endpoint is kept between runs (created 0700; one file
+    /// 0600 an endpoint, bound to its URL as given, [`crate::snapshot::ScanKeep`]): at a restart the scan reads again
+    /// the last [`crate::snapshot::OVERLAP`] blocks and the tail, not every block from `old_wjtm_from_block`. Without
+    /// it, nothing is kept.
+    #[serde(default)]
+    pub scan_state_dir: Option<PathBuf>,
     /// v1.7.4 P2 (§6 (7), the lead's decision 1, 19/12): the `gates.toml` of `g-gates` (its old bridge, its archive, its
     /// nodes): gate A is read with it as `g-gates` reads it, again and again in its own thread, and a snapshot root is
     /// signed only with gate A GREEN. Without it, no snapshot root is signed.
