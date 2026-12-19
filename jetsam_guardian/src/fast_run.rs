@@ -1646,7 +1646,7 @@ pub fn check_l1_block(l1: &dyn BaseRpc, number: u64, state_root: &[u8; 32]) -> a
 
 /// M-7: the host of an RPC URL, lower case, its port kept for the loopback only (the operator's local routers, one
 /// per provider, differ by their port).
-fn source_host(url: &str) -> String {
+pub(crate) fn source_host(url: &str) -> String {
     let rest = url.trim();
     let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
     let authority = rest.split('/').next().unwrap_or("");
