@@ -149,6 +149,12 @@ impl BaseRpc for Base {
             other => anyhow::bail!("{other} not served"),
         }
     }
+
+    /// N-03: a JSON-RPC batch, each call answered as alone (kept as `batch of n` in `asked`).
+    fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
+        self.asked.lock().unwrap().push(format!("batch of {}", calls.len()));
+        calls.iter().map(|(m, p)| self.rpc(m, p.clone())).collect()
+    }
 }
 
 /// A Base endpoint that never answers.
@@ -293,6 +299,79 @@ fn a_contract_holder_is_flagged_and_kept() {
     assert!(said.iter().any(|l| l.contains("F-10.4") && l.contains(&hex::encode(holder(2)))), "{said:?}");
 }
 
+/// N-03: an endpoint that serves `eth_getCode` alone or in batches, counting the requests (a batch is one) and the
+/// code reads; `contracts` have code; `refuse_batches`: every batch is answered an error.
+struct CodeCounter {
+    contracts: BTreeSet<[u8; 20]>,
+    refuse_batches: bool,
+    requests: Cell<usize>,
+    reads: Cell<usize>,
+}
+
+impl CodeCounter {
+    fn new(contracts: &[[u8; 20]], refuse_batches: bool) -> Self {
+        CodeCounter { contracts: contracts.iter().copied().collect(), refuse_batches, requests: Cell::new(0), reads: Cell::new(0) }
+    }
+
+    fn code(&self, params: &Value) -> anyhow::Result<Value> {
+        assert_eq!(params[1], json!(format!("0x{B:x}")), "the code read at B");
+        self.reads.set(self.reads.get() + 1);
+        let a = crate::fill::parse20(params[0].as_str().unwrap_or_default())?;
+        Ok(json!(if self.contracts.contains(&a) { "0x6080604052" } else { "0x" }))
+    }
+}
+
+impl BaseRpc for CodeCounter {
+    fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.requests.set(self.requests.get() + 1);
+        anyhow::ensure!(method == "eth_getCode", "{method} not served");
+        self.code(&params)
+    }
+
+    fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
+        self.requests.set(self.requests.get() + 1);
+        anyhow::ensure!(!self.refuse_batches, "no JSON-RPC batch here ({} calls)", calls.len());
+        calls.iter().map(|(m, p)| if *m == "eth_getCode" { self.code(p) } else { anyhow::bail!("{m} not served") }).collect()
+    }
+}
+
+/// N-03 (the lead's decision): the code of 50 000 holders on two endpoints is read in batches of CODE_BATCH (100): at
+/// most 2 × ⌈50 000 / 100⌉ = 1 000 requests (500 an endpoint), instead of one request per holder and per endpoint
+/// (100 000); every holder still asked on every endpoint, and the contracts found.
+#[test]
+fn the_code_of_fifty_thousand_holders_is_read_in_bounded_batches() {
+    const H: usize = 50_000;
+    let holders: Vec<[u8; 20]> = (0..H as u32).map(|i| {
+        let mut a = [0u8; 20];
+        a[16..].copy_from_slice(&(i + 1).to_be_bytes());
+        a
+    }).collect();
+    let contracts = [holders[7], holders[31_337], holders[H - 1]];
+    let (e0, e1) = (CodeCounter::new(&contracts, false), CodeCounter::new(&contracts, false));
+    let found = contracts_at(&[("--base[0]", &e0 as &dyn BaseRpc), ("--base[1]", &e1)], &holders, B).unwrap();
+    assert_eq!(found, contracts.iter().copied().collect::<BTreeSet<_>>());
+    let bound = H.div_ceil(CODE_BATCH);
+    assert_eq!(CODE_BATCH, 100);
+    assert!(e0.requests.get() <= bound && e1.requests.get() <= bound, "requests: {} and {}, bound {bound} an endpoint", e0.requests.get(), e1.requests.get());
+    assert!(e0.requests.get() + e1.requests.get() <= 1_000, "{} requests in all", e0.requests.get() + e1.requests.get());
+    assert_eq!((e0.reads.get(), e1.reads.get()), (H, H), "every holder asked on every endpoint");
+}
+
+/// N-03: a batch an endpoint refuses is not asked again holder by holder (the bound holds); the other endpoint's
+/// answer is enough; refused on every endpoint, the build stops and says why.
+#[test]
+fn a_code_batch_refused_everywhere_stops_and_is_never_asked_holder_by_holder() {
+    let holders: Vec<[u8; 20]> = (1..=250u8).map(|d| [d; 20]).collect();
+    let (refuses, serves) = (CodeCounter::new(&[[9; 20]], true), CodeCounter::new(&[[9; 20]], false));
+    let found = contracts_at(&[("--base[0]", &refuses as &dyn BaseRpc), ("--base[1]", &serves)], &holders, B).unwrap();
+    assert_eq!(found, [[9u8; 20]].into_iter().collect::<BTreeSet<_>>());
+    assert_eq!((refuses.requests.get(), serves.requests.get()), (3, 3), "three batches of at most 100 on each");
+    let (r0, r1) = (CodeCounter::new(&[], true), CodeCounter::new(&[], true));
+    let why = format!("{:#}", contracts_at(&[("--base[0]", &r0 as &dyn BaseRpc), ("--base[1]", &r1)], &holders, B).unwrap_err());
+    assert!(why.contains("no endpoint answered") && why.contains("--base[0]") && why.contains("--base[1]"), "{why}");
+    assert_eq!((r0.requests.get(), r1.requests.get()), (1, 1), "stopped at the first batch no endpoint answered");
+}
+
 // ---------------------------------------------------------------- collect
 
 fn keys() -> Vec<HotKey> {
@@ -332,9 +411,14 @@ fn served(base: Base) -> (String, std::sync::Arc<Base>) {
                     break serde_json::from_slice(&raw[i + 4..i + 4 + len]).unwrap_or(Value::Null);
                 }
             };
-            let body = match serving.rpc(req["method"].as_str().unwrap_or_default(), req["params"].clone()) {
-                Ok(v) => json!({"jsonrpc": "2.0", "id": 1, "result": v}),
-                Err(e) => json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": format!("{e:#}")}}),
+            let answer = |req: &Value| match serving.rpc(req["method"].as_str().unwrap_or_default(), req["params"].clone()) {
+                Ok(v) => json!({"jsonrpc": "2.0", "id": req["id"], "result": v}),
+                Err(e) => json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": format!("{e:#}")}}),
+            };
+            // N-03: a JSON-RPC batch (build reads the holders' code in batches) is answered call by call
+            let body = match &req {
+                Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+                one => answer(one),
             }
             .to_string();
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());

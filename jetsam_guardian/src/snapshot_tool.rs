@@ -269,10 +269,14 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     anyhow::ensure!(crate::snapshot::root_of(&leaves) == Some(root), "the leaves do not give the scan's root (no file written)");
     let mut out = Vec::with_capacity(leaves.len());
     let mut contracts = Vec::new();
+    // N-03: every holder's code at B, in batches (not one request a holder and an endpoint)
+    let named: Vec<(&str, &dyn BaseRpc)> = reads.iter().map(|r| (r.at.name.as_str(), r.rpc)).collect();
+    let holders: Vec<[u8; 20]> = balances.keys().copied().collect();
+    let code_at_b = contracts_at(&named, &holders, b)?;
     for (k, (holder, amount)) in balances.iter().enumerate() {
         let proof = crate::snapshot::proof_of(&leaves, k);
         anyhow::ensure!(crate::snapshot::verify(&proof, &root, &leaves[k]), "the proof of 0x{} does not verify (no file written)", hex::encode(holder));
-        let contract = is_contract_at(&reads, holder, b)?;
+        let contract = code_at_b.contains(holder);
         if contract {
             say(&format!(
                 "F-10.4 0x{} holds {amount} µJTM at block {b} and is a CONTRACT (its code is not empty): its leaf is kept; \
@@ -308,23 +312,44 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     })
 }
 
-/// F-10.4: `holder`'s code at block `b` is not empty on an endpoint read (each one asked; none answering: an error).
-fn is_contract_at(reads: &[Reading], holder: &[u8; 20], b: u64) -> anyhow::Result<bool> {
-    let mut answered = false;
-    let mut why = Vec::new();
-    for r in reads {
-        match r.rpc.rpc("eth_getCode", json!([hex0x(holder), format!("0x{b:x}")])) {
-            Ok(v) => {
-                answered = true;
-                if v.as_str().is_some_and(|c| !c.trim_start_matches("0x").is_empty()) {
-                    return Ok(true);
+/// N-03: the code reads of `build`, in JSON-RPC batches of this many `eth_getCode` (as `basezk`'s `eth_call`s).
+pub const CODE_BATCH: usize = 100;
+
+/// F-10.4, N-03: the `holders` whose code at block `b` is not empty on an endpoint, read in JSON-RPC batches of
+/// [`CODE_BATCH`] on each endpoint: at most ⌈holders / CODE_BATCH⌉ requests an endpoint, whatever the number of
+/// holders. A batch an endpoint refuses (or answers in part) is not asked again call by call (that is one request a
+/// holder again): another endpoint's answer is enough; a batch no endpoint answered stops the build, each endpoint's
+/// reason said.
+pub fn contracts_at(endpoints: &[(&str, &dyn BaseRpc)], holders: &[[u8; 20]], b: u64) -> anyhow::Result<std::collections::BTreeSet<[u8; 20]>> {
+    let mut out = std::collections::BTreeSet::new();
+    let tag = format!("0x{b:x}");
+    for chunk in holders.chunks(CODE_BATCH) {
+        let calls: Vec<(&str, serde_json::Value)> = chunk.iter().map(|h| ("eth_getCode", json!([hex0x(h), tag]))).collect();
+        let mut answered = false;
+        let mut why = Vec::new();
+        for (name, rpc) in endpoints {
+            match rpc.rpc_batch(&calls) {
+                Ok(codes) if codes.len() == chunk.len() => {
+                    answered = true;
+                    for (h, code) in chunk.iter().zip(&codes) {
+                        if code.as_str().is_some_and(|c| !c.trim_start_matches("0x").is_empty()) {
+                            out.insert(*h);
+                        }
+                    }
                 }
+                Ok(codes) => why.push(format!("{name}: {} answers to a batch of {}", codes.len(), chunk.len())),
+                Err(e) => why.push(format!("{name}: {e:#}")),
             }
-            Err(e) => why.push(format!("{}: {e:#}", r.at.name)),
         }
+        anyhow::ensure!(
+            answered,
+            "the code of {} holders from 0x{} at block {b}: no endpoint answered their batch ({})",
+            chunk.len(),
+            hex::encode(chunk[0]),
+            why.join("; ")
+        );
     }
-    anyhow::ensure!(answered, "the code of 0x{} at block {b}: no endpoint answered ({})", hex::encode(holder), why.join("; "));
-    Ok(false)
+    Ok(out)
 }
 
 /// `collect` (see the module): asks co-signer `i` (`names[i]`, expected to sign as `signers[i]`) with `ask(i)`, round
