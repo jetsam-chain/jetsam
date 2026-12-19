@@ -2332,7 +2332,10 @@ impl RelayConfig {
                 distinct.len() >= 2 && distinct.len() == x.base_rpcs.len(),
                 "[cosign] base_rpcs: two distinct Base endpoints at least are required with old_wjtm_from_block (F-04: the snapshot's root is read on both)"
             );
-            // N-12: two paths, keys or ports of one host are one provider (fast-run's rule, M-7; the loopback keeps its port)
+        }
+        // N-12: two paths, keys or ports of one host are one provider (fast-run's rule, M-7; the loopback keeps its port),
+        // as soon as two Base endpoints are named (the lead's decision 19/12: with or without old_wjtm_from_block)
+        if x.base_rpcs.len() >= 2 {
             let host = crate::fast_run::source_host;
             for (i, u) in x.base_rpcs.iter().enumerate() {
                 if let Some(v) = x.base_rpcs[..i].iter().find(|v| host(v) == host(u)) {

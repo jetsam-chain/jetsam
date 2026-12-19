@@ -2512,6 +2512,18 @@ fn a_cosigner_refuses_two_base_endpoints_on_one_host() {
     assert!(RelayConfig::parse(&with("base_rpcs = [\"https://base.example.org/k\", \"https://base.example.net/k\"]")).is_ok(), "two hosts");
 }
 
+/// N-12, the lead's decision (19/12): the host rule holds as soon as a co-signer names two Base endpoints, with or
+/// without `old_wjtm_from_block` (its gate A and its minter's oldBridge() read them too).
+#[test]
+fn a_cosigner_refuses_two_base_endpoints_on_one_host_without_old_wjtm_from_block() {
+    let none = "mode = \"none\"";
+    let with = |extra: &str| cosign_toml("", none, &format!("{COSIGN_OK}\n{extra}"), ONE_NODE);
+    let why = RelayConfig::parse(&with("base_rpcs = [\"https://base.example.org/key1\", \"https://base.example.org/key2\"]")).err().map(|e| e.to_string());
+    assert!(why.as_deref().is_some_and(|w| w.contains("one host") && w.contains("base.example.org")), "{why:?}");
+    assert!(RelayConfig::parse(&with("base_rpcs = [\"https://base.example.org/k\", \"https://base.example.net/k\"]")).is_ok(), "two hosts");
+    assert!(RelayConfig::parse(&with("base_rpcs = [\"http://127.0.0.1:18711\", \"http://127.0.0.1:18712\"]")).is_ok(), "two loopback ports");
+}
+
 /// N-12, lock: two loopback ports are two endpoints (the loopback keeps its port, fast_run.rs `source_host`): the
 /// rehearsals run their Base endpoints as two loopback ports of one machine and rely on this.
 #[test]
