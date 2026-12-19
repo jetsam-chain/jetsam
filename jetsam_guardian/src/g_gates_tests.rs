@@ -861,6 +861,17 @@ fn gates_toml_takes_the_suspect_minted_noted_at_g0() {
     assert_eq!(toml::from_str::<GatesConfig>(&format!("old_suspect_minted = 0\n{base}")).unwrap().old_suspect_minted, Some(0));
 }
 
+/// The lead (19/12): a suspectMinted noted at G0 that does not fit in a u64 is refused when gates.toml is loaded, never
+/// truncated nor wrapped (2^64, a negative value, a float, a string).
+#[test]
+fn gates_toml_refuses_a_suspect_minted_that_does_not_fit_in_a_u64() {
+    let base = "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x02\"\nl1_rpc = \"http://127.0.0.1:1\"\nl1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nnodes = []\n";
+    for v in ["18446744073709551616", "-1", "1.5", "\"0\""] {
+        assert!(toml::from_str::<GatesConfig>(&format!("old_suspect_minted = {v}\n{base}")).is_err(), "old_suspect_minted = {v} was loaded");
+    }
+    assert_eq!(toml::from_str::<GatesConfig>(&format!("old_suspect_minted = 9223372036854775807\n{base}")).unwrap().old_suspect_minted, Some(i64::MAX as u64));
+}
+
 // ---------------------------------------------------------------- §17 "Même lot": the ids read by the second node
 
 fn header_at(h: u64) -> crate::chain::HeaderInfo {
