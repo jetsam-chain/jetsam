@@ -111,6 +111,7 @@ fn gate_a_is_red_when_the_old_bridge_has_a_pending_point() {
         suspect_minted_at_g0: None,
         l_new: None,
         g0: 1_800_000_000,
+        now: 1_800_000_000,
     };
     let g = gate_a(&a, GL, L_OLD, &judge_tip(&t, L_OLD, &a), &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
     assert!(g.red[0].contains("pending"));
@@ -693,6 +694,7 @@ fn paused_with_p() -> OldTip {
         suspect_minted_at_g0: Some(0),
         l_new: Some(Ok(L_OLD)),
         g0: G0,
+        now: G0 + 10 * 3600,
     }
 }
 
@@ -809,7 +811,7 @@ fn gate_a_is_red_when_an_unpause_makes_a_point_above_the_final_one_finalizable()
 /// §17 red 4: no pause (before G0) and the tip is not the final point: RED, today's rule unchanged.
 #[test]
 fn gate_a_is_red_before_g0_when_the_tip_is_not_final() {
-    let t = OldTip { paused: Ok(false), paused_until: 0, suspect_minted_at_g0: None, l_new: None, ..paused_with_p() };
+    let t = OldTip { paused: Ok(false), paused_until: 0, suspect_minted_at_g0: None, l_new: None, now: G0 - 3600, ..paused_with_p() };
     let c = judge_tip(&t, L_OLD, &archive_with_45());
     assert!(c.alerts.is_empty(), "{c:?}");
     assert!(c.red[0].contains("pending"), "{c:?}");
@@ -874,7 +876,7 @@ fn gate_a_is_red_when_a_read_of_the_tolerance_fails() {
 /// §17: gates.toml notes suspectMinted at G0 (`old_suspect_minted`, optional before G0).
 #[test]
 fn gates_toml_takes_the_suspect_minted_noted_at_g0() {
-    let base = "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x02\"\nl1_rpc = \"http://127.0.0.1:1\"\nl1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nnodes = []\n";
+    let base = "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x02\"\nl1_rpcs = [\"http://127.0.0.1:1\", \"http://127.0.0.1:2\"]\nl1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nnodes = []\n";
     assert_eq!(toml::from_str::<GatesConfig>(base).unwrap().old_suspect_minted, None);
     assert_eq!(toml::from_str::<GatesConfig>(&format!("old_suspect_minted = 0\n{base}")).unwrap().old_suspect_minted, Some(0));
 }
@@ -883,7 +885,7 @@ fn gates_toml_takes_the_suspect_minted_noted_at_g0() {
 /// truncated nor wrapped (2^64, a negative value, a float, a string).
 #[test]
 fn gates_toml_refuses_a_suspect_minted_that_does_not_fit_in_a_u64() {
-    let base = "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x02\"\nl1_rpc = \"http://127.0.0.1:1\"\nl1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nnodes = []\n";
+    let base = "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x02\"\nl1_rpcs = [\"http://127.0.0.1:1\", \"http://127.0.0.1:2\"]\nl1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nnodes = []\n";
     for v in ["18446744073709551616", "-1", "1.5", "\"0\""] {
         assert!(toml::from_str::<GatesConfig>(&format!("old_suspect_minted = {v}\n{base}")).is_err(), "old_suspect_minted = {v} was loaded");
     }
@@ -1170,4 +1172,268 @@ fn a_failed_read_of_gate_a_is_retried_after_60_s() {
     assert_eq!(GATE_A_RETRY_SECS, 60);
     assert!((30..GATE_A_EVERY_SECS).contains(&GATE_A_RETRY_SECS));
     assert!(GATE_A_RETRY_SECS + GATE_A_READ_SECS_MEASURED < GATE_A_MAX_AGE_SECS);
+}
+
+// ---------------------------------------------------------------- N-04: fail closed
+
+/// N-04 (the lead's decision): from G0 on, a missing guard is RED whatever the tip: the tip final with no L_new (no
+/// new_bridge, or its genesis not installed) or with no suspectMinted noted at G0 (it was skipped silently). Before
+/// the planned G0 the new bridge does not exist yet and g-gates decides G0: a note (RED there would postpone G0 for
+/// ever); a point above the final one is RED before G0 as before.
+#[test]
+fn a_missing_guard_is_red_from_g0_on_whatever_the_tip() {
+    let a = archive_with_45();
+    let at_final = OldTip { tip_id: [0x40; 32], pending: vec![], ..paused_with_p() };
+    assert!(judge_tip(&at_final, L_OLD, &a).red.is_empty(), "the guard read and checked");
+    let c = judge_tip(&OldTip { l_new: None, ..at_final.clone() }, L_OLD, &a);
+    assert!(c.red.iter().any(|r| r.contains("L_new not read")), "the tip final, l_new None: {c:?}");
+    let c = judge_tip(&OldTip { suspect_minted_at_g0: None, ..at_final.clone() }, L_OLD, &a);
+    assert!(c.red.iter().any(|r| r.contains("old_suspect_minted")), "the tip final, nothing noted at G0: {c:?}");
+    let g = gate_a(&a, GL, L_OLD, &judge_tip(&OldTip { l_new: None, ..at_final.clone() }, L_OLD, &a), &listed(), &[], &nodes(&a), sup(&a, L_OLD), None, &all_minted);
+    assert!(!g.green() && g.red.iter().any(|r| r.contains("L_new not read")), "{}", g.report());
+    // before the planned G0: said, not RED
+    let before = OldTip { l_new: None, suspect_minted_at_g0: None, now: G0 - 1, ..at_final };
+    let c = judge_tip(&before, L_OLD, &a);
+    assert!(c.red.is_empty() && c.notes.iter().any(|n| n.contains("from G0 on")), "{c:?}");
+}
+
+/// The gates.toml of a co-signer (N-04), its old bridge 0x5252…, and `extra` lines.
+fn cosign_gates_toml(extra: &str) -> GatesConfig {
+    toml::from_str(&format!(
+        "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x{}\"\nl1_rpcs = [\"http://127.0.0.1:1\", \"http://127.0.0.1:2\"]\nl1_from_block = 1\n\
+         first_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\n{extra}nodes = []\n",
+        "52".repeat(20)
+    ))
+    .unwrap()
+}
+
+/// N-04 (the lead's decision): jg-relay in cosign mode refuses at start a gates_config whose new_bridge is absent or
+/// not [cosign]'s bridge (the relay.toml's l1_bridge), with no old_suspect_minted, or whose old_bridge is not the
+/// snapshot minter's oldBridge() read at start.
+#[test]
+fn a_cosigner_refuses_a_gates_config_without_its_guards() {
+    let (bridge, old) = ([0x2b; 20], [0x52; 20]);
+    let nb = format!("new_bridge = \"0x{}\"\n", "2b".repeat(20));
+    let ok = cosign_gates_toml(&format!("{nb}old_suspect_minted = 0\n"));
+    check_cosign_gates(&ok, &bridge, &old).unwrap();
+    let why = |g: &GatesConfig, bridge: &[u8; 20], old: &[u8; 20]| match check_cosign_gates(g, bridge, old) {
+        Ok(()) => panic!("taken: {g:?}"),
+        Err(e) => format!("{e:#}"),
+    };
+    let w = why(&cosign_gates_toml("old_suspect_minted = 0\n"), &bridge, &old);
+    assert!(w.contains("new_bridge") && w.contains("absent"), "{w}");
+    let w = why(&ok, &[0x2c; 20], &old);
+    assert!(w.contains("new_bridge") && w.contains(&"2c".repeat(20)), "another bridge: {w}");
+    let w = why(&cosign_gates_toml(&nb), &bridge, &old);
+    assert!(w.contains("old_suspect_minted"), "{w}");
+    let w = why(&ok, &bridge, &[0x53; 20]);
+    assert!(w.contains("old_bridge") && w.contains("oldBridge()") && w.contains(&"53".repeat(20)), "{w}");
+}
+
+/// A Base endpoint that answers the snapshot minter's `oldBridge()` (and its chain), or nothing.
+struct MinterBase {
+    chain: u64,
+    old_bridge: [u8; 20],
+    down: bool,
+}
+
+impl crate::base_capture::BaseRpc for MinterBase {
+    fn rpc(&self, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        anyhow::ensure!(!self.down, "{method}: connection refused");
+        match method {
+            "eth_chainId" => Ok(serde_json::json!(format!("0x{:x}", self.chain))),
+            "eth_call" => {
+                assert_eq!(params[0]["data"], serde_json::json!(format!("0x{}", hex::encode(crate::l1::selector("oldBridge()")))));
+                Ok(serde_json::json!(format!("0x{}{}", "00".repeat(12), hex::encode(self.old_bridge))))
+            }
+            other => anyhow::bail!("{other} not served"),
+        }
+    }
+}
+
+/// N-04: the minter's oldBridge() is read at start on the gates' Base endpoints as F-04 reads Base: two that answer
+/// and agree; one down of three set aside; one alone, two that disagree, or another chain: refused.
+#[test]
+fn the_minters_old_bridge_is_read_at_start_on_two_endpoints_that_agree() {
+    let m = |old_bridge: u8, down: bool| MinterBase { chain: 8453, old_bridge: [old_bridge; 20], down };
+    let read = |eps: &[&MinterBase]| {
+        let named: Vec<(String, &dyn crate::base_capture::BaseRpc)> = eps.iter().enumerate().map(|(i, e)| (format!("l1_rpcs[{i}]"), *e as &dyn crate::base_capture::BaseRpc)).collect();
+        minter_old_bridge_agreed(&named, 8453, &[0x5d; 20])
+    };
+    assert_eq!(read(&[&m(0x52, false), &m(0x52, false)]).unwrap(), [0x52; 20]);
+    assert_eq!(read(&[&m(0x52, false), &m(0, true), &m(0x52, false)]).unwrap(), [0x52; 20], "one down set aside");
+    assert!(read(&[&m(0x52, false), &m(0, true)]).is_err(), "one alone");
+    let e = format!("{:#}", read(&[&m(0x52, false), &m(0x53, false)]).unwrap_err());
+    assert!(e.contains("disagree") && e.contains("l1_rpcs[0]") && e.contains("l1_rpcs[1]"), "{e}");
+    let other = MinterBase { chain: 1, ..m(0x52, false) };
+    assert!(read(&[&m(0x52, false), &other]).is_err(), "another chain");
+}
+
+/// gates.toml (N-04): gate A reads Base on `l1_rpcs`; the single `l1_rpc` of before is no longer read.
+#[test]
+fn gates_toml_reads_gate_a_on_l1_rpcs_not_a_single_l1_rpc() {
+    let base = "network = \"0x01\"\nl1_chain_id = 8453\nold_bridge = \"0x02\"\nl1_from_block = 1\nfirst_burn_index = 1\narchive = \"/tmp/a\"\ng0 = 1\nr = 2\nnodes = []\n";
+    let cfg = toml::from_str::<GatesConfig>(&format!("l1_rpcs = [\"https://a.example.com\", \"https://b.example.org\"]\n{base}")).unwrap();
+    assert_eq!(cfg.l1_rpcs.len(), 2);
+    assert!(toml::from_str::<GatesConfig>(&format!("l1_rpc = \"https://a.example.com\"\n{base}")).is_err(), "one endpoint is refused");
+}
+
+/// N-04: gate A needs two Base endpoints at least, none twice, each on its own host (the rule of fast-run's --base,
+/// F-04): refused before anything is read.
+#[test]
+fn gate_a_needs_two_base_endpoints_on_two_hosts_before_anything_is_read() {
+    let with = |rpcs: &[&str]| {
+        let mut g = cosign_gates_toml("");
+        g.l1_rpcs = rpcs.iter().map(|u| u.to_string()).collect();
+        match read(&g, &mut BTreeMap::new(), &|_| {}) {
+            Ok(_) => panic!("read"),
+            Err(e) => format!("{e:#}"),
+        }
+    };
+    let e = with(&["https://a.example.com/k1"]);
+    assert!(e.contains("l1_rpcs") && e.contains("2 Base RPCs"), "{e}");
+    let e = with(&["https://a.example.com/k1", "https://a.example.com/k2"]);
+    assert!(e.contains("l1_rpcs") && e.contains("one host"), "{e}");
+}
+
+// N-04: a Base endpoint for gate A's whole reading of Base.
+
+const NEW_BRIDGE: &str = "0x2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b";
+const OLD_WJTM: &str = "0x7070707070707070707070707070707070707070";
+const PU: u64 = G0 + 94 * 3600;
+
+/// The old bridge's final point: deposits up to L_old (4 of them, in blocks 15, 22, 33), its genesis point at GL.
+fn final_point() -> Checkpoint {
+    Checkpoint { deposit_count: 4, ..cp(L_OLD) }
+}
+
+/// One Base endpoint as gate A reads it, at any block: the old bridge (genesis point at GL, its final point and tip at
+/// L_old, every deposit minted, paused until PU, suspectMinted 0), the old wJTM (`total_supply`), the new bridge (its
+/// genesis at L_old) and its minter (the supply recorded at L1 block 600, log index 1); every `eth_call` block tag kept.
+struct GateBase {
+    latest: u64,
+    total_supply: u128,
+    down: bool,
+    tags: Mutex<BTreeSet<String>>,
+}
+
+fn gate_base(latest: u64, total_supply: u128) -> GateBase {
+    GateBase { latest, total_supply, down: false, tags: Mutex::new(BTreeSet::new()) }
+}
+
+impl crate::base_capture::BaseRpc for GateBase {
+    fn rpc(&self, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        use serde_json::json;
+        anyhow::ensure!(!self.down, "{method}: connection refused");
+        let num = |v: &serde_json::Value| u64::from_str_radix(v.as_str().unwrap_or_default().trim_start_matches("0x"), 16);
+        let w = |x: u128| json!(format!("0x{x:064x}"));
+        let addr = |a: &str| json!(format!("0x{}{}", "00".repeat(12), a.trim_start_matches("0x")));
+        match method {
+            "eth_chainId" => Ok(json!("0x2105")),
+            "eth_blockNumber" => Ok(json!(format!("0x{:x}", self.latest))),
+            "eth_getBlockByNumber" => {
+                let n = num(&params[0])?;
+                Ok(json!({"number": format!("0x{n:x}"), "hash": format!("0x{n:064x}"), "timestamp": format!("0x{:x}", 1_790_000_000 + 2 * n)}))
+            }
+            "eth_getLogs" => {
+                let (from, to) = (num(&params[0]["fromBlock"])?, num(&params[0]["toBlock"])?);
+                let mut logs = Vec::new();
+                if (from..=to).contains(&500) {
+                    let f = final_point();
+                    let mut data: Vec<u8> = f.words().concat();
+                    for x in [0u64, 12 * 32, 3, 15, 22, 33] {
+                        data.extend_from_slice(&crate::checkpoint::w64(x));
+                    }
+                    logs.push(json!({"address": OLD_BRIDGE, "blockNumber": "0x1f4", "logIndex": "0x0",
+                        "topics": [crate::l1::TOPIC_CHECKPOINT_ACCEPTED, format!("0x{}", hex::encode(f.id())), format!("0x{}", hex::encode(cp(GL).id()))],
+                        "data": format!("0x{}", hex::encode(data))}));
+                }
+                if (from..=to).contains(&600) && params[0]["address"].to_string().to_ascii_lowercase().contains(&MINTER[2..]) {
+                    logs.push(json!({"address": MINTER, "blockNumber": "0x258", "logIndex": "0x1", "topics": [crate::snapshot::GENESIS_SUPPLY_RECORDED_TOPIC],
+                        "data": format!("0x{:064x}{PU:064x}", 10_000_000u128)}));
+                }
+                Ok(serde_json::Value::Array(logs))
+            }
+            "eth_call" => {
+                self.tags.lock().unwrap().insert(params[1].as_str().unwrap_or_default().to_string());
+                let to = params[0]["to"].as_str().unwrap_or_default().to_ascii_lowercase();
+                let data = hex::decode(params[0]["data"].as_str().unwrap_or_default().trim_start_matches("0x"))?;
+                let is = |s: &str| data[..4] == crate::l1::selector(s);
+                let (ob, nb, mi, tk) = (to == OLD_BRIDGE, to == NEW_BRIDGE, to == MINTER, to == OLD_WJTM);
+                Ok(match () {
+                    _ if ob && is("genesisId()") => json!(format!("0x{}", hex::encode(cp(GL).id()))),
+                    _ if ob && (is("finalId()") || is("tip()")) => json!(format!("0x{}", hex::encode(final_point().id()))),
+                    _ if ob && is("anchorBase()") => w(u128::from(GL) + 1),
+                    _ if ob && is("token()") => addr(OLD_WJTM),
+                    _ if ob && is("nextBurnIndex()") => w(1),
+                    _ if ob && is("pausedUntil()") => w(u128::from(PU)),
+                    _ if ob && is("paused()") => w(1),
+                    _ if ob && is("lastSwitchAt()") => w(0),
+                    _ if ob && is("D_SLOW()") => w(u128::from(D_SLOW)),
+                    _ if ob && is("suspectMinted()") => w(0),
+                    _ if ob && is("depositsFromHeight()") => w(0),
+                    _ if ob && is("isMinted(bytes32)") => w(1),
+                    _ if tk && is("totalSupply()") => w(self.total_supply),
+                    _ if nb && is("genesisId()") => w(0xabc),
+                    _ if nb && is("anchorBase()") => w(u128::from(L_OLD) + 1),
+                    _ if nb && is("snapshotter()") => addr(MINTER),
+                    _ if mi && is("snapshotBurnIndex()") => w(0),
+                    _ if mi && is("recordedPausedUntil()") => w(u128::from(PU)),
+                    _ if mi && is("genesisSupply()") => w(10_000_000),
+                    _ => anyhow::bail!("eth_call not served: {to} 0x{}", hex::encode(&data[..4])),
+                })
+            }
+            other => anyhow::bail!("{other} not served"),
+        }
+    }
+}
+
+fn gate_base_cfg() -> GatesConfig {
+    let mut g = cosign_gates_toml(&format!("new_bridge = \"{NEW_BRIDGE}\"\nold_suspect_minted = 0\n"));
+    g.old_bridge = OLD_BRIDGE.into();
+    g.l1_from_block = 100;
+    g
+}
+
+fn named<'a>(eps: &[&'a GateBase]) -> Vec<(String, &'a dyn crate::base_capture::BaseRpc)> {
+    eps.iter().enumerate().map(|(i, e)| (format!("l1_rpcs[{i}]"), *e as &dyn crate::base_capture::BaseRpc)).collect()
+}
+
+/// N-04: gate A reads Base on every endpoint at ONE block (the lowest readable head, 12 blocks below the latest), the
+/// old bridge's logs of each endpoint kept apart; two that agree: no RED, and the minter's record found in the logs.
+#[test]
+fn gate_a_reads_base_at_one_block_on_each_endpoint() {
+    let (e0, e1) = (gate_base(1_000, 10_000_000), gate_base(1_003, 10_000_000));
+    let mut logs = BTreeMap::new();
+    let (at, agreed) = read_base_on(&named(&[&e0, &e1]), &gate_base_cfg(), &mut logs, &archive(), &|_| {}).unwrap();
+    assert_eq!(at, 1_000 - crate::relayer::DEFAULT_L1_CONFIRMATIONS);
+    assert!(agreed.red.is_empty() && agreed.aside.is_empty(), "{agreed:?}");
+    for e in [&e0, &e1] {
+        assert_eq!(*e.tags.lock().unwrap(), [format!("0x{at:x}")].into_iter().collect::<BTreeSet<_>>(), "every eth_call at block {at}");
+    }
+    assert_eq!(logs.keys().cloned().collect::<Vec<_>>(), vec!["l1_rpcs[0]".to_string(), "l1_rpcs[1]".to_string()]);
+    let b = &agreed.base;
+    assert_eq!((b.total_supply, b.final_id, b.l_new.clone()), (10_000_000, final_point().id(), Some(Ok(L_OLD))));
+    assert_eq!(b.recorded.map(|r| (r.supply, r.at)), Some((10_000_000, Some((600, 1)))));
+    assert_eq!(b.minted.len(), 4);
+    assert!(b.minted.values().all(|m| *m));
+}
+
+/// N-04 (the lead's red test): two Base endpoints that disagree (one µJTM of old wJTM more on one): gate A RED, both
+/// named with what differs; one endpoint down of three is set aside, the two others agreeing; one alone: not read.
+#[test]
+fn two_base_endpoints_that_disagree_make_gate_a_red() {
+    let (e0, e1) = (gate_base(1_000, 10_000_000), gate_base(1_000, 10_000_001));
+    let (_, agreed) = read_base_on(&named(&[&e0, &e1]), &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).unwrap();
+    assert!(
+        agreed.red.iter().any(|r| r.contains("l1_rpcs[0]") && r.contains("l1_rpcs[1]") && r.contains("disagree") && r.contains("totalSupply")),
+        "{agreed:?}"
+    );
+    let down = GateBase { down: true, ..gate_base(1_000, 0) };
+    let e2 = gate_base(1_000, 10_000_000);
+    let (_, agreed) = read_base_on(&named(&[&e0, &down, &e2]), &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).unwrap();
+    assert!(agreed.red.is_empty(), "{agreed:?}");
+    assert!(agreed.aside.len() == 1 && agreed.aside[0].contains("l1_rpcs[1]"), "{agreed:?}");
+    let e = read_base_on(&named(&[&e0, &down]), &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).map(|_| ()).unwrap_err();
+    assert!(format!("{e:#}").contains("two independent"), "{e:#}");
 }

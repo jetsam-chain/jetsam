@@ -1799,6 +1799,17 @@ fn run() -> anyhow::Result<()> {
                 Some(path) => {
                     let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("[cosign] gates_config {}: {e}: jg-relay does not start", path.display()))?;
                     let gates: jetsam_guardian::g_gates::GatesConfig = toml::from_str(&text).map_err(|e| anyhow::anyhow!("[cosign] gates_config {}: {e}: jg-relay does not start", path.display()))?;
+                    // N-04 (fail closed): the gates' new_bridge is this bridge, old_suspect_minted is noted, and the
+                    // old_bridge is the snapshot minter's oldBridge(), read now on [cosign] base_rpcs (F-04)
+                    let refused = |e: anyhow::Error| anyhow::anyhow!("[cosign] gates_config {}: {e:#}: jg-relay does not start", path.display());
+                    let minter = minter.ok_or_else(|| {
+                        refused(anyhow::anyhow!("this build has no snapshot minter for the bridge {}: the gates' old_bridge cannot be checked against its oldBridge()", cfg.l1_bridge))
+                    })?;
+                    let bases: Vec<L1> = x.base_rpcs.iter().map(|u| L1::via(u, egress)).collect();
+                    let named: Vec<(String, &dyn jetsam_guardian::base_capture::BaseRpc)> =
+                        bases.iter().enumerate().map(|(i, l)| (format!("base_rpcs[{i}]"), l as &dyn jetsam_guardian::base_capture::BaseRpc)).collect();
+                    let old_bridge = jetsam_guardian::g_gates::minter_old_bridge_agreed(&named, chain_id, &minter).map_err(refused)?;
+                    jetsam_guardian::g_gates::check_cosign_gates(&gates, &bridge, &old_bridge).map_err(refused)?;
                     log(&format!(
                         "COSIGN gate A: read as g-gates reads it ({}), every {} s apart from the requests; a snapshot root is signed only with it GREEN, read at most {} s before",
                         path.display(),
@@ -1806,7 +1817,7 @@ fn run() -> anyhow::Result<()> {
                         jetsam_guardian::g_gates::GATE_A_MAX_AGE_SECS
                     ));
                     // the lead's decision B: the old bridge's logs read on from one read to the next
-                    let mut logs = jetsam_guardian::g_gates::OldBridgeLogs::default();
+                    let mut logs = std::collections::BTreeMap::new();
                     let read = move || jetsam_guardian::g_gates::read(&gates, &mut logs, &|_| {}).map(|g| g.a);
                     Some(jetsam_guardian::g_gates::GateAWatch::spawn(
                         read,
