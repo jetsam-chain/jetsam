@@ -1566,6 +1566,31 @@ fn a_prescan_until_a_block_stops_there_and_refuses_a_block_not_final_or_already_
     assert!(e.contains("--until-block") && e.contains("already read"), "{e}");
 }
 
+/// The audit U-01 (the lead, 20/12): an endpoint that says a finalized block below the end of its state (one server
+/// behind another under one URL) refuses nothing: the prescan asks again, gives up after PRESCAN_TRIES failures in a
+/// row, its state byte for byte as it was, not one eth_getLogs asked.
+#[test]
+fn a_prescan_whose_endpoint_says_a_finalized_block_below_its_state_keeps_the_state_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 3_900;
+    }
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![3_900, 3_900]);
+    let (path, _) = kept_state(&dir.path().join("scan"), "--base[0]");
+    let bytes = std::fs::read(&path).unwrap();
+    e0.finalized = 3_890;
+    e0.ranges.lock().unwrap().clear();
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    let e = format!("{:#}", r.err().unwrap_or_else(|| panic!("{said:?}")));
+    assert!(e.contains("--base[0]") && e.contains("given up") && e.contains("3890"), "{e}");
+    assert!(!said.iter().any(|l| l.contains("REFUSED")), "{said:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the state byte for byte as it was");
+    assert!(logs_asked(&e0).is_empty(), "{:?}", logs_asked(&e0));
+}
+
 /// The lead (20/12, after the Sepolia rehearsal: build sets the deadline at B's time + 6 h, and nothing compared it
 /// with the time): build writes no file and deposit gives no call data when the deadline is passed or less than
 /// DEADLINE_MARGIN_SECS (600 s) away; depositRoot would revert SnapshotExpired (SnapshotMinter.sol:137).

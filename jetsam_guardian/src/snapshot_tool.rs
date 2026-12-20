@@ -235,9 +235,13 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
     let mut kept = w.scan_state.as_deref().map(|dir| StateFile::new(dir, binding));
     let mut first = match kept.as_mut() {
         // the lead (20/12): a prescan's state with addresses to be linked, linked by rule (iii)
-        Some(k) => k.start_relinking(w.log_window, Some(fin), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| {
+        Some(k) => match k.start_relinking(w.log_window, Some(fin), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| {
             say(&format!("Base endpoint {name}: {l}"))
-        }),
+        }) {
+            Ok(s) => s,
+            // the audit U-01: not now (a read failed, the endpoint behind its state): its state left as it is
+            Err(why) => return Ok(Err(format!("its scan state not resumed now ({why}): left as it is, run again"))),
+        },
         None => LogScan::new(watched, w.from_block, w.log_window),
     };
     first.finalized = Some(fin);
@@ -317,7 +321,9 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
         std::thread::sleep(prescan_wait(pause, failed.get()));
         Ok(())
     };
-    let fin = loop {
+    let watched = crate::snapshot::Watched { token: w.old_wjtm, old_bridge: w.old_bridge, minter: w.minter, bridge: w.bridge };
+    let mut file = StateFile::new(dir, ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() });
+    let (fin, mut first) = loop {
         match rpc.rpc("eth_chainId", json!([])).and_then(|v| crate::l1::hex_u64(&v)) {
             Ok(c) => anyhow::ensure!(c == w.chain_id, "Base endpoint {name} is chain {c}, not {}", w.chain_id),
             Err(e) => {
@@ -325,24 +331,28 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
                 continue;
             }
         }
-        match crate::snapshot::finalized(rpc) {
-            Ok(f) => break f,
-            Err(e) => failure(e)?,
+        let finalized_now = match crate::snapshot::finalized(rpc) {
+            Ok(f) => f,
+            Err(e) => {
+                failure(e)?;
+                continue;
+            }
+        };
+        // the lead (20/12): --until-block U, below the finalized block, is the block the state is read to and bound to
+        let fin = match w.until_block {
+            Some(u) => {
+                anyhow::ensure!(u < finalized_now, "Base endpoint {name}: --until-block {u} is not below its finalized block {finalized_now}");
+                u
+            }
+            None => finalized_now,
+        };
+        // resumed against the endpoint's finalized block (a state read past U is refused below, never dropped); the
+        // audit U-01: not now (a read failed, the endpoint behind its state) is a failure, the state left as it is
+        match file.start_relinking(w.log_window, Some(finalized_now), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| tell(l)) {
+            Ok(first) => break (fin, first),
+            Err(why) => failure(anyhow::anyhow!("its scan state not resumed now: {why}"))?,
         }
     };
-    // the lead (20/12): --until-block U, below the finalized block, is the block the state is read to and bound to
-    let finalized_now = fin;
-    let fin = match w.until_block {
-        Some(u) => {
-            anyhow::ensure!(u < fin, "Base endpoint {name}: --until-block {u} is not below its finalized block {fin}");
-            u
-        }
-        None => fin,
-    };
-    let watched = crate::snapshot::Watched { token: w.old_wjtm, old_bridge: w.old_bridge, minter: w.minter, bridge: w.bridge };
-    let mut file = StateFile::new(dir, ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() });
-    // resumed against the endpoint's finalized block (a state read past U is refused below, never dropped)
-    let mut first = file.start_relinking(w.log_window, Some(finalized_now), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| tell(l));
     if let Some(u) = w.until_block {
         anyhow::ensure!(first.next <= u + 1, "Base endpoint {name}: --until-block {u}: its state already read up to block {}", first.next - 1);
     }
