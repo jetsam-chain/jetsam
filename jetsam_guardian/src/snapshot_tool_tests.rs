@@ -84,6 +84,8 @@ struct Base {
     contracts_at: u64,
     /// The next eth_getLogs that fail as Tor fails (not a refusal of the range).
     fail_logs: Mutex<u32>,
+    /// The next eth_getCode of the new minter or bridge that fail (a 429).
+    fail_code: Mutex<u32>,
     /// Every second eth_getLogs fails as Tor fails (a flaky endpoint that still reads on).
     flaky: bool,
 }
@@ -112,6 +114,7 @@ fn base(n: usize) -> Base {
         ranges: Mutex::new(Vec::new()),
         contracts_at: 0,
         fail_logs: Mutex::new(0),
+        fail_code: Mutex::new(0),
         flaky: false,
     }
 }
@@ -129,6 +132,13 @@ impl BaseRpc for Base {
             "eth_getCode" => {
                 let a = crate::fill::parse20(params[0].as_str().unwrap_or_default())?;
                 if a == MINTER || a == BRIDGE {
+                    {
+                        let mut f = self.fail_code.lock().unwrap();
+                        if *f > 0 {
+                            *f -= 1;
+                            anyhow::bail!("HTTP error from https://base.example.org: http/1.1 429 too many requests");
+                        }
+                    }
                     let at = crate::l1::hex_u64(&params[1])?;
                     return Ok(json!(if at >= self.contracts_at { "0x6080" } else { "0x" }));
                 }
@@ -216,7 +226,7 @@ impl BaseRpc for Down {
 }
 
 fn wanted() -> Wanted {
-    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None, until_block: None, now: Some(TIME_B) }
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None, until_block: None, now: Some(TIME_B), pause: Some(std::time::Duration::ZERO) }
 }
 
 fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
@@ -1121,14 +1131,14 @@ fn build_reads_through_endpoints_that_refuse_logs_over_200_blocks() {
 }
 
 /// A "range too large" refusal at the smallest window (LOGS_WINDOW_FLOOR) is a real failure: an endpoint that serves
-/// no window build may ask is set aside after BUILD_SCAN_TRIES, never asked forever.
+/// no window build may ask is set aside after PRESCAN_TRIES failures in a row (the audit U-02), never asked forever.
 #[test]
 fn a_range_refusal_at_the_smallest_window_is_a_failure() {
     let (e0, e1) = (Base { max_logs_range: Some(50), ..base(3) }, Base { max_logs_range: Some(50), ..base(3) });
     let e = refusal(build_on(&[&e0, &e1]));
     assert!(!e.is_empty(), "build stopped");
     let asked = |b: &Base| b.asked.lock().unwrap().iter().filter(|m| *m == "eth_getLogs").count();
-    assert!(asked(&e0) < 20 && asked(&e1) < 20, "{} and {} eth_getLogs", asked(&e0), asked(&e1));
+    assert!(asked(&e0) < 2 * PRESCAN_TRIES && asked(&e1) < 2 * PRESCAN_TRIES, "{} and {} eth_getLogs", asked(&e0), asked(&e1));
 }
 
 /// `--log-window <n>`: the blocks of build's first eth_getLogs, 100 (LOGS_WINDOW_FLOOR) to 10 000; absent: 10 000. With
@@ -1325,6 +1335,53 @@ fn a_state_whose_overlap_is_not_read_again_the_same_is_refused_and_every_block_r
     assert_eq!(serde_json::to_vec_pretty(&f).unwrap(), serde_json::to_vec_pretty(&full).unwrap());
     let (_, s) = kept_state(&state, "--base[0]");
     assert_eq!(s.state.transfers.iter().find(|t| t.block == 3_200).map(|t| t.value.as_str()), Some("5"), "the state kept is the one read again");
+}
+
+/// The audit U-02 (the lead, 20/12): build reads an endpoint with prescan's policy. At B one endpoint refuses every
+/// second eth_getLogs (a Tor exit refused by spells): each failure waits retry_wait, the count starts again when the
+/// scan read on, the endpoint is given up only after PRESCAN_TRIES failures in a row; the build reads to the end in
+/// one run and writes the full build's file, its state kept.
+#[test]
+fn build_reads_a_flaky_endpoint_to_the_end_with_the_prescan_policy() {
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    scan_early(&mut e0, &mut e1, &kept);
+    e0.flaky = true;
+    let (f, said) = build_said(&e0, &e1, &kept);
+    let f = f.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    assert!(said.iter().any(|l| l.contains("--base[0]") && l.contains("failure 1 in a row")), "{said:?}");
+    assert_eq!(serde_json::to_vec_pretty(&f).unwrap(), serde_json::to_vec_pretty(&full).unwrap(), "the full build's file");
+    let s = kept_state(&dir.path().join("scan"), "--base[0]").1.state;
+    assert_eq!(s.next, FINAL + 1, "its state kept to the end");
+}
+
+/// The audits U-01 and U-02 (the lead, 20/12): one eth_getCode answered 429 while build links a prescan's state (rule
+/// (iii)) is asked again in the same run: linked, no REFUSED, the full build's file.
+#[test]
+fn build_asks_again_a_link_read_that_failed_once() {
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert, e.contracts_at) = (1_900, Some("0x"), 1_950);
+    }
+    let (r, said) = prescan_said(&e0, &e1, &Wanted { minter: [0x01; 20], bridge: [0x02; 20], ..kept.clone() });
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![1_900, 1_900]);
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert) = (FINAL, None);
+        e.ranges.lock().unwrap().clear();
+    }
+    *e0.fail_code.lock().unwrap() = 1;
+    let (f, said) = build_said(&e0, &e1, &kept);
+    let f = f.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    assert!(!said.iter().any(|l| l.contains("REFUSED")), "{said:?}");
+    for name in ["--base[0]", "--base[1]"] {
+        assert!(said.iter().any(|l| l.contains(name) && l.contains("linked to the deployed minter and bridge")), "{name}: {said:?}");
+    }
+    assert_eq!(serde_json::to_vec_pretty(&f).unwrap(), serde_json::to_vec_pretty(&full).unwrap());
 }
 
 // ---------------------------------------------------------------- prescan (the lead, 20/12)

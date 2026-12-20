@@ -57,8 +57,6 @@ pub const COLLECT_DEADLINE_MARGIN_SECS: u64 = 600;
 pub const CLAIM_BATCH: usize = 50;
 /// build: blocks per `eth_getLogs` at the start (halved on an error, as the co-signer's scan).
 const BUILD_WINDOW: u64 = 10_000;
-/// build: an endpoint whose scan fails this many times in a row is set aside.
-const BUILD_SCAN_TRIES: u64 = 6;
 /// `SnapshotMinter`'s custom errors (SnapshotMinter.sol:85-101 at contracts 9650f8c, none with arguments), named in a
 /// dry run's revert.
 const MINTER_ERRORS: [&str; 17] = [
@@ -124,6 +122,8 @@ pub struct Wanted {
     pub until_block: Option<u64>,
     /// build: the time the deadline is checked against (None: this machine's clock).
     pub now: Option<u64>,
+    /// build: the pause before an endpoint is asked again after a failure (None: [`PRESCAN_PAUSE`]).
+    pub pause: Option<std::time::Duration>,
 }
 
 /// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
@@ -233,37 +233,67 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
     // every WINDOWS_PER_PASS windows and at the end
     let binding = ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() };
     let mut kept = w.scan_state.as_deref().map(|dir| StateFile::new(dir, binding));
+    // the audit U-02 (the lead, 20/12): prescan's policy — a failure waits retry_wait(pause, n), the count starts
+    // again when the scan read on, the endpoint given up after PRESCAN_TRIES failures in a row, its state kept first
+    let pause = w.pause.unwrap_or(PRESCAN_PAUSE);
+    let mut failed = 0usize;
+    let mut fin = fin;
     let mut first = match kept.as_mut() {
-        // the lead (20/12): a prescan's state with addresses to be linked, linked by rule (iii)
-        Some(k) => match k.start_relinking(w.log_window, Some(fin), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| {
-            say(&format!("Base endpoint {name}: {l}"))
-        }) {
-            Ok(s) => s,
-            // the audit U-01: not now (a read failed, the endpoint behind its state): its state left as it is
-            Err(why) => return Ok(Err(format!("its scan state not resumed now ({why}): left as it is, run again"))),
+        // the lead (20/12): a prescan's state with addresses to be linked, linked by rule (iii); the audit U-01: not
+        // now (a read failed, the endpoint behind its state) is a failure, the state left as it is
+        Some(k) => loop {
+            match k.start_relinking(w.log_window, Some(fin), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| {
+                say(&format!("Base endpoint {name}: {l}"))
+            }) {
+                Ok(s) => break s,
+                Err(why) => {
+                    if let Err(e) = build_failure(name, &mut failed, pause, &format!("its scan state not resumed now: {why}"), say) {
+                        return Ok(Err(e));
+                    }
+                    // the endpoint asked again for its finalized block (never below B)
+                    if let Ok(f) = crate::snapshot::finalized(rpc) {
+                        fin = f.max(b);
+                    }
+                }
+            }
         },
         None => LogScan::new(watched, w.from_block, w.log_window),
     };
     first.finalized = Some(fin);
     let scan = std::sync::Mutex::new(first);
-    let mut failed = 0;
-    while scan.lock().unwrap_or_else(|p| p.into_inner()).next <= fin {
-        let window = scan.lock().unwrap_or_else(|p| p.into_inner()).window;
+    loop {
+        let (next, window) = {
+            let s = scan.lock().unwrap_or_else(|p| p.into_inner());
+            (s.next, s.window)
+        };
+        if next > fin {
+            break;
+        }
         match crate::snapshot::advance(&scan, rpc, fin, crate::snapshot::WINDOWS_PER_PASS) {
-            // a batch of windows read: kept (the failures still counted over the whole scan, as when one call read it)
-            Ok(_) => keep_state(kept.as_mut(), &scan, name, say),
+            Ok(_) => {
+                failed = 0;
+                keep_state(kept.as_mut(), &scan, name, say);
+            }
             // the lead (19/12): a window the endpoint says is too large is halved (advance) and asked again at once, not
             // counted, down to the smallest window; refused there, it counts as any failure
             Err(e) if range_too_large(&e) && window > crate::snapshot::LOGS_WINDOW_FLOOR => {
                 say(&format!("Base endpoint {name}: {e:#} (a range too large: the window halved, not counted)"));
             }
-            Err(e) if failed + 1 >= BUILD_SCAN_TRIES => {
-                return Ok(Err(format!("its scan of the old wJTM's logs failed {BUILD_SCAN_TRIES} times in a row: {e:#}")))
-            }
             Err(e) => {
-                failed += 1;
-                say(&format!("Base endpoint {name}: {e:#} (asked again)"));
-                std::thread::sleep(Duration::from_secs(2 * failed));
+                // only a refusal of the range halves the window (advance halved it); a batch that read on before it
+                // failed starts the count again
+                let read_on = {
+                    let mut s = scan.lock().unwrap_or_else(|p| p.into_inner());
+                    s.window = window;
+                    s.next > next
+                };
+                if read_on {
+                    failed = 0;
+                }
+                keep_state(kept.as_mut(), &scan, name, say);
+                if let Err(e) = build_failure(name, &mut failed, pause, &format!("{e:#}"), say) {
+                    return Ok(Err(format!("its scan of the old wJTM's logs: {e}")));
+                }
             }
         }
     }
@@ -280,7 +310,7 @@ fn read_endpoint<'a>(name: &str, rpc: &'a dyn BaseRpc, w: &Wanted, say: &mut dyn
     Ok(Ok(Reading { rpc, scan, at: EndpointAtB { name: name.to_string(), finalized: fin, scan: scan_b, at } }))
 }
 
-/// A prescan endpoint given up after this many failures in a row (its state kept: a later run resumes it).
+/// A prescan or build endpoint given up after this many failures in a row (its state kept: a later run resumes it).
 pub const PRESCAN_TRIES: usize = 20;
 
 /// The pause before a prescan endpoint is asked again after a failure.
@@ -404,6 +434,18 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
     keep(&mut file);
     tell(&format!("PRESCAN read up to its finalized block {fin}, its state kept"));
     Ok(fin)
+}
+
+/// One more failure in a row of a build endpoint (said): it waits retry_wait(pause, n), or it is given up (`Err`) at
+/// [`PRESCAN_TRIES`].
+fn build_failure(name: &str, failed: &mut usize, pause: std::time::Duration, e: &str, say: &mut dyn FnMut(&str)) -> Result<(), String> {
+    *failed += 1;
+    say(&format!("Base endpoint {name}: failure {failed} in a row (of {PRESCAN_TRIES}): {e} (asked again)"));
+    if *failed >= PRESCAN_TRIES {
+        return Err(format!("given up after {PRESCAN_TRIES} failures in a row, its state kept: {e}"));
+    }
+    std::thread::sleep(crate::snapshot::retry_wait(pause, *failed));
+    Ok(())
 }
 
 /// build's `--scan-state` of one endpoint written ([`StateFile::keep`]); not written: said, the scan goes on.
@@ -1064,6 +1106,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 log_window: log_window(&a)?,
                 scan_state: Some(std::path::PathBuf::from(state)),
                 now: None,
+                pause: None,
                 until_block: a.value("--until-block").map(|u| u.parse()).transpose().map_err(|_| anyhow::anyhow!("--until-block: not a number"))?,
             };
             let urls = a.values("--base");
@@ -1096,6 +1139,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 scan_state: a.value("--scan-state").map(std::path::PathBuf::from),
                 until_block: None,
                 now: None,
+                pause: None,
             };
             let urls = a.values("--base");
             // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at
