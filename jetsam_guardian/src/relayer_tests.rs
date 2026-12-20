@@ -2601,3 +2601,32 @@ fn the_mn5_rule_is_read_on_a_json_rpc_answer_never_on_an_http_page() {
     let revert = anyhow::Error::new(crate::rpc::RpcErrorAnswer { said: "eth_call: execution reverted".into(), message: "execution reverted".into() });
     assert!(matches!(mn5_rule_from(Err(revert)), Ok(Mn5Rule::V3Tn1)));
 }
+
+/// The lead (20/12, after 9ff5636): jg-relay is the live relay of the bridge (r1), restarted by a guard at most 3
+/// times an hour. An error that is no answer of the endpoint (an HTTP page, Tor, a timeout) while the MN-5 rule is
+/// read never stops it: asked again after retry_wait, with no bound, until the endpoint answers; it starts only on a
+/// real answer (21 600: V3Mn5; a JSON-RPC revert: V3Tn1), and an answer that is no rule this build knows still
+/// stops it at once. Never a rule guessed.
+#[test]
+fn the_mn5_rule_is_asked_again_until_the_endpoint_answers_never_guessed() {
+    let page = || {
+        anyhow::Error::new(crate::rpc::HttpRefusal { url: "https://base.example.org".into(), status_line: "http/1.1 503 service unavailable".into(), body: b"<html>cloudflare</html>".to_vec() })
+    };
+    let word = |v: u64| u256::to_be(&u256::from_u64(v)).to_vec();
+    let run = |answers: Vec<anyhow::Result<Vec<u8>>>| {
+        let mut answers = answers.into_iter();
+        let mut asked = 0usize;
+        let mut said = Vec::new();
+        let r = mn5_rule_asked(&mut || { asked += 1; answers.next().expect("asked past the answers") }, std::time::Duration::ZERO, &mut |l| said.push(l.to_string()));
+        (r, asked, said)
+    };
+    let (r, asked, said) = run(vec![Err(page()), Err(page()), Err(page()), Err(page()), Ok(word(MN5_MAX_ELAPSED))]);
+    assert!(matches!(r, Ok(Mn5Rule::V3Mn5)), "{r:?} {said:?}");
+    assert_eq!(asked, 5);
+    assert_eq!(said.len(), 4, "each failure said: {said:?}");
+    let revert = anyhow::Error::new(crate::rpc::RpcErrorAnswer { said: "eth_call: execution reverted".into(), message: "execution reverted".into() });
+    let (r, asked, _) = run(vec![Err(page()), Err(revert)]);
+    assert!(matches!(r, Ok(Mn5Rule::V3Tn1)) && asked == 2, "{r:?}");
+    let (r, asked, _) = run(vec![Ok(word(7))]);
+    assert!(r.is_err() && asked == 1, "an answer that is no known rule stops it at once: {r:?}");
+}

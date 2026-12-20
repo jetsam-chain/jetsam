@@ -278,6 +278,25 @@ pub fn mn5_rule_from(answer: anyhow::Result<Vec<u8>>) -> Result<Mn5Rule, String>
     }
 }
 
+/// The lead (20/12): the bridge's MN-5 rule as jg-relay starts, asked with `ask` until the endpoint answers. An error
+/// that is no answer of the endpoint (an HTTP page, Tor, a timeout) is said and asked again after
+/// `retry_wait(pause, n)`, with no bound (r1's guard restarts it at most 3 times an hour); a real answer gives its rule
+/// ([`mn5_rule_from`]): a word this build knows, a JSON-RPC revert (the rule of before), or no rule (an error, no
+/// start). Never a rule guessed.
+pub fn mn5_rule_asked(ask: &mut dyn FnMut() -> anyhow::Result<Vec<u8>>, pause: std::time::Duration, say: &mut dyn FnMut(&str)) -> Result<Mn5Rule, String> {
+    let mut failed = 0usize;
+    loop {
+        match ask() {
+            Err(e) if e.downcast_ref::<crate::rpc::RpcErrorAnswer>().is_none() => {
+                failed += 1;
+                say(&format!("MN5_MAX_ELAPSED() not read (failure {failed} in a row, no answer of the endpoint): {e:#}: asked again"));
+                std::thread::sleep(crate::snapshot::retry_wait(pause, failed));
+            }
+            answer => return mn5_rule_from(answer),
+        }
+    }
+}
+
 /// BRIDGE2 (MN5CT §9 S1): the rule of the bridge from its answer to `eth_call MN5_MAX_ELAPSED()` (its 32-byte word,
 /// or the error the endpoint answered, as text): a revert (no such getter: the bridge of before) is `V3Tn1`; 21 600
 /// is `V3Mn5`; any other value, an empty answer (no code there), or an error that is no revert (the endpoint not

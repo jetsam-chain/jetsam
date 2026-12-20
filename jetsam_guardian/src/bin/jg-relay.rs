@@ -1689,9 +1689,10 @@ fn run() -> anyhow::Result<()> {
         }),
     };
     // BRIDGE2 (MN5CT §9 S1): MN-5 is judged by the bridge's own rule, read from it (a bridge without the getter: the
-    // rule of before; an unknown answer: no start)
+    // rule of before; an unknown answer: no start); the lead (20/12): no answer of the endpoint is asked again (30 s
+    // times the failures in a row, 300 s at most), never a start on a rule guessed
     let bridge_hex = hex0x(&jetsam_guardian::fill::parse20(&cfg.l1_bridge)?);
-    let mn5_rule = relayer::mn5_rule_from(l1.call(&bridge_hex, &l1::selector("MN5_MAX_ELAPSED()"))).map_err(|e| anyhow::anyhow!("the bridge {bridge_hex}: {e}: jg-relay does not start"))?;
+    let mn5_rule = relayer::mn5_rule_asked(&mut || l1.call(&bridge_hex, &l1::selector("MN5_MAX_ELAPSED()")), Duration::from_secs(30), &mut |l| log(l)).map_err(|e| anyhow::anyhow!("the bridge {bridge_hex}: {e}: jg-relay does not start"))?;
     log(mn5_rule.describe());
     if let Some(n) = cfg.prover.max_new_headers {
         log(&format!("max_new_headers {n}: at most {n} new blocks a point unless MN-5 asks more (C1-a), a point as soon as the last one is accepted while more are behind (C1-b)"));
