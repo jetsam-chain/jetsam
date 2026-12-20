@@ -1623,6 +1623,45 @@ fn a_prescan_until_a_block_stops_there_and_refuses_a_block_not_final_or_already_
     assert!(e.contains("--until-block") && e.contains("already read"), "{e}");
 }
 
+/// The audit U-03 (the lead, 20/12): a prescan compares, at its end, the logs each endpoint kept on the blocks they
+/// all read. One endpoint answered a window without one Transfer (HTTP 200): the prescan ends in an error that names
+/// both endpoints and the first window of 10 000 blocks where they differ, never "read up to its finalized block" for
+/// both without a word; the states are kept as they are.
+#[test]
+fn a_prescan_whose_endpoints_kept_different_logs_ends_in_an_error_naming_them_and_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 3_900;
+    }
+    e1.logs.retain(|(b, _)| *b != 1_102);
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    let e = format!("{:#}", r.err().unwrap_or_else(|| panic!("no error: {said:?}")));
+    assert!(e.contains("--base[0]") && e.contains("--base[1]") && e.contains("blocks 1000..=3900") && e.contains("different logs"), "{e}");
+    for name in ["--base[0]", "--base[1]"] {
+        assert_eq!(kept_state(&dir.path().join("scan"), name).1.state.next, 3_901, "{name}: its state kept");
+    }
+}
+
+/// The audit U-03 (the lead, 20/12): the comparison covers the blocks every endpoint read (from the first block to the
+/// lowest end), never more: an endpoint behind (2 000) and a Transfer the other one alone read above it (3 500) agree on
+/// 1 000..=2 000 and its 3 Transfer.
+#[test]
+fn compare_states_covers_the_blocks_every_endpoint_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    (e0.finalized, e1.finalized) = (3_900, 2_000);
+    e0.logs.push((3_500, transfer_log(3_500, 0, holder(1), holder(2), 5)));
+    e0.logs.sort_by_key(|(b, _)| *b);
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![3_900, 2_000]);
+    let names = vec!["--base[0]".to_string(), "--base[1]".to_string()];
+    assert_eq!(compare_states(&dir.path().join("scan"), &names, &kept).unwrap(), (FROM, 2_000, 3));
+    assert!(said.iter().any(|l| l.contains("agree on blocks 1000..=2000")), "{said:?}");
+}
+
 /// The audit U-01 (the lead, 20/12): an endpoint that says a finalized block below the end of its state (one server
 /// behind another under one URL) refuses nothing: the prescan asks again, gives up after PRESCAN_TRIES failures in a
 /// row, its state byte for byte as it was, not one eth_getLogs asked.

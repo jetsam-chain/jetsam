@@ -335,7 +335,72 @@ pub fn prescan(endpoints: &[(String, &(dyn BaseRpc + Sync))], w: &Wanted, pause:
     });
     let failed: Vec<String> = read.iter().filter_map(|r| r.as_ref().err().map(|e| format!("{e:#}"))).collect();
     anyhow::ensure!(failed.is_empty(), "prescan: {}", failed.join("; "));
+    // the audit U-03 (the lead, 20/12): the kept scans compared now, never first at B
+    if endpoints.len() > 1 {
+        let names: Vec<String> = endpoints.iter().map(|(n, _)| n.clone()).collect();
+        let (lo, hi, n) = compare_states(dir, &names, w)?;
+        say(&format!("PRESCAN the endpoints' kept scans agree on blocks {lo}..={hi}: the same logs, {n} Transfer"));
+    }
     Ok(read.into_iter().filter_map(Result::ok).collect())
+}
+
+/// The audit U-03 (the lead, 20/12): the endpoints' kept scans (`--scan-state`) compared on the blocks they all read,
+/// from the first block to the lowest end: the same Transfer, GenesisSupplyRecorded and BridgeGenesis logs, or an
+/// error that names two endpoints and the first window of [`BUILD_WINDOW`] blocks where they differ. Each state checked
+/// first: its sha256, bound to `w`'s chain, contracts and first block and to its endpoint. Nothing is read from the
+/// endpoints, nothing written. Ok: the first and the last block compared, the Transfer logs there.
+pub fn compare_states(dir: &std::path::Path, names: &[String], w: &Wanted) -> anyhow::Result<(u64, u64, usize)> {
+    let mut states = Vec::with_capacity(names.len());
+    for name in names {
+        let path = crate::snapshot::state_path(dir, name);
+        let bytes = std::fs::read(&path).map_err(|e| anyhow::anyhow!("Base endpoint {name}: its state {}: {e}", path.display()))?;
+        let f: crate::snapshot::ScanStateFile = serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("Base endpoint {name}: its state {}: unreadable ({e})", path.display()))?;
+        let s = f.state;
+        anyhow::ensure!(s.sha256() == f.sha256, "Base endpoint {name}: its state {}: its sha256 is not the sha256 of its content", path.display());
+        anyhow::ensure!(
+            s.chain_id == w.chain_id && s.token == w.old_wjtm && s.old_bridge == w.old_bridge && s.minter == w.minter && s.bridge == w.bridge && s.from == w.from_block && s.endpoint == *name,
+            "Base endpoint {name}: its state {} is bound to another chain, other contracts, another first block or another endpoint than the ones given",
+            path.display()
+        );
+        states.push((name, s));
+    }
+    let from = w.from_block;
+    let end = states.iter().map(|(_, s)| s.next).min().ok_or_else(|| anyhow::anyhow!("no state to compare"))?;
+    anyhow::ensure!(end > from, "a state read no block yet: nothing to compare");
+    // each state's logs below `end`, in chain order
+    let logs = |s: &crate::snapshot::ScanState| -> Vec<(u64, String)> {
+        let mut v: Vec<(u64, String)> = s.transfers.iter().filter(|t| t.block < end).map(|t| (t.block, format!("{t:?}"))).collect();
+        v.extend(s.records.iter().filter(|r| r.block < end).map(|r| (r.block, format!("{r:?}"))));
+        v.extend(s.genesis.iter().filter(|g| **g < end).map(|g| (*g, format!("BridgeGenesis {g}"))));
+        v.sort();
+        v
+    };
+    let (first_name, first_state) = &states[0];
+    let first_logs = logs(first_state);
+    for (name, s) in &states[1..] {
+        let l = logs(s);
+        if l == first_logs {
+            continue;
+        }
+        let at = first_logs
+            .iter()
+            .zip(&l)
+            .find(|(a, b)| a != b)
+            .map(|(a, b)| a.0.min(b.0))
+            .or_else(|| first_logs.get(l.len()).or_else(|| l.get(first_logs.len())).map(|x| x.0))
+            .expect("two lists that differ");
+        let lo = from + (at - from) / BUILD_WINDOW * BUILD_WINDOW;
+        let hi = lo.saturating_add(BUILD_WINDOW - 1).min(end - 1);
+        let count = |v: &[(u64, String)]| v.iter().filter(|(b, _)| (lo..=hi).contains(b)).count();
+        anyhow::bail!(
+            "the Base endpoints {first_name} and {name} kept different logs in blocks {lo}..={hi} (the first window of {BUILD_WINDOW} blocks \
+             where they differ, first at block {at}): {first_name} {} logs there, {name} {}; which one is right is not known from two: keep \
+             both states as they are, and read one endpoint's scan again from its first block into another --scan-state, or a third endpoint",
+            count(&first_logs),
+            count(&l)
+        );
+    }
+    Ok((from, end - 1, first_state.transfers.iter().filter(|t| t.block < end).count()))
 }
 
 /// One endpoint of [`prescan`]: its chain checked, its finalized block read, its scan resumed from its state (or from
@@ -931,8 +996,9 @@ pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <ur
      jg-snapshot prescan --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
      --minter <0x…> --bridge <0x…> --from-block <n> --scan-state <dir> [--chain-id <id>] [--log-window <n>] [--until-block <U>, below each endpoint's finalized block: read up to U, bound to U]: build's scan \
      of the old wJTM's logs read up to each endpoint's finalized block into <dir> (eth_chainId, the finalized block and \
-     eth_getLogs only: the minter and the bridge need not be deployed yet), for the build at B to resume; never run while \
-     a build on the same <dir> runs\n\
+     eth_getLogs only: the minter and the bridge need not be deployed yet), for the build at B to resume, then the kept \
+     scans compared on the blocks they all read (an error if they differ); never run while a build on the same <dir> runs; \
+     [--compare-only]: that comparison alone, nothing read from the endpoints\n\
      jg-snapshot collect --snapshot <file> --config <jg-snapshot.toml> --base <url> --base <url> [--base <url>…, each on another host]\n\
      jg-snapshot deposit --snapshot <file> --base <url> --base <url> [--base <url>…, each on another host] [--send [--mainnet] \
      --config <jg-snapshot.toml> --state-dir <dir>]\n\
@@ -1110,6 +1176,13 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 until_block: a.value("--until-block").map(|u| u.parse()).transpose().map_err(|_| anyhow::anyhow!("--until-block: not a number"))?,
             };
             let urls = a.values("--base");
+            // the audit U-03 (the lead, 20/12): --compare-only compares the kept scans, nothing read from the endpoints
+            if a.has("--compare-only") {
+                anyhow::ensure!(urls.len() >= 2, "--compare-only: two --base at least");
+                let (lo, hi, n) = compare_states(w.scan_state.as_deref().expect("--scan-state given"), &urls, &w)?;
+                say(&format!("COMPARED: the endpoints' kept scans agree on blocks {lo}..={hi}: the same logs, {n} Transfer (nothing read from the endpoints)"));
+                return Ok(());
+            }
             // F-04: the same endpoints as the build at B will read (the state is bound to each URL as given)
             crate::fast_run::check_base_rpcs(&urls, &|u: &str| crate::l1::hex_u64(&crate::l1::L1::via(u, egress).rpc("eth_chainId", json!([]))?), chain_id)
                 .map_err(|e| anyhow::anyhow!("--base (checked as fast-run's): {e:#}"))?;
