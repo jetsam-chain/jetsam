@@ -1127,6 +1127,27 @@ pub fn no_code_at(rpc: &dyn BaseRpc, contracts: &[[u8; 20]], at: u64) -> Result<
     Ok(())
 }
 
+/// The wait after the `n`-th failure in a row: `pause` times n, at most 10 times (the lead, 20/12: an endpoint that
+/// refuses a Tor exit for minutes is asked again through the next circuits; Tor keeps one ~10 min).
+pub fn retry_wait(pause: Duration, n: usize) -> Duration {
+    pause * n.clamp(1, 10) as u32
+}
+
+/// The lead (19/12, after the Sepolia rehearsal): an endpoint's refusal of an `eth_getLogs` over too many blocks, read
+/// on the error's root cause (the block numbers of its context aside): HTTP 413 (https://sepolia.base.org: "limited to
+/// a 200 range", -32614), a "range" in the message, "requested blocks" (thirdweb, -32005: "Maximum allowed number of
+/// requested blocks is 1000"), "query returned more than" (too many logs); never a rate limit (429, "rate limit").
+/// (Moved here on 20/12: the co-signer's Scanner reads it too.)
+pub fn range_too_large(e: &anyhow::Error) -> bool {
+    let said = e.root_cause().to_string().to_ascii_lowercase();
+    let range = said.contains("http/1.1 413")
+        || said.contains("http/1.0 413")
+        || said.contains("range")
+        || said.contains("requested blocks")
+        || said.contains("query returned more than");
+    range && !said.contains("429") && !said.contains("rate limit")
+}
+
 /// What the scanner is set to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanConfig {
@@ -1164,7 +1185,13 @@ type EndpointKeep = (PathBuf, String, fn(&str));
 
 fn run_endpoint(e: &Endpoint, cfg: &ScanConfig, stop: &AtomicBool, keep: Option<EndpointKeep>) {
     let mut kept: Option<StateFile> = None;
+    let mut failed = 0usize;
     while !stop.load(Ordering::SeqCst) {
+        // the window before this pass (the one it is set to, before its first pass) and how far it had read
+        let before = Some(e.scan.get().map_or((cfg.window, 0), |s| {
+            let s = lock(s);
+            (s.window, s.next)
+        }));
         let pass = (|| -> anyhow::Result<Pass> {
             if e.scan.get().is_none() {
                 let w = watched_of(&*e.rpc, cfg.chain_id, &cfg.minter, &cfg.bridge)?;
@@ -1191,6 +1218,7 @@ fn run_endpoint(e: &Endpoint, cfg: &ScanConfig, stop: &AtomicBool, keep: Option<
                 log(&format!("snapshot scan {}: its state not written: {err:#}", e.name));
             }
         }
+        let pass_failed = pass.is_err();
         let wait = match pass {
             Ok(Pass::Stopped) => {
                 *lock(&e.last_error) = None;
@@ -1206,11 +1234,26 @@ fn run_endpoint(e: &Endpoint, cfg: &ScanConfig, stop: &AtomicBool, keep: Option<
             }
             Err(err) => {
                 *lock(&e.last_error) = Some(format!("{err:#}"));
+                // the lead (20/12): only a refusal of the range halves the window for good (advance halved it); a pass
+                // that read on before it failed starts the count of failures in a row again
+                if let (Some((window, next)), Some(scan)) = (before, e.scan.get()) {
+                    let mut s = lock(scan);
+                    if !range_too_large(&err) {
+                        s.window = window;
+                    }
+                    if s.next > next {
+                        failed = 0;
+                    }
+                }
+                failed += 1;
                 true
             }
         };
+        if !pass_failed {
+            failed = 0;
+        }
         if wait {
-            let until = std::time::Instant::now() + cfg.pause;
+            let until = std::time::Instant::now() + if failed > 0 { retry_wait(cfg.pause, failed) } else { cfg.pause };
             while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(50).min(cfg.pause));
             }

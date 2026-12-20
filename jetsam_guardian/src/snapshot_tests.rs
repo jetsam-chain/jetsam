@@ -1060,3 +1060,25 @@ fn a_state_written_by_the_sepolia_prescan_of_312af40_is_resumed_as_it_is() {
     assert!(said.iter().any(|l| l.contains("resumed")) && !said.iter().any(|l| l.contains("REFUSED")), "{said:?}");
     assert_eq!((scan.next, scan.window), (60_929_869 - OVERLAP, 200), "{said:?}");
 }
+
+/// The lead's decision (20/12; measured on the prescans: advance halves the window on any error, for good): the
+/// co-signer's Scanner, which runs between the deployment and B, puts its window back after a failure that is not a
+/// refusal of the range (here three 429), so it reads on at the window it was given; it waits `pause` times the
+/// failures in a row (at most 10 times), and a pass that read on starts that count again.
+#[test]
+fn a_scanner_keeps_its_window_through_failures_that_are_not_range_refusals() {
+    let cfg = ScanConfig { chain_id: 8453, minter: MINTER, bridge: BRIDGE, from: FROM, window: 10_000, pause: Duration::from_millis(5) };
+    let m = Arc::new(Mock::new(honest_logs(), 32_000, 2_500));
+    lock(&m.w).fail_logs = 3;
+    let scanner = Scanner::spawn(vec![("base_rpcs[0]".to_string(), m.clone() as Arc<dyn BaseRpc + Send + Sync>)], cfg).unwrap();
+    let t0 = std::time::Instant::now();
+    while scanner.read_to() != vec![Some(32_000)] && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(scanner.read_to(), vec![Some(32_000)], "{}", scanner.status());
+    let windows = lock(&m.w).windows.clone();
+    let read: Vec<(u64, u64)> = windows[3..].to_vec();
+    assert_eq!(read, vec![(1_000, 10_999), (11_000, 20_999), (21_000, 30_999), (31_000, 32_000)], "the window of 10 000 blocks kept: {windows:?}");
+    assert_eq!(crate::snapshot::retry_wait(Duration::from_secs(30), 3), Duration::from_secs(90));
+    assert_eq!(crate::snapshot::retry_wait(Duration::from_secs(30), 25), Duration::from_secs(300));
+}

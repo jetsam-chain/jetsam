@@ -33,7 +33,7 @@ use serde_json::json;
 
 use crate::base_capture::BaseRpc;
 use crate::cosign::{Refusal, Response, SnapshotRootRequest};
-use crate::snapshot::{EndpointAtB, LogScan, RootSnapshot, ScanBinding, StateFile, DEADLINE_MAX_SECS};
+use crate::snapshot::{range_too_large, EndpointAtB, LogScan, RootSnapshot, ScanBinding, StateFile, DEADLINE_MAX_SECS};
 
 #[cfg(test)]
 #[path = "snapshot_tool_tests.rs"]
@@ -281,7 +281,7 @@ pub const PRESCAN_PAUSE: std::time::Duration = std::time::Duration::from_secs(30
 /// The wait after the `n`-th failure in a row of a prescan endpoint: `pause` times n, at most 10 times (the lead, 20/12:
 /// an endpoint that refuses a Tor exit for minutes is asked again through the next circuits; Tor keeps one ~10 min).
 pub fn prescan_wait(pause: std::time::Duration, n: usize) -> std::time::Duration {
-    pause * n.clamp(1, 10) as u32
+    crate::snapshot::retry_wait(pause, n)
 }
 
 /// `prescan` (the lead, 20/12; see the module): each endpoint's scan of the old wJTM's logs read up to its finalized
@@ -854,20 +854,6 @@ pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <ur
      every command: [--egress onion|clearnet, onion] [--tor-socks <ip:port>, 127.0.0.1:9050]";
 
 struct Args<'a>(&'a [String]);
-
-/// The lead (19/12, after the Sepolia rehearsal): an endpoint's refusal of an `eth_getLogs` over too many blocks, read
-/// on the error's root cause (the block numbers of its context aside): HTTP 413 (https://sepolia.base.org: "limited to
-/// a 200 range", -32614), a "range" in the message, "requested blocks" (thirdweb, -32005: "Maximum allowed number of
-/// requested blocks is 1000"), "query returned more than" (too many logs); never a rate limit (429, "rate limit").
-fn range_too_large(e: &anyhow::Error) -> bool {
-    let said = e.root_cause().to_string().to_ascii_lowercase();
-    let range = said.contains("http/1.1 413")
-        || said.contains("http/1.0 413")
-        || said.contains("range")
-        || said.contains("requested blocks")
-        || said.contains("query returned more than");
-    range && !said.contains("429") && !said.contains("rate limit")
-}
 
 /// `--log-window <n>`: the blocks of build's first `eth_getLogs`, [`crate::snapshot::LOGS_WINDOW_FLOOR`] to
 /// [`BUILD_WINDOW`]; absent: [`BUILD_WINDOW`].
