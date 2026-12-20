@@ -670,6 +670,23 @@ fn a_signature_of_an_unexpected_key_is_refused() {
     assert!(c.result.is_err() && g.signatures.is_empty());
 }
 
+/// The audit U-06 (the lead, 20/12): a co-signer whose clock says the deadline is near (EXPIRED) stops only its own
+/// signature: it is set aside, never asked again, and the others sign (four co-signers, QUORUM() 3).
+#[test]
+fn a_cosigner_whose_clock_says_the_deadline_is_near_is_set_aside_and_the_others_sign() {
+    let mut f = file_of(3);
+    let digest = f.digest;
+    let k: Vec<HotKey> = [[0x11u8; 32], [0x22; 32], [0x33; 32], [0x44; 32]].iter().map(|k| HotKey::from_bytes(k).unwrap()).collect();
+    let c = collect_on(&mut f, &k, &listed(), 3, &mut |i, n| match (i, n) {
+        (1, _) => Ok(refused("EXPIRED deadline: passed or less than 600 s away at this co-signer's clock")),
+        (2, 1) => Ok(refused("NOT_READY before R: this node's tip 73000 is below the switch height 73920")),
+        _ => Ok(signed_by(&k[i], &digest)),
+    });
+    assert!(c.result.is_ok(), "{:?}", c.result);
+    assert_eq!(c.asked, vec![1, 1, 2, 1], "the EXPIRED co-signer asked once");
+    assert_eq!(f.signatures.len(), 3);
+}
+
 /// Collect: a MISMATCH (the request is not what that co-signer's Base says at B) stops the collection at once: the
 /// field said, no other co-signer asked after it, no wait, nothing written.
 #[test]

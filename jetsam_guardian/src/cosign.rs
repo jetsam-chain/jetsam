@@ -84,6 +84,9 @@ pub fn signer_of(digest: &[u8; 32], sig: &[u8; 65]) -> anyhow::Result<[u8; 20]> 
 pub enum Refusal {
     NotReady(String),
     Mismatch(&'static str),
+    /// The audit U-06 (the lead, 20/12): read on this co-signer's own clock (a root's deadline near): the collection
+    /// sets this co-signer aside, it never stops for it.
+    Expired(&'static str),
 }
 
 impl Refusal {
@@ -91,6 +94,7 @@ impl Refusal {
         match self {
             Refusal::NotReady(why) => format!("NOT_READY {why}"),
             Refusal::Mismatch(field) => format!("MISMATCH {field}"),
+            Refusal::Expired(field) => format!("EXPIRED {field}"),
         }
     }
 }
@@ -458,7 +462,7 @@ pub fn answer_root(
     };
     // the lead (20/12): never a signature depositRoot could not use (it reverts SnapshotExpired after the deadline)
     if !crate::snapshot::deadline_open(s.deadline, now) {
-        return Response::refused(Refusal::Mismatch("deadline: passed or less than 600 s away").code());
+        return Response::refused(Refusal::Expired("deadline: passed or less than 600 s away at this co-signer's clock").code());
     }
     let read = match base(s.base_block) {
         Ok(read) => read,

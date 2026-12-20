@@ -663,7 +663,8 @@ pub fn contracts_at(endpoints: &[(&str, &dyn BaseRpc)], holders: &[[u8; 20]], b:
 /// after round, until `quorum` signatures of distinct expected signers over the file's digest are held; written into
 /// `f` (by signer ascending). NOT_READY, or a co-signer that does not answer: asked again after `wait` (15 s, doubled,
 /// at most 300 s) up to [`COLLECT_DEADLINE_MARGIN_SECS`] before the deadline (`now()`); MISMATCH: stopped at once (the
-/// field said); a signature that is not its signer's over the digest: that co-signer set aside. The team lead (19/12):
+/// field said); EXPIRED (that co-signer's clock says the deadline is near, the audit U-06) or a signature that is not
+/// its signer's over the digest: that co-signer set aside. The team lead (19/12):
 /// `bridge_signers` and `quorum` are the new bridge's `signers()` and `QUORUM()` at B ([`bridge_signers_at`]): a
 /// co-signer whose key is not one of them, or fewer co-signers than `quorum`, stops the collection before anyone is
 /// asked.
@@ -727,6 +728,13 @@ pub fn collect(
             match &answer.refusal {
                 Some(r) if r.starts_with("MISMATCH") => {
                     anyhow::bail!("{} refused: {r}: the request is not what its Base says at block {}: collection stopped", names[i], f.request.base_block)
+                }
+                // the audit U-06 (the lead, 20/12): read on that co-signer's clock: it alone is set aside
+                Some(r) if r.starts_with("EXPIRED") => {
+                    last[i] = format!("{} refused: {r}", names[i]);
+                    say(&format!("{}: set aside", last[i]));
+                    aside[i] = true;
+                    continue;
                 }
                 Some(r) => {
                     last[i] = format!("{} refused: {r}", names[i]);

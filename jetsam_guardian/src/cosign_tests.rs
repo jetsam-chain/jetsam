@@ -764,7 +764,10 @@ fn a_root_whose_deadline_is_passed_or_less_than_600_s_away_is_never_signed() {
     let ok = root_req();
     let at = |now| answer_root(&key, 8453, &bridge, 100, Some(50), true, &ok, &mut green_a, &mut base_at, now);
     let margin = crate::snapshot::DEADLINE_MARGIN_SECS;
-    assert_eq!(at(ok.deadline - margin).refusal.as_deref(), Some("MISMATCH deadline: passed or less than 600 s away"));
-    assert_eq!(at(ok.deadline + 1).refusal.as_deref(), Some("MISMATCH deadline: passed or less than 600 s away"));
+    // the audit U-06 (the lead, 20/12): its own kind, read on this co-signer's clock: the collection sets this
+    // co-signer aside, never stops for it
+    let expired = Some("EXPIRED deadline: passed or less than 600 s away at this co-signer's clock");
+    assert_eq!(at(ok.deadline - margin).refusal.as_deref(), expired);
+    assert_eq!(at(ok.deadline + 1).refusal.as_deref(), expired);
     assert!(at(ok.deadline - margin - 1).signature.is_some());
 }
