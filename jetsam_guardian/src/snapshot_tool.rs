@@ -120,6 +120,8 @@ pub struct Wanted {
     /// `--scan-state <dir>`: each endpoint's scan kept there between runs ([`crate::snapshot::StateFile`]); None: read
     /// from the first block at each run.
     pub scan_state: Option<std::path::PathBuf>,
+    /// prescan only: `--until-block U`, each endpoint's scan read up to U (below its finalized block) and bound to U.
+    pub until_block: Option<u64>,
 }
 
 /// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
@@ -326,9 +328,22 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
             Err(e) => failure(e)?,
         }
     };
+    // the lead (20/12): --until-block U, below the finalized block, is the block the state is read to and bound to
+    let finalized_now = fin;
+    let fin = match w.until_block {
+        Some(u) => {
+            anyhow::ensure!(u < fin, "Base endpoint {name}: --until-block {u} is not below its finalized block {fin}");
+            u
+        }
+        None => fin,
+    };
     let watched = crate::snapshot::Watched { token: w.old_wjtm, old_bridge: w.old_bridge, minter: w.minter, bridge: w.bridge };
     let mut file = StateFile::new(dir, ScanBinding { chain_id: w.chain_id, watched, from: w.from_block, endpoint: name.to_string() });
-    let mut first = file.start_relinking(w.log_window, Some(fin), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| tell(l));
+    // resumed against the endpoint's finalized block (a state read past U is refused below, never dropped)
+    let mut first = file.start_relinking(w.log_window, Some(finalized_now), &|at| crate::snapshot::no_code_at(rpc, &[w.minter, w.bridge], at), &mut |l| tell(l));
+    if let Some(u) = w.until_block {
+        anyhow::ensure!(first.next <= u + 1, "Base endpoint {name}: --until-block {u}: its state already read up to block {}", first.next - 1);
+    }
     first.finalized = Some(fin);
     let scan = std::sync::Mutex::new(first);
     let keep = |file: &mut StateFile| {
@@ -845,7 +860,7 @@ pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <ur
      blocks only): a later run reads again the 1000 blocks before it and the blocks after; the bulk can be read days \
      before the pause by a run with a --block already final (that run's file may be refused: its scan is kept all the same)]\n\
      jg-snapshot prescan --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
-     --minter <0x…> --bridge <0x…> --from-block <n> --scan-state <dir> [--chain-id <id>] [--log-window <n>]: build's scan \
+     --minter <0x…> --bridge <0x…> --from-block <n> --scan-state <dir> [--chain-id <id>] [--log-window <n>] [--until-block <U>, below each endpoint's finalized block: read up to U, bound to U]: build's scan \
      of the old wJTM's logs read up to each endpoint's finalized block into <dir> (eth_chainId, the finalized block and \
      eth_getLogs only: the minter and the bridge need not be deployed yet), for the build at B to resume; never run while \
      a build on the same <dir> runs\n\
@@ -1021,6 +1036,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 code_batch: CODE_BATCH,
                 log_window: log_window(&a)?,
                 scan_state: Some(std::path::PathBuf::from(state)),
+                until_block: a.value("--until-block").map(|u| u.parse()).transpose().map_err(|_| anyhow::anyhow!("--until-block: not a number"))?,
             };
             let urls = a.values("--base");
             // F-04: the same endpoints as the build at B will read (the state is bound to each URL as given)
@@ -1050,6 +1066,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 code_batch: code_batch(&a)?,
                 log_window: log_window(&a)?,
                 scan_state: a.value("--scan-state").map(std::path::PathBuf::from),
+                until_block: None,
             };
             let urls = a.values("--base");
             // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at

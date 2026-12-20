@@ -216,7 +216,7 @@ impl BaseRpc for Down {
 }
 
 fn wanted() -> Wanted {
-    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None }
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None, until_block: None }
 }
 
 fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
@@ -1532,4 +1532,36 @@ fn a_prescan_endpoint_grows_its_window_up_to_what_it_serves() {
     let served: Vec<u64> = logs_asked(&e1).iter().map(|(f, t)| t - f + 1).filter(|n| *n <= 200).collect();
     assert!(served.iter().filter(|n| **n == 200).count() * 2 > served.len(), "the 200-block endpoint reads at 200 mostly");
     assert_eq!(kept_state(&dir.path().join("scan"), "--base[1]").1.state.next, 800_001);
+}
+
+/// The lead (20/12, for the rehearsal of rule (iii) on Sepolia and for G0's last pass before (a)): `--until-block U`
+/// stops each endpoint's prescan at U, its state bound to U as its finalized block (the block (iii) reads eth_getCode
+/// at), not one eth_getLogs above U; refused when U is not below an endpoint's finalized block, and refused on a state
+/// already read past U.
+#[test]
+fn a_prescan_until_a_block_stops_there_and_refuses_a_block_not_final_or_already_read_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), until_block: Some(500_000), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 800_000;
+    }
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![500_000, 500_000]);
+    for e in [&e0, &e1] {
+        assert_eq!(logs_asked(e).iter().map(|(_, t)| *t).max(), Some(500_000), "not one eth_getLogs above U");
+    }
+    let s = kept_state(&dir.path().join("scan"), "--base[0]").1.state;
+    assert_eq!((s.next, s.finalized), (500_001, 500_000));
+    // U not below the finalized block: refused, nothing read
+    let (f0, f1) = (base(3), base(3));
+    let fin = f0.finalized;
+    let (r, _) = prescan_said(&f0, &f1, &Wanted { until_block: Some(fin), scan_state: Some(dir.path().join("other")), ..kept.clone() });
+    let e = format!("{:#}", r.unwrap_err());
+    assert!(e.contains("--until-block") && e.contains("not below"), "{e}");
+    assert!(logs_asked(&f0).is_empty());
+    // a state already read past U: refused (its bound would be false)
+    let (r, _) = prescan_said(&e0, &e1, &Wanted { until_block: Some(400_000), ..kept.clone() });
+    let e = format!("{:#}", r.unwrap_err());
+    assert!(e.contains("--until-block") && e.contains("already read"), "{e}");
 }
