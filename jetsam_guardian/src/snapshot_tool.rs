@@ -348,7 +348,10 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
             Ok(_) => {
                 failed.set(0);
                 keep(&mut file);
-                let s = scan.lock().unwrap_or_else(|p| p.into_inner());
+                let mut s = scan.lock().unwrap_or_else(|p| p.into_inner());
+                // the lead's priority (20/12): each endpoint finds its own window; a batch read doubles it (at most
+                // BUILD_WINDOW), a refusal of the range halves it (advance)
+                s.window = s.window.saturating_mul(2).min(BUILD_WINDOW);
                 tell(&format!("read up to block {} of {fin} ({} blocks a window, {} Transfer)", s.next - 1, s.window, s.transfers.len()));
             }
             Err(e) if range_too_large(&e) && window > crate::snapshot::LOGS_WINDOW_FLOOR => {

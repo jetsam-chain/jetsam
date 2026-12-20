@@ -1508,3 +1508,28 @@ fn a_prescan_counts_only_the_failures_with_nothing_read_between_them() {
     assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {:?}", said.iter().rev().take(3).collect::<Vec<_>>())), vec![3_900, 3_900]);
     assert!(logs_asked(&e0).iter().filter(|(f, t)| t - f + 1 == 100).count() > PRESCAN_TRIES, "more failures than PRESCAN_TRIES in all");
 }
+
+/// The lead's priority (20/12; measured over one hour: publicnode serves 10 000 blocks a request but read at the
+/// shared --log-window of 100 behind drpc, which serves 100): each prescan endpoint finds its own window. After a batch
+/// of windows read, its window doubles (at most BUILD_WINDOW); a refusal of the range halves it. An endpoint that
+/// serves any range reads at 10 000 blocks; one that serves 200 at most reads at 200 (and a refusal now and then).
+#[test]
+fn a_prescan_endpoint_grows_its_window_up_to_what_it_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 800_000;
+    }
+    e1.max_logs_range = Some(200);
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![800_000, 800_000]);
+    let widest = |e: &Base| logs_asked(e).iter().map(|(f, t)| t - f + 1).max().unwrap_or(0);
+    assert_eq!(widest(&e0), BUILD_WINDOW, "the endpoint that serves any range grew to 10 000 blocks");
+    // 7 batches of 50 windows to grow from 100 to 10 000 blocks (635 000 blocks), then windows of 10 000: 367 requests
+    // instead of 7 990 at 100 blocks
+    assert!(logs_asked(&e0).len() < 400, "{} requests for 799 000 blocks", logs_asked(&e0).len());
+    let served: Vec<u64> = logs_asked(&e1).iter().map(|(f, t)| t - f + 1).filter(|n| *n <= 200).collect();
+    assert!(served.iter().filter(|n| **n == 200).count() * 2 > served.len(), "the 200-block endpoint reads at 200 mostly");
+    assert_eq!(kept_state(&dir.path().join("scan"), "--base[1]").1.state.next, 800_001);
+}
