@@ -475,3 +475,17 @@ fn the_cosigners_l1tx_never_sends() {
     assert!(matches!(L1Tx::None.recover(&l1).unwrap(), Recovered::Nothing));
     assert_eq!(L1Tx::None.pending_label(), None);
 }
+
+/// The audit U-07 (the lead, 20/12): a broadcast is taken as done ("already known") only on the endpoint's JSON-RPC
+/// answer, never on the body of an HTTP error page.
+#[test]
+fn a_broadcast_is_taken_as_done_only_on_the_endpoints_json_rpc_answer() {
+    let page = anyhow::Error::new(crate::rpc::HttpRefusal {
+        url: "https://base.example.org".into(),
+        status_line: "http/1.1 502 bad gateway".into(),
+        body: b"upstream: already known".to_vec(),
+    });
+    assert!(!already_held(&page));
+    let answer = anyhow::Error::new(crate::rpc::RpcErrorAnswer { said: "eth_sendRawTransaction: already known".into(), message: "already known".into() });
+    assert!(already_held(&answer.context("broadcast")));
+}

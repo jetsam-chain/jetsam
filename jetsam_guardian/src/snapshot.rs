@@ -1203,19 +1203,13 @@ pub fn retry_wait(pause: Duration, n: usize) -> Duration {
     pause * n.clamp(1, 10) as u32
 }
 
-/// The lead (19/12, after the Sepolia rehearsal): an endpoint's refusal of an `eth_getLogs` over too many blocks, read
-/// on the error's root cause (the block numbers of its context aside): HTTP 413 (https://sepolia.base.org: "limited to
-/// a 200 range", -32614), a "range" in the message, "requested blocks" (thirdweb, -32005: "Maximum allowed number of
-/// requested blocks is 1000"), "query returned more than" (too many logs); never a rate limit (429, "rate limit").
+/// The lead (19/12, after the Sepolia rehearsal): an endpoint's refusal of an `eth_getLogs` over too many blocks: HTTP
+/// 413 (https://sepolia.base.org: "limited to a 200 range", -32614), drpc's 400 "ranges over 100 blocks", "requested
+/// blocks" (thirdweb, -32005), "query returned more than" (too many logs); never a rate limit. The audits U-05 and U-07
+/// (20/12): read on the endpoint's typed answer only ([`crate::rpc::range_refused`]), never on its URL or a block number.
 /// (Moved here on 20/12: the co-signer's Scanner reads it too.)
 pub fn range_too_large(e: &anyhow::Error) -> bool {
-    let said = e.root_cause().to_string().to_ascii_lowercase();
-    let range = said.contains("http/1.1 413")
-        || said.contains("http/1.0 413")
-        || said.contains("range")
-        || said.contains("requested blocks")
-        || said.contains("query returned more than");
-    range && !said.contains("429") && !said.contains("rate limit")
+    crate::rpc::range_refused(e)
 }
 
 /// What the scanner is set to read.

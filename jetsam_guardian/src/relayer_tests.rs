@@ -2587,3 +2587,17 @@ fn loopback_urls_are_this_machines_only() {
         assert!(!loopback_url(u), "{u}");
     }
 }
+
+/// The audit U-07 (the lead, 20/12): the bridge's MN-5 rule is read on the endpoint's JSON-RPC answer (a revert: the
+/// rule of before), never on an HTTP error page that says "reverted": no rule, jg-relay does not start.
+#[test]
+fn the_mn5_rule_is_read_on_a_json_rpc_answer_never_on_an_http_page() {
+    let page = anyhow::Error::new(crate::rpc::HttpRefusal {
+        url: "https://base.example.org".into(),
+        status_line: "http/1.1 503 service unavailable".into(),
+        body: b"execution reverted".to_vec(),
+    });
+    assert!(mn5_rule_from(Err(page)).is_err());
+    let revert = anyhow::Error::new(crate::rpc::RpcErrorAnswer { said: "eth_call: execution reverted".into(), message: "execution reverted".into() });
+    assert!(matches!(mn5_rule_from(Err(revert)), Ok(Mn5Rule::V3Tn1)));
+}

@@ -266,6 +266,18 @@ impl Mn5Rule {
     }
 }
 
+/// [`mn5_rule_of`] of the call's result: an error is the endpoint's JSON-RPC answer (a revert) or no rule (the audit
+/// U-07, the lead, 20/12: never an HTTP error page that says "reverted").
+pub fn mn5_rule_from(answer: anyhow::Result<Vec<u8>>) -> Result<Mn5Rule, String> {
+    match answer {
+        Ok(word) => mn5_rule_of(&Ok(word)),
+        Err(e) => match e.downcast_ref::<crate::rpc::RpcErrorAnswer>() {
+            Some(a) => mn5_rule_of(&Err(a.said.clone())),
+            None => Err(format!("MN5_MAX_ELAPSED() not read ({e:#})")),
+        },
+    }
+}
+
 /// BRIDGE2 (MN5CT §9 S1): the rule of the bridge from its answer to `eth_call MN5_MAX_ELAPSED()` (its 32-byte word,
 /// or the error the endpoint answered, as text): a revert (no such getter: the bridge of before) is `V3Tn1`; 21 600
 /// is `V3Mn5`; any other value, an empty answer (no code there), or an error that is no revert (the endpoint not

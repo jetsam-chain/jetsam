@@ -487,9 +487,9 @@ pub fn call_via_bearer(
             None => format!("{method}: {message}"),
         };
         if rate_limited(e) {
-            return Err(RateLimited(said).into());
+            return Err(RateLimited { said, message }.into());
         }
-        return Err(RpcErrorAnswer(said).into());
+        return Err(RpcErrorAnswer { said, message }.into());
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
@@ -497,11 +497,16 @@ pub fn call_via_bearer(
 /// F-04: a JSON-RPC answer that holds an `error` (a revert, a block the endpoint does not serve): the endpoint's
 /// ANSWER, said as before ([`call_via_bearer`]); [`answered`] tells it from a failure to reach the endpoint.
 #[derive(Debug)]
-pub struct RpcErrorAnswer(pub String);
+pub struct RpcErrorAnswer {
+    /// `<method>: <message>` (and a revert's data).
+    pub said: String,
+    /// The error object's `message` (or the object itself, without one).
+    pub message: String,
+}
 
 impl std::fmt::Display for RpcErrorAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.said)
     }
 }
 
@@ -510,11 +515,14 @@ impl std::error::Error for RpcErrorAnswer {}
 /// F-04 (the team lead, 19/12): a JSON-RPC error (HTTP 200) that says the endpoint's rate limit ([`rate_limited`]):
 /// said as any JSON-RPC error, but no answer ([`answered`]): the next endpoint is asked ([`in_turn`]).
 #[derive(Debug)]
-struct RateLimited(String);
+pub struct RateLimited {
+    pub said: String,
+    pub message: String,
+}
 
 impl std::fmt::Display for RateLimited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.said)
     }
 }
 
@@ -643,13 +651,70 @@ pub const ERROR_EXCERPT_BYTES: usize = 300;
 /// `: <excerpt>` of a non-200 answer's `body`: its first [`ERROR_EXCERPT_BYTES`] bytes, every control character and run
 /// of white space made one space, trimmed; nothing for an empty one.
 fn error_excerpt(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(&body[..body.len().min(ERROR_EXCERPT_BYTES)]);
-    let clean = text.split(|c: char| c.is_control() || c.is_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let clean = cleaned(&String::from_utf8_lossy(&body[..body.len().min(ERROR_EXCERPT_BYTES)]));
     if clean.is_empty() {
         String::new()
     } else {
         format!(": {clean}")
     }
+}
+
+/// An endpoint's text as said in an error: every control character, bidi mark or override and run of white space made
+/// one space, trimmed (the audit U-07: the status line as the body).
+fn cleaned(text: &str) -> String {
+    let bidi = |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.split(|c: char| c.is_control() || c.is_whitespace() || bidi(c)).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// A non-200 answer: the endpoint's URL, its status line and the first [`ERROR_EXCERPT_BYTES`] of its body; said
+/// `HTTP error from <url>: <status line>: <excerpt>`.
+#[derive(Debug)]
+pub struct HttpRefusal {
+    pub url: String,
+    pub status_line: String,
+    pub body: Vec<u8>,
+}
+
+impl std::fmt::Display for HttpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP error from {}: {}{}", self.url, cleaned(&self.status_line[..self.status_line.len().min(ERROR_EXCERPT_BYTES)]), error_excerpt(&self.body))
+    }
+}
+
+impl std::error::Error for HttpRefusal {}
+
+impl HttpRefusal {
+    /// The status code of its status line (`http/1.1 413 …`).
+    pub fn status(&self) -> Option<u16> {
+        self.status_line.split_whitespace().nth(1).and_then(|c| c.parse().ok())
+    }
+
+    /// The message of the JSON-RPC error its body holds (`error.message`, or a top `message` as drpc says it).
+    pub fn message(&self) -> Option<String> {
+        let v: Value = serde_json::from_slice(&self.body).ok()?;
+        v.get("error").and_then(|e| e.get("message")).or_else(|| v.get("message")).and_then(Value::as_str).map(str::to_string)
+    }
+}
+
+/// The audits U-05 and U-07 (the lead, 20/12): an endpoint's refusal of an `eth_getLogs` over too many blocks, read on
+/// what the endpoint itself said, typed, never on a text that quotes its URL or a block number: HTTP 413; another
+/// status but 429 whose body's JSON-RPC message says it; a JSON-RPC error's message that says it (a rate limit's too:
+/// thirdweb says "Maximum allowed number of requested blocks is 1000" with -32005). Saying it: "range", "requested
+/// blocks" or "query returned more than", without "rate limit", "too many requests" or "request limit".
+pub fn range_refused(e: &anyhow::Error) -> bool {
+    let says = |m: &str| {
+        let m = m.to_ascii_lowercase();
+        (m.contains("range") || m.contains("requested blocks") || m.contains("query returned more than"))
+            && !(m.contains("rate limit") || m.contains("too many requests") || m.contains("request limit"))
+    };
+    if let Some(h) = e.downcast_ref::<HttpRefusal>() {
+        let status = h.status();
+        return status == Some(413) || (status != Some(429) && h.message().is_some_and(|m| says(&m)));
+    }
+    if let Some(a) = e.downcast_ref::<RpcErrorAnswer>() {
+        return says(&a.message);
+    }
+    e.downcast_ref::<RateLimited>().is_some_and(|r| says(&r.message))
 }
 
 fn post_json(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer: Option<&str>) -> anyhow::Result<Value> {
@@ -691,7 +756,8 @@ fn post_json(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer:
                         _ => break,
                     }
                 }
-                anyhow::bail!("HTTP error from {url}: {}{}", head.lines().next().unwrap_or(""), error_excerpt(&said));
+                said.truncate(ERROR_EXCERPT_BYTES);
+                return Err(HttpRefusal { url: url.to_string(), status_line: head.lines().next().unwrap_or("").to_string(), body: said }.into());
             }
             let chunked = head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked"));
             let length = head

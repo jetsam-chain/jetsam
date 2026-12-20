@@ -193,7 +193,7 @@ impl BaseRpc for Base {
                     }
                 }
                 if self.max_logs_range.is_some_and(|m| to - from + 1 > m) {
-                    anyhow::bail!("HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large");
+                    return Err(crate::rpc::HttpRefusal { url: "https://sepolia.base.org".into(), status_line: "http/1.1 413 request entity too large".into(), body: vec![] }.into());
                 }
                 // the logs of the contracts asked only, as an endpoint answers
                 let asked: Vec<String> = params[0]["address"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_lowercase).collect()).unwrap_or_default();
@@ -1167,31 +1167,67 @@ fn log_window_takes_100_to_10000_and_a_fitting_one_is_never_refused() {
 /// Sepolia rehearsal saw (V174SEP2/batch-check-25.txt), never a rate limit.
 #[test]
 fn range_too_large_is_read_on_the_refusal_not_its_block_numbers() {
-    let e = |m: &str| anyhow::anyhow!("{m}").context("eth_getLogs 1413..=1612: read again at the next pass, 100 blocks a window now");
-    assert!(range_too_large(&e("HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large")));
-    assert!(range_too_large(&e("eth_getLogs: eth_getLogs is limited to a 200 range")));
-    assert!(range_too_large(&e("eth_getLogs: Log response size exceeded. Maximum allowed number of requested blocks is 1000")));
-    assert!(range_too_large(&e("eth_getLogs: query returned more than 10000 results")));
-    assert!(!range_too_large(&e("HTTP error from https://x.example.com: http/1.1 429 too many requests")));
-    assert!(!range_too_large(&e("eth_getLogs: rate limit exceeded, block range of 100")));
-    assert!(!range_too_large(&e("eth_getLogs: connection refused")), "the context's 1413 is not a 413");
+    let ctx = "eth_getLogs 1413..=1612: read again at the next pass, 100 blocks a window now";
+    let http = |url: &str, status: &str, body: &str| {
+        anyhow::Error::new(crate::rpc::HttpRefusal { url: url.into(), status_line: status.into(), body: body.as_bytes().to_vec() }).context(ctx)
+    };
+    let answer = |m: &str| anyhow::Error::new(crate::rpc::RpcErrorAnswer { said: format!("eth_getLogs: {m}"), message: m.into() }).context(ctx);
+    let limited = |m: &str| anyhow::Error::new(crate::rpc::RateLimited { said: format!("eth_getLogs: {m}"), message: m.into() }).context(ctx);
+    assert!(range_too_large(&http("https://sepolia.base.org", "http/1.1 413 request entity too large", "")));
+    assert!(range_too_large(&answer("eth_getLogs is limited to a 200 range")));
+    assert!(range_too_large(&limited("Log response size exceeded. Maximum allowed number of requested blocks is 1000")));
+    assert!(range_too_large(&answer("query returned more than 10000 results")));
+    assert!(!range_too_large(&http("https://x.example.com", "http/1.1 429 too many requests", "")));
+    assert!(!range_too_large(&answer("rate limit exceeded, block range of 100")));
+    assert!(!range_too_large(&anyhow::anyhow!("connection refused").context(ctx)), "the context's 1413 is not a 413");
 }
 
 /// The lead's decision (19/12): with the body's excerpt in a non-200 error (rpc.rs), drpc's HTTP 400 "ranges over 100
 /// blocks" and base.org's 413 are read as a range too large (halved, not counted); a 429 "request limit reached"
-/// (mainnet.base.org over Tor) stays a failure.
+/// (mainnet.base.org over Tor) stays a failure. (20/12, the audits U-05 and U-07: typed, as rpc.rs returns them.)
 #[test]
 fn the_non_200_refusals_measured_over_tor_are_classified() {
-    let e = |m: &str| anyhow::anyhow!("{m}").context("eth_getLogs 72628608..=72638607: read again at the next pass, 5000 blocks a window now");
-    assert!(range_too_large(&e(
-        r#"HTTP error from https://base.drpc.org: http/1.1 400 bad request: {"message":"ranges over 100 blocks are not supported on free plan","code":35}"#
+    let http = |url: &str, status: &str, body: &str| {
+        anyhow::Error::new(crate::rpc::HttpRefusal { url: url.into(), status_line: status.into(), body: body.as_bytes().to_vec() })
+            .context("eth_getLogs 72628608..=72638607: read again at the next pass, 5000 blocks a window now")
+    };
+    assert!(range_too_large(&http(
+        "https://base.drpc.org",
+        "http/1.1 400 bad request",
+        r#"{"message":"ranges over 100 blocks are not supported on free plan","code":35}"#
     )));
-    assert!(range_too_large(&e(
-        r#"HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large: {"jsonrpc":"2.0","id":1,"error":{"code":-32614,"message":"eth_getLogs is limited to a 200 range"}}"#
+    assert!(range_too_large(&http(
+        "https://sepolia.base.org",
+        "http/1.1 413 request entity too large",
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32614,"message":"eth_getLogs is limited to a 200 range"}}"#
     )));
-    assert!(!range_too_large(&e(
-        r#"HTTP error from https://mainnet.base.org: http/1.1 429 too many requests: {"jsonrpc":"2.0","id":1,"error":{"code":-32011,"message":"request limit reached"}}"#
+    assert!(!range_too_large(&http(
+        "https://mainnet.base.org",
+        "http/1.1 429 too many requests",
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32011,"message":"request limit reached"}}"#
     )));
+}
+
+/// The audits U-05 and U-07 (the lead, 20/12): a range refusal is read on the endpoint's HTTP status and on the
+/// message of its JSON-RPC error, never on its URL, a block number or a text that quotes them: a 503 from a host named
+/// "…orange…" and an HTML page about an IP range are none; drpc's refusal behind a URL holding "429" and a message naming
+/// block 73429000 are; a 429 status never is.
+#[test]
+fn range_too_large_reads_the_status_and_the_endpoints_message_never_its_url() {
+    let ctx = "eth_getLogs 73429000..=73438999: read again at the next pass, 100 blocks a window now";
+    let http = |url: &str, status: &str, body: &str| {
+        anyhow::Error::new(crate::rpc::HttpRefusal { url: url.into(), status_line: status.into(), body: body.as_bytes().to_vec() }).context(ctx)
+    };
+    let answer = |m: &str| anyhow::Error::new(crate::rpc::RpcErrorAnswer { said: format!("eth_getLogs: {m}"), message: m.into() }).context(ctx);
+    assert!(!range_too_large(&http("https://base.orange-rpc.example", "http/1.1 503 service unavailable", "")));
+    assert!(!range_too_large(&http("https://x.example", "http/1.1 403 forbidden", "<html>your IP range is blocked</html>")));
+    assert!(range_too_large(&http(
+        "https://lb.drpc.org/ogrpc?network=base&dkey=k429x",
+        "http/1.1 400 bad request",
+        r#"{"message":"ranges over 100 blocks are not supported on free plan","code":35}"#
+    )));
+    assert!(range_too_large(&answer("block range too large: 73429000 to 73438999")));
+    assert!(!range_too_large(&http("https://x.example", "http/1.1 429 too many requests", r#"{"error":{"message":"block range limit"}}"#)));
 }
 
 // ---------------------------------------------------------------- --scan-state (the lead, 19/12)

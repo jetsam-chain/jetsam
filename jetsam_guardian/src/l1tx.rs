@@ -481,18 +481,12 @@ impl Sender {
         }
     }
 
-    /// `eth_sendRawTransaction`; an endpoint that already holds these bytes is not an error.
+    /// `eth_sendRawTransaction`; an endpoint that already holds these bytes is not an error ([`already_held`]).
     fn broadcast(&self, l1: &L1, raw_hex: &str) -> anyhow::Result<()> {
         match l1.rpc("eth_sendRawTransaction", json!([raw_hex])) {
             Ok(_) => Ok(()),
-            Err(e) => {
-                let text = format!("{e:#}").to_lowercase();
-                if text.contains("already known") || text.contains("already imported") || text.contains("known transaction") {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
+            Err(e) if already_held(&e) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
@@ -896,6 +890,15 @@ impl L1Tx {
             L1Tx::Endpoint { .. } | L1Tx::None => None,
         }
     }
+}
+
+/// An error of `eth_sendRawTransaction` that says the endpoint already holds these bytes: its JSON-RPC answer's message
+/// only (the audit U-07, the lead, 20/12: never the body of an HTTP error page, never a text that quotes it).
+pub fn already_held(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<crate::rpc::RpcErrorAnswer>().is_some_and(|a| {
+        let m = a.message.to_lowercase();
+        m.contains("already known") || m.contains("already imported") || m.contains("known transaction")
+    })
 }
 
 #[cfg(test)]
