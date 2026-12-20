@@ -278,6 +278,12 @@ pub const PRESCAN_TRIES: usize = 20;
 /// The pause before a prescan endpoint is asked again after a failure.
 pub const PRESCAN_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The wait after the `n`-th failure in a row of a prescan endpoint: `pause` times n, at most 10 times (the lead, 20/12:
+/// an endpoint that refuses a Tor exit for minutes is asked again through the next circuits; Tor keeps one ~10 min).
+pub fn prescan_wait(pause: std::time::Duration, n: usize) -> std::time::Duration {
+    pause * n.clamp(1, 10) as u32
+}
+
 /// `prescan` (the lead, 20/12; see the module): each endpoint's scan of the old wJTM's logs read up to its finalized
 /// block into `--scan-state`, one thread an endpoint, before the new minter and bridge are deployed: only eth_chainId,
 /// the finalized block and eth_getLogs are asked, the state bound to the contracts given (`w.block` unused). The
@@ -304,7 +310,7 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
         failed.set(failed.get() + 1);
         tell(&format!("failure {} in a row (of {PRESCAN_TRIES}): {e:#}", failed.get()));
         anyhow::ensure!(failed.get() < PRESCAN_TRIES, "Base endpoint {name}: given up after {PRESCAN_TRIES} failures in a row, its state kept: {e:#}");
-        std::thread::sleep(pause);
+        std::thread::sleep(prescan_wait(pause, failed.get()));
         Ok(())
     };
     let fin = loop {
@@ -349,6 +355,17 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
                 tell(&format!("a range too large: the window halved, not counted: {e:#}"));
             }
             Err(e) => {
+                // the lead (20/12): only a refusal of the range halves the window; a Tor failure, a 403, a 429 or a
+                // timeout leaves it as it was (advance halved it)
+                // and a batch that read on before it failed starts the count again (failures in a row = nothing read)
+                let read_on = {
+                    let mut s = scan.lock().unwrap_or_else(|p| p.into_inner());
+                    s.window = window;
+                    s.next > next
+                };
+                if read_on {
+                    failed.set(0);
+                }
                 keep(&mut file);
                 failure(e)?;
             }

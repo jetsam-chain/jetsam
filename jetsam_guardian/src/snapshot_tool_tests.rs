@@ -82,6 +82,10 @@ struct Base {
     ranges: Mutex<Vec<(u64, u64)>>,
     /// The block the new minter and bridge have code from (eth_getCode of them answered at any block).
     contracts_at: u64,
+    /// The next eth_getLogs that fail as Tor fails (not a refusal of the range).
+    fail_logs: Mutex<u32>,
+    /// Every second eth_getLogs fails as Tor fails (a flaky endpoint that still reads on).
+    flaky: bool,
 }
 
 /// The first `n` holders of §16.7, each minted its amount before initGenesis; initGenesis at G0, the supply
@@ -107,6 +111,8 @@ fn base(n: usize) -> Base {
         max_logs_range: None,
         ranges: Mutex::new(Vec::new()),
         contracts_at: 0,
+        fail_logs: Mutex::new(0),
+        flaky: false,
     }
 }
 
@@ -166,6 +172,16 @@ impl BaseRpc for Base {
                 let from = crate::l1::hex_u64(&params[0]["fromBlock"])?;
                 let to = crate::l1::hex_u64(&params[0]["toBlock"])?;
                 self.ranges.lock().unwrap().push((from, to));
+                if self.flaky && self.ranges.lock().unwrap().len() % 2 == 0 {
+                    anyhow::bail!("HTTP error from https://base.drpc.org: http/1.1 429 too many requests");
+                }
+                {
+                    let mut f = self.fail_logs.lock().unwrap();
+                    if *f > 0 {
+                        *f -= 1;
+                        anyhow::bail!("Tor refused base.example.org:443: general SOCKS server failure (0x01)");
+                    }
+                }
                 if self.max_logs_range.is_some_and(|m| to - from + 1 > m) {
                     anyhow::bail!("HTTP error from https://sepolia.base.org: http/1.1 413 request entity too large");
                 }
@@ -1439,4 +1455,56 @@ fn a_prescan_read_past_the_deployment_is_not_linked() {
     assert!(said.iter().any(|l| l.contains("REFUSED") && l.contains("has code at block 1900")), "{said:?}");
     assert_eq!((logs_asked(&e0).len(), logs_asked(&e1).len()), (41, 41), "every block read again");
     assert_eq!(serde_json::to_vec_pretty(&resumed).unwrap(), serde_json::to_vec_pretty(&full).unwrap());
+}
+
+/// The lead's decision (20/12; measured on the Sepolia prescan: one Tor failure took its window from 200 blocks to 100
+/// for good, twice the time): a prescan halves its window only when the endpoint says the range is too large; any other
+/// failure (Tor, 403, 429, a timeout) leaves the window as it was.
+#[test]
+fn a_prescan_keeps_its_window_through_a_failure_that_is_not_a_range_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 200, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 3_900;
+    }
+    *e0.fail_logs.lock().unwrap() = 3;
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![3_900, 3_900]);
+    let asked = logs_asked(&e0);
+    assert!(asked.iter().all(|(f, t)| t - f + 1 == 200 || *t == 3_900), "every window 200 blocks (the last one to 3 900): {asked:?}");
+    assert_eq!(asked.len(), 3 + 15, "3 failed, then 15 windows of 200 blocks (1 000 to 3 900)");
+}
+
+/// The lead's decision (20/12; measured: sepolia.base.org answered 403 and drpc 429 through one Tor exit for minutes,
+/// and Tor keeps a circuit about 10 min): a prescan endpoint waits longer after each failure in a row (PRESCAN_PAUSE
+/// times n, at most 10 times), so that the PRESCAN_TRIES failures before it is given up span more than an hour.
+#[test]
+fn a_prescan_waits_longer_after_each_failure_and_gives_up_after_an_hour_at_least() {
+    let d = std::time::Duration::from_secs;
+    assert_eq!(prescan_wait(PRESCAN_PAUSE, 1), d(30));
+    assert_eq!(prescan_wait(PRESCAN_PAUSE, 4), d(120));
+    assert_eq!(prescan_wait(PRESCAN_PAUSE, 10), d(300));
+    assert_eq!(prescan_wait(PRESCAN_PAUSE, 19), d(300));
+    let before_given_up: std::time::Duration = (1..PRESCAN_TRIES).map(|n| prescan_wait(PRESCAN_PAUSE, n)).sum();
+    assert!(before_given_up >= d(3_600), "{before_given_up:?}");
+    assert_eq!(prescan_wait(std::time::Duration::ZERO, 7), std::time::Duration::ZERO);
+}
+
+/// The lead's decision (20/12; measured on drpc: its failures counted "in a row" while windows were read between them):
+/// a failure after a batch that read on starts the count again; an endpoint is given up only after PRESCAN_TRIES
+/// failures with nothing read between them. A flaky endpoint (every second eth_getLogs refused, 29 windows to read) is
+/// read to its finalized block.
+#[test]
+fn a_prescan_counts_only_the_failures_with_nothing_read_between_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 3_900;
+    }
+    e0.flaky = true;
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {:?}", said.iter().rev().take(3).collect::<Vec<_>>())), vec![3_900, 3_900]);
+    assert!(logs_asked(&e0).iter().filter(|(f, t)| t - f + 1 == 100).count() > PRESCAN_TRIES, "more failures than PRESCAN_TRIES in all");
 }
