@@ -122,6 +122,8 @@ pub struct Wanted {
     pub scan_state: Option<std::path::PathBuf>,
     /// prescan only: `--until-block U`, each endpoint's scan read up to U (below its finalized block) and bound to U.
     pub until_block: Option<u64>,
+    /// build: the time the deadline is checked against (None: this machine's clock).
+    pub now: Option<u64>,
 }
 
 /// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
@@ -436,6 +438,14 @@ pub fn build(endpoints: &[(String, &dyn BaseRpc)], w: &Wanted, say: &mut dyn FnM
     };
     // the co-signer's own signing rule (§6, §11): what each of them checks, checked first
     crate::snapshot::verdict(&s, &eps).map_err(|r| anyhow::anyhow!("{}: the co-signers would refuse it, no file written", r.code()))?;
+    // the lead (20/12): no file for a root depositRoot could no longer take (SnapshotExpired after the deadline)
+    let now = w.now.unwrap_or_else(crate::now_unix);
+    anyhow::ensure!(
+        crate::snapshot::deadline_open(s.deadline, now),
+        "the deadline {} is passed or less than {} s away (now {now}): no file written",
+        s.deadline,
+        crate::snapshot::DEADLINE_MARGIN_SECS
+    );
     // the leaves and their proofs, from the scan's own balances at B (§16)
     let balances = first.scan.balances_at(b).map_err(|r: Refusal| anyhow::anyhow!("{}", r.code()))?;
     let leaves = crate::snapshot::leaves_of(&balances);
@@ -740,8 +750,15 @@ pub fn deposit_root_call(s: &RootSnapshot, sigs: &[Vec<u8>]) -> Vec<u8> {
 /// The file's `depositRoot` call data, its signatures checked first: `quorum` (the new bridge's `QUORUM()` at B, as
 /// collect reads it) to five, each its signer's over the file's digest, by signer strictly ascending (the contract's
 /// rule).
-pub fn deposit_calldata(f: &SnapshotFile, quorum: usize) -> anyhow::Result<Vec<u8>> {
+pub fn deposit_calldata(f: &SnapshotFile, quorum: usize, now: u64) -> anyhow::Result<Vec<u8>> {
     let s = f.snapshot()?;
+    // the lead (20/12): no call data depositRoot would revert (SnapshotExpired after the deadline)
+    anyhow::ensure!(
+        crate::snapshot::deadline_open(s.deadline, now),
+        "the deadline {} is passed or less than {} s away (now {now}): nothing to sign or send",
+        s.deadline,
+        crate::snapshot::DEADLINE_MARGIN_SECS
+    );
     anyhow::ensure!(
         f.signatures.len() >= quorum && f.signatures.len() <= crate::cosign::SIGNERS,
         "{} signature(s) in the file: the bridge's QUORUM() of {quorum} at block {} to {} are needed (jg-snapshot collect)",
@@ -1036,6 +1053,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 code_batch: CODE_BATCH,
                 log_window: log_window(&a)?,
                 scan_state: Some(std::path::PathBuf::from(state)),
+                now: None,
                 until_block: a.value("--until-block").map(|u| u.parse()).transpose().map_err(|_| anyhow::anyhow!("--until-block: not a number"))?,
             };
             let urls = a.values("--base");
@@ -1067,6 +1085,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 log_window: log_window(&a)?,
                 scan_state: a.value("--scan-state").map(std::path::PathBuf::from),
                 until_block: None,
+                now: None,
             };
             let urls = a.values("--base");
             // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at
@@ -1146,7 +1165,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
             // the signatures needed: the new bridge's QUORUM() at B, read as collect reads it
             let (_, quorum) = bridge_signers_on(&a, egress, &f)?;
             say(&format!("the bridge {} at block {}: QUORUM() {quorum}", f.request.bridge, f.request.base_block));
-            let data = deposit_calldata(&f, quorum)?;
+            let data = deposit_calldata(&f, quorum, crate::now_unix())?;
             let base = base_of(&a, egress, f.request.chain_id)?;
             say(&format!("depositRoot to the minter 0x{}: call data {}", hex::encode(f.minter), hex0x(&data)));
             let sim = simulate(&base, &f.minter, &data);

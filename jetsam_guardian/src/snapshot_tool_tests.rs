@@ -216,7 +216,7 @@ impl BaseRpc for Down {
 }
 
 fn wanted() -> Wanted {
-    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None, until_block: None }
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None, until_block: None, now: Some(TIME_B) }
 }
 
 fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
@@ -593,7 +593,7 @@ fn collect_two_signatures_and_one_not_ready_then_signed() {
         assert_eq!(crate::cosign::signer_of(&digest, &sig).unwrap(), s.signer);
     }
     // the file then gives depositRoot's call data
-    let data = deposit_calldata(&f, 3).expect("three signatures");
+    let data = deposit_calldata(&f, 3, TIME_B).expect("three signatures");
     assert_eq!(data[..4], crate::l1::selector(DEPOSIT_ROOT_SIGNATURE));
 }
 
@@ -774,7 +774,7 @@ fn deposit_root_call_data_is_casts() {
     assert_eq!(data.len(), 740);
     assert_eq!(hex::encode(crate::keccak256(&data)), "267293644c76114a3c3457425f6b6bd168ea5e854cd1ecbbcb876f6f9a2ee896");
     // a file short of three signatures gives no call data
-    assert!(deposit_calldata(&file_of(3), 3).is_err());
+    assert!(deposit_calldata(&file_of(3), 3, TIME_B).is_err());
 }
 
 /// The file `file_of(3)` with the three signatures of `keys()`, by signer ascending.
@@ -794,9 +794,9 @@ fn deposit_needs_the_bridges_quorum_read_at_b_not_three() {
     let (q4a, q4b) = (Base { quorum: 4, ..base(3) }, Base { quorum: 4, ..base(3) });
     let (_, quorum) = bridge_signers_agreed(&[("--base[0]".into(), &q4a as &dyn BaseRpc), ("--base[1]".into(), &q4b)], CHAIN, &BRIDGE, B).expect("read");
     assert_eq!(quorum, 4);
-    let e = deposit_calldata(&f, quorum).err().map(|e| format!("{e:#}"));
+    let e = deposit_calldata(&f, quorum, TIME_B).err().map(|e| format!("{e:#}"));
     assert!(e.as_deref().is_some_and(|e| e.contains("QUORUM() of 4")), "three signatures for a QUORUM() of 4: {e:?}");
-    assert!(deposit_calldata(&f, 3).is_ok(), "three signatures for a QUORUM() of 3");
+    assert!(deposit_calldata(&f, 3, TIME_B).is_ok(), "three signatures for a QUORUM() of 3");
     // the command: QUORUM() read at B on its --base endpoints
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("snapshot.json");
@@ -1564,4 +1564,25 @@ fn a_prescan_until_a_block_stops_there_and_refuses_a_block_not_final_or_already_
     let (r, _) = prescan_said(&e0, &e1, &Wanted { until_block: Some(400_000), ..kept.clone() });
     let e = format!("{:#}", r.unwrap_err());
     assert!(e.contains("--until-block") && e.contains("already read"), "{e}");
+}
+
+/// The lead (20/12, after the Sepolia rehearsal: build sets the deadline at B's time + 6 h, and nothing compared it
+/// with the time): build writes no file and deposit gives no call data when the deadline is passed or less than
+/// DEADLINE_MARGIN_SECS (600 s) away; depositRoot would revert SnapshotExpired (SnapshotMinter.sol:137).
+#[test]
+fn build_and_deposit_refuse_a_deadline_passed_or_less_than_600_s_away() {
+    let deadline = TIME_B + DEADLINE_MAX_SECS;
+    let late = deadline - crate::snapshot::DEADLINE_MARGIN_SECS;
+    let (e0, e1) = (base(3), base(3));
+    let (r, said) = build_said(&e0, &e1, &Wanted { now: Some(late), ..wanted() });
+    let e = format!("{:#}", r.err().unwrap_or_else(|| panic!("a file at {late}, its deadline {deadline}: {said:?}")));
+    assert!(e.contains("deadline"), "{e}");
+    let (r, said) = build_said(&e0, &e1, &Wanted { now: Some(late - 1), ..wanted() });
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")).request.deadline, deadline);
+    let f = signed_file();
+    let d = f.request.deadline;
+    let e = deposit_calldata(&f, 3, d - crate::snapshot::DEADLINE_MARGIN_SECS).err().map(|e| format!("{e:#}"));
+    assert!(e.as_deref().is_some_and(|e| e.contains("deadline")), "{e:?}");
+    assert!(deposit_calldata(&f, 3, d + 1).is_err());
+    assert!(deposit_calldata(&f, 3, d - crate::snapshot::DEADLINE_MARGIN_SECS - 1).is_ok());
 }

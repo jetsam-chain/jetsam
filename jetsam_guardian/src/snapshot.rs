@@ -1127,6 +1127,15 @@ pub fn no_code_at(rpc: &dyn BaseRpc, contracts: &[[u8; 20]], at: u64) -> Result<
     Ok(())
 }
 
+/// The lead (20/12): no root is built, signed or deposited when its deadline is passed or less than this away
+/// (`depositRoot` reverts `SnapshotExpired` after it, SnapshotMinter.sol:137).
+pub const DEADLINE_MARGIN_SECS: u64 = 600;
+
+/// The deadline still open at `now`: more than [`DEADLINE_MARGIN_SECS`] away.
+pub fn deadline_open(deadline: u64, now: u64) -> bool {
+    now.saturating_add(DEADLINE_MARGIN_SECS) < deadline
+}
+
 /// The wait after the `n`-th failure in a row: `pause` times n, at most 10 times (the lead, 20/12: an endpoint that
 /// refuses a Tor exit for minutes is asked again through the next circuits; Tor keeps one ~10 min).
 pub fn retry_wait(pause: Duration, n: usize) -> Duration {

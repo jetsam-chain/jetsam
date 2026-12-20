@@ -588,7 +588,7 @@ fn three_hundred_dust_and_fifty_thousand_receivers_need_no_eth_call_per_address_
         deadline: TIME_B + 3_600,
     };
     let r = 73_920;
-    let answer = crate::cosign::answer_root(&key, 8453, &BRIDGE, r, Some(r), true, &req, &mut || Ok(crate::g_gates::Gate { name: "A", ..Default::default() }), &mut |at| scanner.reads_at(at));
+    let answer = crate::cosign::answer_root(&key, 8453, &BRIDGE, r, Some(r), true, &req, &mut || Ok(crate::g_gates::Gate { name: "A", ..Default::default() }), &mut |at| scanner.reads_at(at), TIME_B);
     assert!(answer.signature.is_some(), "{answer:?} — {}", scanner.status());
     let sig: [u8; 65] = hex::decode(answer.signature.unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap();
     let signed = req.snapshot().unwrap();
@@ -668,7 +668,7 @@ fn answer_on(scanner: &Scanner) -> crate::cosign::Response {
         deadline: s.deadline,
     };
     let r = 73_920;
-    crate::cosign::answer_root(&key, 8453, &BRIDGE, r, Some(r), true, &req, &mut || Ok(crate::g_gates::Gate { name: "A", ..Default::default() }), &mut |at| scanner.reads_at(at))
+    crate::cosign::answer_root(&key, 8453, &BRIDGE, r, Some(r), true, &req, &mut || Ok(crate::g_gates::Gate { name: "A", ..Default::default() }), &mut |at| scanner.reads_at(at), TIME_B)
 }
 
 /// Item 4 (the lead, 19/12): the co-signer takes Base as fast-run does: two endpoints at least read through B and

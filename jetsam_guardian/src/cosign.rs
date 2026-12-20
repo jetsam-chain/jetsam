@@ -431,6 +431,7 @@ pub fn answer_root(
     req: &SnapshotRootRequest,
     gate_a: &mut GateA<'_>,
     base: &mut RootBase<'_>,
+    now: u64,
 ) -> Response {
     if crate::fill::parse20(&req.bridge).ok() != Some(*bridge) || req.chain_id != chain_id {
         return Response::refused("MISMATCH bridge or chain id".into());
@@ -455,6 +456,10 @@ pub fn answer_root(
         Ok(s) => s,
         Err(why) => return Response::refused(Refusal::Mismatch(why).code()),
     };
+    // the lead (20/12): never a signature depositRoot could not use (it reverts SnapshotExpired after the deadline)
+    if !crate::snapshot::deadline_open(s.deadline, now) {
+        return Response::refused(Refusal::Mismatch("deadline: passed or less than 600 s away").code());
+    }
     let read = match base(s.base_block) {
         Ok(read) => read,
         Err(why) => return Response::refused(why.code()),
@@ -571,11 +576,12 @@ pub fn answer_manual(
     base: &mut RootBase<'_>,
     node: &mut dyn OwnNode,
     confirm: &mut dyn FnMut(&str) -> bool,
+    now: u64,
 ) -> Response {
     let c = Confirmed { key, summary: summary_fr(req), confirm: std::cell::RefCell::new(confirm) };
     match req {
         ManualRequest::Checkpoint(q) => answer(&c, chain_id, bridge, chain, index, gl, caught_up, q, &mut PastR { r, pins: jetsam_chain::consensus::params::V1_7_4_CROSSING_PINS, r_tagged: None }, node),
-        ManualRequest::Snapshot(s) => answer_root(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s, gate_a, base),
+        ManualRequest::Snapshot(s) => answer_root(&c, chain_id, bridge, chain.tip_height(), r, caught_up, s, gate_a, base, now),
     }
 }
 

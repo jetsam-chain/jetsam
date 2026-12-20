@@ -1282,7 +1282,7 @@ impl Relay {
                 let rotations = jetsam_chain::consensus::destination::state::DestinationRules::CONSENSUS.base_return.bridge_rotations;
                 let r = cosign::switch_height(rotations, &c.bridge);
                 let tip = self.chain.tip_height();
-                let a = cosign::answer_root(&c.key, c.chain_id, &c.bridge, tip, r, self.caught_up, &req, &mut || c.gate_a_now(), &mut |b| c.base_at(b));
+                let a = cosign::answer_root(&c.key, c.chain_id, &c.bridge, tip, r, self.caught_up, &req, &mut || c.gate_a_now(), &mut |b| c.base_at(b), now_unix());
                 log(&format!(
                     "cosign: snapshot root 0x{} at Base block {}, total {} µJTM, N_G {}, pausedUntil {}, deadline {} (tip {tip}, R {}): {}",
                     hex::encode(req.root),
@@ -1963,7 +1963,7 @@ fn manual_sign(r: &mut Relay, request: &std::path::Path, signature: &std::path::
         eprintln!("\n{summary}\n\nTape OUI (en majuscules) puis Entrée pour signer ; n'importe quoi d'autre refuse :");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "OUI"
-    });
+    }, now_unix());
     cosign::finish_manual(&a, &digest, &cosign::Cosigner::address(&c.key), signature)?;
     log(&format!("COSIGN_MANUAL: signed 0x{} into {}", hex::encode(digest), signature.display()));
     eprintln!("Signé. La signature est dans {} : la rapporter dans le dossier de la clé froide de r1 (même nom).", signature.display());
