@@ -1687,6 +1687,27 @@ fn a_prescan_whose_endpoint_says_a_finalized_block_below_its_state_keeps_the_sta
     assert!(logs_asked(&e0).is_empty(), "{:?}", logs_asked(&e0));
 }
 
+/// The audit U-04 (the lead, 20/12): `--until-block U` is compared with the state's own end, not with the block its
+/// scan restarts from (1 000 blocks before it): a state read up to 500 000 is refused for U = 499 500, its file as it
+/// was, never "read up to its finalized block 499500, its state kept".
+#[test]
+fn a_prescan_until_a_block_refuses_a_state_read_past_it_by_less_than_the_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), until_block: Some(500_000), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 800_000;
+    }
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![500_000, 500_000]);
+    let (path, _) = kept_state(&dir.path().join("scan"), "--base[0]");
+    let bytes = std::fs::read(&path).unwrap();
+    let (r, said) = prescan_said(&e0, &e1, &Wanted { until_block: Some(499_500), ..kept.clone() });
+    let e = format!("{:#}", r.err().unwrap_or_else(|| panic!("accepted: {said:?}")));
+    assert!(e.contains("--until-block 499500") && e.contains("already read up to block 500000"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
 /// The lead (20/12, after the Sepolia rehearsal: build sets the deadline at B's time + 6 h, and nothing compared it
 /// with the time): build writes no file and deposit gives no call data when the deadline is passed or less than
 /// DEADLINE_MARGIN_SECS (600 s) away; depositRoot would revert SnapshotExpired (SnapshotMinter.sol:137).

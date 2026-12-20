@@ -448,8 +448,10 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
             Err(why) => failure(anyhow::anyhow!("its scan state not resumed now: {why}"))?,
         }
     };
+    // the audit U-04 (the lead, 20/12): the state's own end (its overlap's end), not the block its scan restarts from
     if let Some(u) = w.until_block {
-        anyhow::ensure!(first.next <= u + 1, "Base endpoint {name}: --until-block {u}: its state already read up to block {}", first.next - 1);
+        let end = first.overlap.as_ref().map_or(first.next, |o| o.until);
+        anyhow::ensure!(end <= u + 1, "Base endpoint {name}: --until-block {u}: its state already read up to block {}", end - 1);
     }
     first.finalized = Some(fin);
     let scan = std::sync::Mutex::new(first);
