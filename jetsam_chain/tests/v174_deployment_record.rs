@@ -106,7 +106,7 @@ fn v174_values_match_their_deployment_record() {
 #[test]
 fn each_value_that_differs_is_reported() {
     let r = V1_7_4_ACTIVATION_HEIGHT.expect("R");
-    let base = load_record(&fixtures(), true).unwrap_or_else(|e| panic!("{e}"));
+    let base = load_record(&fixtures(), BASE_RETURN_V174_IS_REHEARSAL).unwrap_or_else(|e| panic!("{e}"));
     let flip = |s: &str| {
         let mut c: Vec<char> = s.chars().collect();
         let last = c.len() - 1;
