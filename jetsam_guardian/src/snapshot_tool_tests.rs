@@ -1567,6 +1567,55 @@ fn a_prescan_read_past_the_deployment_is_not_linked() {
     assert_eq!(serde_json::to_vec_pretty(&resumed).unwrap(), serde_json::to_vec_pretty(&full).unwrap());
 }
 
+/// The lead's question (21/12): the five signers fixed, the deployed addresses are known before (a). A prescan with
+/// addresses to be linked, run again with the deployed ones BEFORE (a), is linked by rule (iii); from then on it is
+/// bound to the deployed ones, so it reads on past (a) (the genesis and the record kept in its state, never linked
+/// again) and the build at B resumes it: the overlap and the tail only, the full build's file byte for byte.
+#[test]
+fn a_prescan_linked_before_the_deployment_reads_on_past_it_and_the_build_resumes_it() {
+    let full = full_build(&|| base(3));
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Wanted { log_window: 100, scan_state: Some(dir.path().join("scan")), ..wanted() };
+    let (mut e0, mut e1) = (base(3), base(3));
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert, e.contracts_at) = (1_900, Some("0x"), 1_950);
+    }
+    let (r, said) = prescan_said(&e0, &e1, &Wanted { minter: [0x01; 20], bridge: [0x02; 20], ..kept.clone() });
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![1_900, 1_900]);
+    // before (a): the same state, the deployed addresses given, linked
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 1_920;
+    }
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![1_920, 1_920]);
+    for name in ["--base[0]", "--base[1]"] {
+        assert!(said.iter().any(|l| l.contains(name) && l.contains("linked")), "{name}: {said:?}");
+        assert_eq!(kept_state(&dir.path().join("scan"), name).1.state.minter, MINTER, "{name}: bound to the deployed minter");
+    }
+    // after (a) (code from 1 950), past the genesis (2 000) and the record (3 000): read on, never linked again
+    for e in [&mut e0, &mut e1] {
+        e.finalized = 3_900;
+    }
+    let (r, said) = prescan_said(&e0, &e1, &kept);
+    assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![3_900, 3_900]);
+    assert!(!said.iter().any(|l| l.contains("REFUSED") || l.contains("linked")), "{said:?}");
+    for name in ["--base[0]", "--base[1]"] {
+        let s = kept_state(&dir.path().join("scan"), name).1.state;
+        assert_eq!((s.next, s.genesis.len(), s.records.len()), (3_901, 1, 1), "{name}: the genesis and the record kept");
+    }
+    for e in [&mut e0, &mut e1] {
+        (e.finalized, e.revert) = (FINAL, None);
+        e.ranges.lock().unwrap().clear();
+    }
+    let (resumed, said) = build_said(&e0, &e1, &kept);
+    let resumed = resumed.unwrap_or_else(|e| panic!("{e:#} {said:?}"));
+    assert!(!said.iter().any(|l| l.contains("REFUSED")), "{said:?}");
+    for e in [&e0, &e1] {
+        assert_eq!(logs_asked(e).len(), 21, "the overlap (2 901..3 900) and the tail (3 901..5 000) only");
+    }
+    assert_eq!(serde_json::to_vec_pretty(&resumed).unwrap(), serde_json::to_vec_pretty(&full).unwrap(), "the full build's file, byte for byte");
+}
+
 /// The lead's decision (20/12; measured on the Sepolia prescan: one Tor failure took its window from 200 blocks to 100
 /// for good, twice the time): a prescan halves its window only when the endpoint says the range is too large; any other
 /// failure (Tor, 403, 429, a timeout) leaves the window as it was.
