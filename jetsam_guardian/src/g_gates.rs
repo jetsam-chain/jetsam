@@ -911,6 +911,15 @@ pub struct GatesConfig {
     pub first_burn_index: u64,
     /// A relayer's archive directory (`<state_dir>/archive`: `index.json`, `blocks/`), read only.
     pub archive: std::path::PathBuf,
+    /// 21/12 (the lead's decision A): where each `l1_rpcs` endpoint's old bridge logs are kept between reads (one file
+    /// 0600 an endpoint in a 0700 directory, bound to its URL as given, [`OldBridgeLogs::save`]): a later read (g-gates
+    /// run again, a co-signer restarted, another machine's copy) reads on from it. Without it, nothing is kept.
+    #[serde(default)]
+    pub logs_state_dir: Option<std::path::PathBuf>,
+    /// 21/12 (the lead's decision A): the new bridge's minter's first block (the block of its deployment): its
+    /// `GenesisSupplyRecorded` are read apart from there; absent: from `l1_from_block`.
+    #[serde(default)]
+    pub minter_from_block: Option<u64>,
     /// The new bridge (v1.7.4), once its genesis is installed (G0): the supply its snapshotter recorded is checked.
     #[serde(default)]
     pub new_bridge: Option<String>,
@@ -983,6 +992,94 @@ pub struct OldBridgeLogs {
     /// N-02: the new bridge's minter whose `GenesisSupplyRecorded` are read with them (None: none), and those records.
     pub minter: Option<String>,
     pub records: Vec<RecordLog>,
+    /// 21/12 (the lead's decision A): the minter read apart: its first block, the last block read with its hash.
+    minter_from: u64,
+    minter_last: Option<(u64, String)>,
+    /// The blocks an `eth_getLogs` asks now (halved on a range refusal, kept from one read to the next).
+    window: Option<u64>,
+    /// The logs read, as the endpoint gave them (the old bridge's, the minter's): what [`OldBridgeLogs::save`] keeps.
+    raw: Vec<serde_json::Value>,
+    minter_raw: Vec<serde_json::Value>,
+}
+
+/// 21/12 (the lead's decision A): every this many windows a long read of gate A keeps what it read (its last block
+/// and that block's hash): a read that fails after asks again from there.
+pub const GATE_A_COMMIT_WINDOWS: usize = 50;
+/// The smallest window gate A asks (drpc's free plan: 100 blocks).
+pub const GATE_A_LOGS_FLOOR: u64 = crate::snapshot::LOGS_WINDOW_FLOOR;
+/// The version of gate A's logs file.
+pub const GATE_A_LOGS_VERSION: u64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    Bridge,
+    Minter,
+}
+
+/// 21/12 (the lead's decision A): what gate A's logs file of one endpoint is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogsBinding {
+    pub chain_id: u64,
+    pub old_bridge: String,
+    pub from: u64,
+    /// The endpoint's URL as given.
+    pub endpoint: String,
+}
+
+/// Gate A's logs file of `endpoint` (its URL as given) in `dir`: `gate-a-<the first 16 hex digits of the SHA-256 of the
+/// URL>.json` (the URL itself is in the file).
+pub fn gate_a_logs_path(dir: &std::path::Path, endpoint: &str) -> std::path::PathBuf {
+    use sha2::Digest as _;
+    dir.join(format!("gate-a-{}.json", hex::encode(&sha2::Sha256::digest(endpoint.as_bytes())[..8])))
+}
+
+fn sha256_hex(v: &serde_json::Value) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    Ok(hex::encode(sha2::Sha256::digest(serde_json::to_vec(v)?)))
+}
+
+fn last_json(l: &Option<(u64, String)>) -> serde_json::Value {
+    l.as_ref().map_or(serde_json::Value::Null, |(b, h)| serde_json::json!([b, h]))
+}
+
+fn last_of(v: &serde_json::Value) -> anyhow::Result<Option<(u64, String)>> {
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Array(a) if a.len() == 2 => Ok(Some((
+            a[0].as_u64().ok_or_else(|| anyhow::anyhow!("a last block that is not a number"))?,
+            a[1].as_str().ok_or_else(|| anyhow::anyhow!("a last hash that is not a string"))?.to_string(),
+        ))),
+        _ => anyhow::bail!("a last block that is neither null nor [block, hash]"),
+    }
+}
+
+/// 21/12 (the lead's decision A): each `l1_rpcs` endpoint's logs (`l1_rpcs[i]`) not read yet, taken back from
+/// `logs_state_dir` (a file refused: an error, nothing read on).
+pub fn load_kept_logs(cfg: &GatesConfig, logs: &mut BTreeMap<String, OldBridgeLogs>) -> anyhow::Result<()> {
+    let Some(dir) = &cfg.logs_state_dir else { return Ok(()) };
+    for (i, url) in cfg.l1_rpcs.iter().enumerate() {
+        let key = format!("l1_rpcs[{i}]");
+        if logs.contains_key(&key) {
+            continue;
+        }
+        let b = LogsBinding { chain_id: cfg.l1_chain_id, old_bridge: cfg.old_bridge.to_ascii_lowercase(), from: cfg.l1_from_block, endpoint: url.clone() };
+        if let Some(l) = OldBridgeLogs::load(dir, &b).map_err(|e| anyhow::anyhow!("gate A's logs of {key}: {e:#}"))? {
+            logs.insert(key, l);
+        }
+    }
+    Ok(())
+}
+
+/// 21/12 (the lead's decision A): each `l1_rpcs` endpoint's logs kept in `logs_state_dir`.
+pub fn save_kept_logs(cfg: &GatesConfig, logs: &BTreeMap<String, OldBridgeLogs>) -> anyhow::Result<()> {
+    let Some(dir) = &cfg.logs_state_dir else { return Ok(()) };
+    for (i, url) in cfg.l1_rpcs.iter().enumerate() {
+        if let Some(l) = logs.get(&format!("l1_rpcs[{i}]")) {
+            let b = LogsBinding { chain_id: cfg.l1_chain_id, old_bridge: cfg.old_bridge.to_ascii_lowercase(), from: cfg.l1_from_block, endpoint: url.clone() };
+            l.save(dir, &b)?;
+        }
+    }
+    Ok(())
 }
 
 impl OldBridgeLogs {
@@ -999,78 +1096,135 @@ impl OldBridgeLogs {
 
     /// The old bridge `bridge`'s logs read on up to `head`, `span` blocks an `eth_getLogs` (the lead's decision B,
     /// 19/12): only the blocks after the last one read; from its deployment block `from_block` the first time, or when
-    /// the last block read has another hash now (a reorganisation: everything read again). A read that fails keeps
-    /// nothing of itself. `head`'s hash is taken before its logs are read: a reorganisation during the read is seen by
-    /// the next one. N-02: the `GenesisSupplyRecorded` of the new bridge's `minter` are read with them (in the same
-    /// `eth_getLogs`); a minter other than the last read's (none before the new bridge is deployed) is read from
-    /// `from_block` again, everything with it.
+    /// the last block read has another hash now (a reorganisation: everything read again). `head`'s hash is taken
+    /// before its logs are read: a reorganisation during the read is seen by the next one. N-02: the
+    /// `GenesisSupplyRecorded` of the new bridge's `minter` (with its first block) are read too.
+    /// 21/12 (the lead's decision A): the minter APART (another minter, or its last block's hash changed: only its
+    /// records read again, from its first block); an `eth_getLogs` refused for its range asked again over half the
+    /// window, down to [`GATE_A_LOGS_FLOOR`], never a failure (the window taken kept); every [`GATE_A_COMMIT_WINDOWS`]
+    /// windows what was read is kept: a read that fails keeps the blocks up to its last commit, nothing counted twice.
     #[allow(clippy::too_many_arguments)]
     pub fn read_on(
         &mut self,
         l1: &dyn crate::base_capture::BaseRpc,
         bridge: &str,
-        minter: Option<&str>,
+        minter: Option<(&str, u64)>,
         from_block: u64,
         span: u64,
         head: u64,
         say: &dyn Fn(&str),
     ) -> anyhow::Result<()> {
-        let minter = minter.map(str::to_ascii_lowercase);
-        let mut next = match &self.last {
-            None => OldBridgeLogs::default(),
-            Some(_) if self.minter != minter => {
-                say(&format!("the new bridge's minter is {} now: the old bridge's logs are read again from block {from_block}", minter.as_deref().unwrap_or("none")));
-                OldBridgeLogs::default()
-            }
+        let mut span = self.window.unwrap_or(span).max(1);
+        // the old bridge
+        let next = match &self.last {
+            None => self.cleared(Stream::Bridge),
             Some((b, hash)) if block_hash(l1, *b)? == *hash => self.clone(),
             Some((b, _)) => {
                 say(&format!("L1 block {b}, the last one read, has another hash now: the old bridge's logs are read again from block {from_block}"));
-                OldBridgeLogs::default()
+                self.cleared(Stream::Bridge)
             }
         };
-        next.minter = minter;
-        let mut from = next.read_to().map_or(from_block, |b| b + 1);
-        if from > head {
-            *self = next;
+        let from = next.last.as_ref().map_or(from_block, |(b, _)| b + 1);
+        self.read_stream(next, Stream::Bridge, l1, bridge, from, head, &mut span, say)?;
+        // the minter, apart
+        let Some((m, m_from)) = minter else {
+            if self.minter.is_some() {
+                *self = self.cleared(Stream::Minter);
+            }
             return Ok(());
+        };
+        let m = m.to_ascii_lowercase();
+        let fresh = |l: &OldBridgeLogs| OldBridgeLogs { minter: Some(m.clone()), minter_from: m_from, ..l.cleared(Stream::Minter) };
+        let next = if self.minter.as_deref() != Some(m.as_str()) || self.minter_from != m_from {
+            say(&format!("the new bridge's minter is {m} now: its records are read from block {m_from}"));
+            fresh(self)
+        } else {
+            match &self.minter_last {
+                None => self.clone(),
+                Some((b, hash)) if block_hash(l1, *b)? == *hash => self.clone(),
+                Some((b, _)) => {
+                    say(&format!("L1 block {b}, the minter's last one read, has another hash now: its records are read again from block {m_from}"));
+                    fresh(self)
+                }
+            }
+        };
+        let from = next.minter_last.as_ref().map_or(m_from, |(b, _)| b + 1);
+        self.read_stream(next, Stream::Minter, l1, &m, from, head, &mut span, say)
+    }
+
+    /// This reading without one stream's logs (the other one's kept).
+    fn cleared(&self, s: Stream) -> OldBridgeLogs {
+        match s {
+            Stream::Bridge => OldBridgeLogs {
+                minter: self.minter.clone(),
+                records: self.records.clone(),
+                minter_from: self.minter_from,
+                minter_last: self.minter_last.clone(),
+                minter_raw: self.minter_raw.clone(),
+                window: self.window,
+                ..OldBridgeLogs::default()
+            },
+            Stream::Minter => OldBridgeLogs { minter: None, records: Vec::new(), minter_from: 0, minter_last: None, minter_raw: Vec::new(), ..self.clone() },
         }
-        let head_hash = block_hash(l1, head)?;
-        while from <= head {
-            let to = head.min(from + span.max(1) - 1);
-            next.read_window(l1, bridge, from, to)?;
-            from = to + 1;
-            if next.points.len() % 50 == 0 || from > head {
-                say(&format!("CheckpointAccepted read up to L1 block {to} of {head}: {} points", next.points.len()));
+    }
+
+    /// One stream read on from `from` to `head` into `next`, kept in `self` at each commit and at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn read_stream(&mut self, mut next: OldBridgeLogs, s: Stream, l1: &dyn crate::base_capture::BaseRpc, address: &str, mut from: u64, head: u64, span: &mut u64, say: &dyn Fn(&str)) -> anyhow::Result<()> {
+        let what = match s {
+            Stream::Bridge => "CheckpointAccepted",
+            Stream::Minter => "GenesisSupplyRecorded",
+        };
+        if from <= head {
+            let head_hash = block_hash(l1, head)?;
+            let mut since = 0usize;
+            while from <= head {
+                let to = head.min(from.saturating_add(*span - 1));
+                let logs = match fetch_logs(l1, s, address, from, to) {
+                    Ok(logs) => logs,
+                    Err(e) if crate::rpc::range_refused(&e) && *span > GATE_A_LOGS_FLOOR => {
+                        *span = (*span / 2).max(GATE_A_LOGS_FLOOR);
+                        say(&format!("eth_getLogs {from}..={to} refused for its range: {} blocks a window now", *span));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                next.apply(&logs, s)?;
+                match s {
+                    Stream::Bridge => next.raw.extend(logs),
+                    Stream::Minter => next.minter_raw.extend(logs),
+                }
+                from = to + 1;
+                since += 1;
+                if since >= GATE_A_COMMIT_WINDOWS && from <= head {
+                    let kept = Some((to, block_hash(l1, to)?));
+                    match s {
+                        Stream::Bridge => next.last = kept,
+                        Stream::Minter => next.minter_last = kept,
+                    }
+                    next.window = Some(*span);
+                    *self = next.clone();
+                    since = 0;
+                    say(&format!("{what} read up to L1 block {to} of {head}: {} points, kept", next.points.len()));
+                }
+            }
+            say(&format!("{what} read up to L1 block {head}: {} points", next.points.len()));
+            match s {
+                Stream::Bridge => next.last = Some((head, head_hash)),
+                Stream::Minter => next.minter_last = Some((head, head_hash)),
             }
         }
-        next.last = Some((head, head_hash));
+        next.window = Some(*span);
         *self = next;
         Ok(())
     }
 
-    /// One `eth_getLogs` of the old bridge (and of the minter, N-02) over `from..=to` (E-1: an answer that is not a
-    /// list is an error).
-    fn read_window(&mut self, l1: &dyn crate::base_capture::BaseRpc, bridge: &str, from: u64, to: u64) -> anyhow::Result<()> {
-        let filter = match &self.minter {
-            None => serde_json::json!([{
-                "address": bridge,
-                "fromBlock": format!("0x{from:x}"),
-                "toBlock": format!("0x{to:x}"),
-                "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED]],
-            }]),
-            Some(minter) => serde_json::json!([{
-                "address": [bridge, minter],
-                "fromBlock": format!("0x{from:x}"),
-                "toBlock": format!("0x{to:x}"),
-                "topics": [[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED, crate::snapshot::GENESIS_SUPPLY_RECORDED_TOPIC]],
-            }]),
-        };
-        let logs = match l1.rpc("eth_getLogs", filter)? {
-            serde_json::Value::Array(logs) => logs,
-            other => anyhow::bail!("eth_getLogs {from}..={to} answered {} instead of a list of logs", other.to_string().chars().take(200).collect::<String>()),
-        };
+    /// One `eth_getLogs`' logs applied (E-1: each one checked; one of the other stream refused).
+    fn apply(&mut self, logs: &[serde_json::Value], s: Stream) -> anyhow::Result<()> {
         for lg in logs {
             let topics: Vec<String> = lg["topics"].as_array().cloned().unwrap_or_default().iter().map(|t| t.as_str().unwrap_or_default().to_string()).collect();
+            let genesis_log = topics.first().map(String::as_str) == Some(crate::snapshot::GENESIS_SUPPLY_RECORDED_TOPIC);
+            anyhow::ensure!(genesis_log == (s == Stream::Minter), "a log of topic {:?} in the {s:?} read", topics.first());
             if topics.first().map(String::as_str) == Some(TOPIC_BURNED) {
                 // Burned(uint64 indexed index, address indexed from, bytes32 jetsamRecipient, uint64 amount)
                 let data = hex::decode(lg["data"].as_str().unwrap_or("0x").trim_start_matches("0x"))?;
@@ -1111,6 +1265,96 @@ impl OldBridgeLogs {
             self.points.insert(id, Accepted { parent, cp, deposit_blocks });
         }
         Ok(())
+    }
+}
+
+/// One `eth_getLogs` of one stream over `from..=to`: the old bridge's `CheckpointAccepted`, `Burned` and `Paused`, or the
+/// minter's `GenesisSupplyRecorded` (E-1: an answer that is not a list is an error).
+fn fetch_logs(l1: &dyn crate::base_capture::BaseRpc, s: Stream, address: &str, from: u64, to: u64) -> anyhow::Result<Vec<serde_json::Value>> {
+    let topics = match s {
+        Stream::Bridge => serde_json::json!([[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED]]),
+        Stream::Minter => serde_json::json!([crate::snapshot::GENESIS_SUPPLY_RECORDED_TOPIC]),
+    };
+    let filter = serde_json::json!([{ "address": address, "fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}"), "topics": topics }]);
+    match l1.rpc("eth_getLogs", filter)? {
+        serde_json::Value::Array(logs) => Ok(logs),
+        other => anyhow::bail!("eth_getLogs {from}..={to} answered {} instead of a list of logs", other.to_string().chars().take(200).collect::<String>()),
+    }
+}
+
+impl OldBridgeLogs {
+    /// 21/12 (the lead's decision A): kept in `dir` (created 0700, private) as [`gate_a_logs_path`] (0600, written whole
+    /// or not at all): the logs as the endpoint gave them, the last blocks read with their hashes, the window, bound
+    /// to `b`, sealed by the sha256 of its content. Nothing in it is of this machine: a copy is read on elsewhere.
+    pub fn save(&self, dir: &std::path::Path, b: &LogsBinding) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        crate::private_state_dir(dir, true).map_err(|e| anyhow::anyhow!("logs_state_dir: {e:#}"))?;
+        let state = serde_json::json!({
+            "version": GATE_A_LOGS_VERSION,
+            "chain_id": b.chain_id,
+            "old_bridge": b.old_bridge.to_ascii_lowercase(),
+            "from": b.from,
+            "endpoint": b.endpoint,
+            "last": last_json(&self.last),
+            "window": self.window,
+            "logs": self.raw,
+            "minter": self.minter,
+            "minter_from": self.minter_from,
+            "minter_last": last_json(&self.minter_last),
+            "minter_logs": self.minter_raw,
+        });
+        let sha = sha256_hex(&state)?;
+        let path = gate_a_logs_path(dir, &b.endpoint);
+        crate::write_atomic(&path, &serde_json::to_vec(&serde_json::json!({ "state": state, "sha256": sha }))?)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// The reading kept in `dir` for `b`'s endpoint (None: no file): refused when its sha256 is not its content's, or
+    /// when it is bound to another chain, old bridge, first block or endpoint. Its logs are applied again as read.
+    pub fn load(dir: &std::path::Path, b: &LogsBinding) -> anyhow::Result<Option<OldBridgeLogs>> {
+        let path = gate_a_logs_path(dir, &b.endpoint);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => anyhow::bail!("{}: {e}", path.display()),
+        };
+        let refused = |why: String| anyhow::anyhow!("{}: {why}: refused, nothing read on from it", path.display());
+        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| refused(format!("unreadable ({e})")))?;
+        let st = &v["state"];
+        if v["sha256"].as_str() != Some(sha256_hex(st)?.as_str()) {
+            return Err(refused("its sha256 is not the sha256 of its content (changed after it was written)".into()));
+        }
+        if st["version"].as_u64() != Some(GATE_A_LOGS_VERSION) {
+            return Err(refused(format!("version {}: unknown", st["version"])));
+        }
+        let field = |k: &str| st[k].clone();
+        if field("chain_id").as_u64() != Some(b.chain_id) {
+            return Err(refused(format!("bound to chain {}, not {}", st["chain_id"], b.chain_id)));
+        }
+        if field("old_bridge").as_str() != Some(b.old_bridge.to_ascii_lowercase().as_str()) {
+            return Err(refused(format!("bound to the old bridge {}, not {}", st["old_bridge"], b.old_bridge)));
+        }
+        if field("from").as_u64() != Some(b.from) {
+            return Err(refused(format!("bound to the first block {}, not {}", st["from"], b.from)));
+        }
+        if field("endpoint").as_str() != Some(b.endpoint.as_str()) {
+            return Err(refused("bound to another endpoint (not this one's URL as given)".into()));
+        }
+        let list = |k: &str| -> anyhow::Result<Vec<serde_json::Value>> { st[k].as_array().cloned().ok_or_else(|| refused(format!("{k} is not a list"))) };
+        let mut l = OldBridgeLogs {
+            last: last_of(&st["last"]).map_err(|e| refused(format!("{e:#}")))?,
+            window: st["window"].as_u64(),
+            minter: st["minter"].as_str().map(str::to_string),
+            minter_from: st["minter_from"].as_u64().unwrap_or(0),
+            minter_last: last_of(&st["minter_last"]).map_err(|e| refused(format!("{e:#}")))?,
+            ..OldBridgeLogs::default()
+        };
+        let (raw, minter_raw) = (list("logs")?, list("minter_logs")?);
+        l.apply(&raw, Stream::Bridge).map_err(|e| refused(format!("{e:#}")))?;
+        l.apply(&minter_raw, Stream::Minter).map_err(|e| refused(format!("{e:#}")))?;
+        (l.raw, l.minter_raw) = (raw, minter_raw);
+        Ok(Some(l))
     }
 }
 
@@ -1239,7 +1483,8 @@ fn read_base(rpc: &dyn crate::base_capture::BaseRpc, cfg: &GatesConfig, at: u64,
         None => None,
         Some(nb) => Some(w(nb, "snapshotter()")?).filter(|w| *w != [0u8; 32]).map(|w| format!("0x{}", hex::encode(&w[12..]))),
     };
-    logs.read_on(rpc, &bridge, minter.as_deref(), cfg.l1_from_block, cfg.logs_span, at, say)?;
+    let minter_from = cfg.minter_from_block.unwrap_or(cfg.l1_from_block);
+    logs.read_on(rpc, &bridge, minter.as_deref().map(|m| (m, minter_from)), cfg.l1_from_block, cfg.logs_span, at, say)?;
     let token: [u8; 20] = w(&bridge, "token()")?[12..].try_into().expect("20 bytes");
     let total_supply = u128_of(w(&format!("0x{}", hex::encode(token)), "totalSupply()")?);
     let next_burn_index = u64_of(w(&bridge, "nextBurnIndex()")?);
@@ -1534,7 +1779,14 @@ pub fn read(cfg: &GatesConfig, logs: &mut BTreeMap<String, OldBridgeLogs>, say: 
     let l1s: Vec<crate::l1::L1> = cfg.l1_rpcs.iter().map(|u| crate::l1::L1::via(u, egress.clone())).collect();
     let endpoints: Vec<(String, &dyn crate::base_capture::BaseRpc)> =
         l1s.iter().enumerate().map(|(i, l)| (format!("l1_rpcs[{i}]"), l as &dyn crate::base_capture::BaseRpc)).collect();
-    read_on(cfg, &endpoints, &egress, logs, say)
+    // 21/12 (the lead's decision A): each endpoint's logs taken back from logs_state_dir, kept again after the read
+    // (even a failed one: what it read up to its last commit)
+    load_kept_logs(cfg, logs)?;
+    let gates = read_on(cfg, &endpoints, &egress, logs, say);
+    if let Err(e) = save_kept_logs(cfg, logs) {
+        say(&format!("gate A's logs not kept: {e:#}"));
+    }
+    gates
 }
 
 /// [`read`] on gate A's Base `endpoints` (each one's name and its RPC), the nodes reached through `egress`.

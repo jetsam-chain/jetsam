@@ -504,6 +504,8 @@ struct L1LogsState {
     windows: Vec<(u64, u64)>,
     salt: u64,
     fail_at: Option<u64>,
+    /// drpc's free plan (21/12): a range over this many blocks is refused, typed as its JSON-RPC answer.
+    max_range: Option<u64>,
 }
 
 impl crate::base_capture::BaseRpc for L1Logs {
@@ -518,14 +520,21 @@ impl crate::base_capture::BaseRpc for L1Logs {
             "eth_getLogs" => {
                 let (from, to) = (hex(&params[0]["fromBlock"]), hex(&params[0]["toBlock"]));
                 let names_minter = params[0]["address"].to_string().to_ascii_lowercase().contains(&MINTER[2..]);
+                let names_bridge = params[0]["address"].to_string().to_ascii_lowercase().contains(&OLD_BRIDGE[2..]);
                 st.windows.push((from, to));
+                if st.max_range.is_some_and(|m| to - from + 1 > m) {
+                    return Err(anyhow::Error::new(crate::rpc::RpcErrorAnswer {
+                        said: "eth_getLogs: ranges over 100 blocks are not supported on free plan".into(),
+                        message: "ranges over 100 blocks are not supported on free plan".into(),
+                    }));
+                }
                 if st.fail_at.is_some_and(|f| (from..=to).contains(&f)) {
                     anyhow::bail!("the endpoint failed on {from}..={to}");
                 }
                 let logs: Vec<serde_json::Value> = self
                     .burns
                     .iter()
-                    .filter(|(b, ..)| (from..=to).contains(b))
+                    .filter(|(b, ..)| (from..=to).contains(b) && names_bridge)
                     .map(|(b, i, a)| {
                         serde_json::json!({
                             "blockNumber": format!("0x{b:x}"),
@@ -534,7 +543,7 @@ impl crate::base_capture::BaseRpc for L1Logs {
                             "data": format!("0x{}{a:064x}", "11".repeat(32)),
                         })
                     })
-                    .chain(self.pauses.iter().filter(|(b, ..)| (from..=to).contains(b)).map(|(b, until, duration)| {
+                    .chain(self.pauses.iter().filter(|(b, ..)| (from..=to).contains(b) && names_bridge).map(|(b, until, duration)| {
                         serde_json::json!({
                             "blockNumber": format!("0x{b:x}"),
                             "logIndex": "0x1e",
@@ -607,6 +616,144 @@ fn gate_a_reads_the_old_bridges_logs_again_from_the_start_when_the_last_block_re
     assert_eq!((logs.burns, logs.burned, logs.read_to()), (2, 30, Some(13_000)), "nothing counted twice");
     logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 13_500, &|_| {}).unwrap();
     assert_eq!(windows(&l1), vec![(13_001, 13_500)], "then only the new blocks again");
+}
+
+/// 21/12 (drpc's free plan, the lead's decision A): an `eth_getLogs` refused for its range (typed answer,
+/// [`crate::rpc::range_refused`]) is asked again over half the window, down to 100 blocks, never counted as a failure;
+/// the next read starts at the window that was taken.
+#[test]
+fn gate_a_halves_its_window_on_a_range_refusal_down_to_100_never_a_failure() {
+    let l1 = L1Logs { burns: vec![(1_050, 1, 10), (1_950, 2, 20)], pauses: vec![], records: vec![], st: Default::default() };
+    l1.st.lock().unwrap().max_range = Some(100);
+    let mut logs = OldBridgeLogs::default();
+    logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 1_999, &|_| {}).unwrap();
+    let w = windows(&l1);
+    let refused = w.iter().filter(|(f, t)| t - f + 1 > 100).count();
+    assert_eq!(refused, 6, "5 000, 2 500, 1 250, 625, 312, 156 refused: {w:?}");
+    assert_eq!(w.len() - refused, 10, "then 100 blocks a window: {w:?}");
+    assert_eq!((logs.burns, logs.burned, logs.read_to()), (2, 30, Some(1_999)));
+    logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 2_099, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(2_000, 2_099)], "the window taken is kept: nothing refused again");
+    // a refusal that is not about the range is a failure, as before
+    l1.st.lock().unwrap().fail_at = Some(2_150);
+    assert!(logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 2_199, &|_| {}).is_err());
+}
+
+/// 21/12 (the lead's decision A): a long read keeps what it read: every [`GATE_A_COMMIT_WINDOWS`] windows its last block
+/// and that block's hash are taken; a read that fails after keeps the blocks up to there, the next one asks from there.
+#[test]
+fn gate_a_keeps_what_it_read_up_to_its_last_commit_when_a_read_fails() {
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10), (9_000, 2, 20)], pauses: vec![], records: vec![], st: Default::default() };
+    l1.st.lock().unwrap().fail_at = Some(7_050);
+    let mut logs = OldBridgeLogs::default();
+    assert!(logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 100, 20_000, &|_| {}).is_err());
+    let committed = 1_000 + GATE_A_COMMIT_WINDOWS as u64 * 100 - 1;
+    assert_eq!((logs.burns, logs.read_to()), (1, Some(committed)), "kept up to the last commit");
+    windows(&l1);
+    l1.st.lock().unwrap().fail_at = None;
+    logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 100, 20_000, &|_| {}).unwrap();
+    assert_eq!(windows(&l1)[0], (committed + 1, committed + 100), "asked again from there");
+    assert_eq!((logs.burns, logs.burned, logs.read_to()), (2, 30, Some(20_000)), "nothing counted twice");
+}
+
+/// 21/12 (the lead's decision A): another minter than the last read's: only ITS records are read again (from its own
+/// first block), the old bridge's logs are kept.
+#[test]
+fn another_minter_reads_its_records_again_the_old_bridges_logs_are_kept() {
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10)], pauses: vec![], records: vec![(6_000, 4, 1_000, 1_800_172_800)], st: Default::default() };
+    let mut logs = OldBridgeLogs::default();
+    logs.read_on(&l1, OLD_BRIDGE, Some((MINTER, 5_500)), 1_000, 5_000, 8_000, &|_| {}).unwrap();
+    assert_eq!(logs.records.len(), 1);
+    windows(&l1);
+    let other = "0x00000000000000000000000000000000000000d6";
+    logs.read_on(&l1, OLD_BRIDGE, Some((other, 7_000)), 1_000, 5_000, 8_000, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(7_000, 8_000)], "the old bridge has nothing new; the other minter from its block");
+    assert!(logs.records.is_empty(), "the first minter's record is not the other's");
+    assert_eq!(logs.burns, 1, "the old bridge's logs kept");
+}
+
+fn logs_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("gate-a-logs-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// 21/12 (the lead's decision A): gate A's logs of one endpoint kept in a file (0600, in a 0700 directory) bound to
+/// Base's chain, the old bridge, its first block and the endpoint's URL as given, sealed by the sha256 of its content;
+/// copied to another machine it is taken back whole and read on from its last block; another binding or a changed
+/// content is refused, never read on.
+#[test]
+fn gate_a_keeps_its_logs_in_a_file_bound_to_its_endpoint_that_another_machine_takes_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let l1 = L1Logs {
+        burns: vec![(1_500, 1, 10), (7_000, 2, 20)],
+        pauses: vec![(8_000, 1_800_000_000, 172_800)],
+        records: vec![(6_000, 4, 1_000, 1_800_172_800)],
+        st: Default::default(),
+    };
+    let mut logs = OldBridgeLogs::default();
+    logs.read_on(&l1, OLD_BRIDGE, Some((MINTER, 5_500)), 1_000, 5_000, 12_000, &|_| {}).unwrap();
+    let b = LogsBinding { chain_id: 8453, old_bridge: OLD_BRIDGE.into(), from: 1_000, endpoint: "https://base.drpc.org".into() };
+    let here = logs_dir("here");
+    assert_eq!(OldBridgeLogs::load(&here, &b).unwrap(), None, "no file yet: nothing");
+    logs.save(&here, &b).unwrap();
+    let path = gate_a_logs_path(&here, &b.endpoint);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&here).unwrap().permissions().mode() & 0o777, 0o700);
+    // another machine: the file copied into another directory
+    let there = logs_dir("there");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::copy(&path, gate_a_logs_path(&there, &b.endpoint)).unwrap();
+    let mut back = OldBridgeLogs::load(&there, &b).unwrap().expect("taken back");
+    assert_eq!(back, logs, "whole");
+    windows(&l1);
+    back.read_on(&l1, OLD_BRIDGE, Some((MINTER, 5_500)), 1_000, 5_000, 12_400, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(12_001, 12_400), (12_001, 12_400)], "read on from its last block");
+    // another binding: refused
+    for other in [
+        LogsBinding { chain_id: 84532, ..b.clone() },
+        LogsBinding { old_bridge: "0x00000000000000000000000000000000000000b2".into(), ..b.clone() },
+        LogsBinding { from: 999, ..b.clone() },
+    ] {
+        assert!(OldBridgeLogs::load(&there, &other).is_err(), "{other:?}");
+    }
+    let url = "https://base-rpc.publicnode.com";
+    std::fs::copy(&path, gate_a_logs_path(&there, url)).unwrap();
+    let e = OldBridgeLogs::load(&there, &LogsBinding { endpoint: url.into(), ..b.clone() }).unwrap_err();
+    assert!(format!("{e:#}").contains("endpoint"), "{e:#}");
+    // a changed content: refused
+    let text = std::fs::read_to_string(&path).unwrap().replacen("\"from\":1000", "\"from\":1001", 1);
+    std::fs::write(gate_a_logs_path(&there, &b.endpoint), text).unwrap();
+    let e = OldBridgeLogs::load(&there, &b).unwrap_err();
+    assert!(format!("{e:#}").contains("sha256"), "{e:#}");
+    std::fs::remove_dir_all(&here).unwrap();
+    std::fs::remove_dir_all(&there).unwrap();
+}
+
+/// 21/12 (the lead's decision A): gates.toml `logs_state_dir`: each l1_rpcs endpoint's logs (`l1_rpcs[i]`) kept under
+/// its own URL, taken back by a later read (g-gates run again, a co-signer restarted, another machine's copy).
+#[test]
+fn gates_toml_logs_state_dir_keeps_each_endpoints_logs_under_its_url() {
+    let dir = logs_dir("cfg");
+    let cfg = cosign_gates_toml(&format!("logs_state_dir = \"{}\"\nminter_from_block = 5500\n", dir.display()));
+    assert_eq!(cfg.minter_from_block, Some(5_500));
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10)], pauses: vec![], records: vec![], st: Default::default() };
+    let mut read = OldBridgeLogs::default();
+    read.read_on(&l1, &cfg.old_bridge, None, cfg.l1_from_block, 5_000, 3_000, &|_| {}).unwrap();
+    let mut logs = BTreeMap::new();
+    logs.insert("l1_rpcs[1]".to_string(), read.clone());
+    save_kept_logs(&cfg, &logs).unwrap();
+    assert!(gate_a_logs_path(&dir, &cfg.l1_rpcs[1]).exists() && !gate_a_logs_path(&dir, &cfg.l1_rpcs[0]).exists());
+    let mut again = BTreeMap::new();
+    load_kept_logs(&cfg, &mut again).unwrap();
+    assert_eq!(again, logs);
+    // none configured: nothing kept, nothing read
+    let none = cosign_gates_toml("");
+    save_kept_logs(&none, &logs).unwrap();
+    let mut empty = BTreeMap::new();
+    load_kept_logs(&none, &mut empty).unwrap();
+    assert!(empty.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The lead's decision C (19/12): pause n° 1 is posed AT G0 (runbook); from G0 + 1 h on, with no root deposited, an old
@@ -1129,8 +1276,12 @@ fn the_burns_blocks_and_the_minters_records_are_read_with_the_old_bridges_logs()
     logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 12_000, &|_| {}).unwrap();
     assert!(logs.records.is_empty(), "no minter, no record asked");
     windows(&l1);
-    logs.read_on(&l1, OLD_BRIDGE, Some(MINTER), 1_000, 5_000, 12_500, &|_| {}).unwrap();
-    assert_eq!(windows(&l1), vec![(1_000, 5_999), (6_000, 10_999), (11_000, 12_500)], "a new minter: read again from the start");
+    logs.read_on(&l1, OLD_BRIDGE, Some((MINTER, 5_500)), 1_000, 5_000, 12_500, &|_| {}).unwrap();
+    assert_eq!(
+        windows(&l1),
+        vec![(12_001, 12_500), (5_500, 10_499), (10_500, 12_500)],
+        "a new minter (21/12, the lead's decision A): the old bridge read on, the minter read apart from its own first block"
+    );
     assert_eq!(
         logs.burn_log,
         vec![Burn { index: 1, amount: 10, block: 1_500, log_index: 10 }, Burn { index: 2, amount: 20, block: 7_000, log_index: 10 }]
@@ -1145,8 +1296,8 @@ fn the_burns_blocks_and_the_minters_records_are_read_with_the_old_bridges_logs()
     );
     assert_eq!(logs.last_record(980, 1_800_172_800), Some((7_000, 12)));
     assert_eq!(logs.last_record(1_000, 1_800_172_800), None, "not the last record's values");
-    logs.read_on(&l1, OLD_BRIDGE, Some(MINTER), 1_000, 5_000, 13_000, &|_| {}).unwrap();
-    assert_eq!(windows(&l1), vec![(12_501, 13_000)], "the same minter: only the new blocks");
+    logs.read_on(&l1, OLD_BRIDGE, Some((MINTER, 5_500)), 1_000, 5_000, 13_000, &|_| {}).unwrap();
+    assert_eq!(windows(&l1), vec![(12_501, 13_000), (12_501, 13_000)], "the same minter: only the new blocks, each apart");
 }
 
 // ---------------------------------------------------------------- N-11: a failed read of gate A is retried sooner
@@ -1350,8 +1501,10 @@ impl crate::base_capture::BaseRpc for GateBase {
             "eth_getLogs" => {
                 let (from, to) = (num(&params[0]["fromBlock"])?, num(&params[0]["toBlock"])?);
                 let mut logs = Vec::new();
+                // the old bridge's logs to a filter that names it only (21/12: the minter is read apart)
+                let names_bridge = params[0]["address"].to_string().to_ascii_lowercase().contains(&OLD_BRIDGE[2..]);
                 // the genesis point, as initGenesis emits it (CheckpointAccepted, parent 0, no deposit block)
-                if (from..=to).contains(&400) {
+                if (from..=to).contains(&400) && names_bridge {
                     let g = cp(GL);
                     let mut data: Vec<u8> = g.words().concat();
                     for x in [0u64, 12 * 32, 0] {
@@ -1361,7 +1514,7 @@ impl crate::base_capture::BaseRpc for GateBase {
                         "topics": [crate::l1::TOPIC_CHECKPOINT_ACCEPTED, format!("0x{}", hex::encode(g.id())), format!("0x{:064x}", 0)],
                         "data": format!("0x{}", hex::encode(data))}));
                 }
-                if (from..=to).contains(&500) {
+                if (from..=to).contains(&500) && names_bridge {
                     let f = final_point();
                     let mut data: Vec<u8> = f.words().concat();
                     for x in [0u64, 12 * 32, 3, 15, 22, 33] {
