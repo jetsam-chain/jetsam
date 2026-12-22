@@ -1841,19 +1841,78 @@ fn gate_a_in_parallel_reads_what_one_window_after_the_other_reads() {
     l1.st.lock().unwrap().fail_at = Some(4_321);
     l1.st.lock().unwrap().fail_times = Some(2);
     let mut eight = OldBridgeLogs::default();
-    eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 5_000, 12_000, 8, &|_| {}).unwrap();
+    eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 5_000, 12_000, 8, &|_| {}, &|_| {}).unwrap();
     assert_eq!((eight.burns, eight.burned, eight.read_to(), eight.window), (one.burns, one.burned, one.read_to(), Some(100)));
     assert_eq!(eight.raw, one.raw, "the same logs, in block order");
     // a window that never answers: what was read before it is kept up to the last commit, none after it
     l1.st.lock().unwrap().fail_at = Some(20_050);
     l1.st.lock().unwrap().fail_times = None;
     windows(&l1);
-    assert!(eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 100, 30_000, 8, &|_| {}).is_err());
+    assert!(eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 100, 30_000, 8, &|_| {}, &|_| {}).is_err());
     let committed = eight.read_to().unwrap();
     assert!((12_000..20_000).contains(&committed), "{committed}");
-    eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 100, 20_000, 8, &|_| {}).unwrap();
+    eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 100, 20_000, 8, &|_| {}, &|_| {}).unwrap();
     assert_eq!((eight.burns, eight.read_to()), (4, Some(20_000)), "nothing counted twice");
     // gates.toml
     assert_eq!(cosign_gates_toml("").logs_parallel, 1);
     assert_eq!(cosign_gates_toml("logs_parallel = 8\n").logs_parallel, 8);
+}
+
+/// [`GateBase`] under load (drpc, 22/12): its first `left` calls, whatever they ask, refused for its rate limit; or
+/// every `eth_getLogs` from block `fail_from` on failing.
+struct Busy {
+    inner: GateBase,
+    left: Mutex<u32>,
+    fail_from: Option<u64>,
+}
+
+impl crate::base_capture::BaseRpc for Busy {
+    fn rpc(&self, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        {
+            let mut left = self.left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(anyhow::Error::new(crate::rpc::RpcErrorAnswer {
+                    said: format!("{method}: You reached Public endpoint rate limit, please upgrade to paid plan"),
+                    message: "You reached Public endpoint rate limit, please upgrade to paid plan".into(),
+                }));
+            }
+        }
+        if method == "eth_getLogs" {
+            let from = u64::from_str_radix(params[0]["fromBlock"].as_str().unwrap_or_default().trim_start_matches("0x"), 16)?;
+            anyhow::ensure!(self.fail_from.is_none_or(|f| from < f), "eth_getLogs from {from}: the endpoint failed");
+        }
+        self.inner.rpc(method, params)
+    }
+}
+
+/// 22/12 (the lead): an endpoint that refuses its first calls for its rate limit (eth_chainId, the readable head) is
+/// asked again, not set aside for the pass.
+#[test]
+fn gate_a_asks_again_an_endpoint_whose_first_calls_are_refused_for_its_rate_limit() {
+    let e0 = gate_base(1_000, 10_000_000);
+    let busy = Busy { inner: gate_base(1_000, 10_000_000), left: Mutex::new(3), fail_from: None };
+    let named: Vec<(String, &dyn crate::base_capture::BaseRpc)> = vec![("l1_rpcs[0]".into(), &e0), ("l1_rpcs[1]".into(), &busy)];
+    let (_, agreed) = read_base_on(&named, &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).unwrap();
+    assert!(agreed.red.is_empty() && agreed.aside.is_empty(), "{agreed:?}");
+}
+
+/// 22/12 (the lead): with logs_state_dir, what a pass read up to its last commit is in the endpoint's file AT that
+/// commit, not only at the end of the pass (a pass of 11 M blocks stopped half-way lost everything).
+#[test]
+fn gate_a_writes_its_logs_file_at_each_commit() {
+    let dir = logs_dir("commit");
+    let mut cfg = gate_base_cfg();
+    cfg.logs_state_dir = Some(dir.clone());
+    cfg.logs_span = 100;
+    let e0 = gate_base(20_000, 10_000_000);
+    let busy = Busy { inner: gate_base(20_000, 10_000_000), left: Mutex::new(0), fail_from: Some(8_000) };
+    let named: Vec<(String, &dyn crate::base_capture::BaseRpc)> = vec![("l1_rpcs[0]".into(), &e0), ("l1_rpcs[1]".into(), &busy)];
+    let mut logs = BTreeMap::new();
+    let _ = read_base_on(&named, &cfg, &mut logs, &archive(), &|_| {});
+    let b = LogsBinding { chain_id: cfg.l1_chain_id, old_bridge: cfg.old_bridge.to_ascii_lowercase(), from: cfg.l1_from_block, endpoint: cfg.l1_rpcs[1].clone() };
+    let kept = OldBridgeLogs::load(&dir, &b).unwrap().expect("written at its commit");
+    let committed = 100 + GATE_A_COMMIT_WINDOWS as u64 * 100 - 1;
+    assert_eq!(kept.read_to(), Some(committed), "up to its last commit before 8 000");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

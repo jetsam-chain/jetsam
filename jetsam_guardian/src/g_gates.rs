@@ -1032,7 +1032,8 @@ fn asked_again<T>(what: &str, say: &dyn Fn(&str), mut ask: impl FnMut() -> anyho
     let mut n = 0;
     loop {
         match ask() {
-            Err(e) if !crate::rpc::range_refused(&e) && n + 1 < GATE_A_TRIES => {
+            // an answer (a revert, another JSON-RPC error) is not asked again, unless it says the endpoint's rate limit
+            Err(e) if !crate::rpc::range_refused(&e) && (!crate::rpc::answered(&e) || crate::rpc::rate_limit_said(&e)) && n + 1 < GATE_A_TRIES => {
                 n += 1;
                 say(&format!("{what}: failure {n} of {GATE_A_TRIES}, asked again: {e:#}"));
                 std::thread::sleep(crate::snapshot::retry_wait(GATE_A_RETRY_PAUSE, n));
@@ -1106,14 +1107,18 @@ pub fn load_kept_logs(cfg: &GatesConfig, logs: &mut BTreeMap<String, OldBridgeLo
 
 /// 21/12 (the lead's decision A): each `l1_rpcs` endpoint's logs kept in `logs_state_dir`.
 pub fn save_kept_logs(cfg: &GatesConfig, logs: &BTreeMap<String, OldBridgeLogs>) -> anyhow::Result<()> {
-    let Some(dir) = &cfg.logs_state_dir else { return Ok(()) };
-    for (i, url) in cfg.l1_rpcs.iter().enumerate() {
-        if let Some(l) = logs.get(&format!("l1_rpcs[{i}]")) {
-            let b = LogsBinding { chain_id: cfg.l1_chain_id, old_bridge: cfg.old_bridge.to_ascii_lowercase(), from: cfg.l1_from_block, endpoint: url.clone() };
-            l.save(dir, &b)?;
-        }
+    for (key, l) in logs {
+        save_one_kept_logs(cfg, key, l)?;
     }
     Ok(())
+}
+
+/// The logs of endpoint `key` (`l1_rpcs[i]`) kept in `logs_state_dir` (none configured, or another key: nothing).
+fn save_one_kept_logs(cfg: &GatesConfig, key: &str, l: &OldBridgeLogs) -> anyhow::Result<()> {
+    let Some(dir) = &cfg.logs_state_dir else { return Ok(()) };
+    let Some(url) = cfg.l1_rpcs.iter().enumerate().find(|(i, _)| format!("l1_rpcs[{i}]") == key).map(|(_, u)| u) else { return Ok(()) };
+    let b = LogsBinding { chain_id: cfg.l1_chain_id, old_bridge: cfg.old_bridge.to_ascii_lowercase(), from: cfg.l1_from_block, endpoint: url.clone() };
+    l.save(dir, &b)
 }
 
 impl OldBridgeLogs {
@@ -1148,7 +1153,7 @@ impl OldBridgeLogs {
         head: u64,
         say: &dyn Fn(&str),
     ) -> anyhow::Result<()> {
-        self.read_on_parallel(l1, bridge, minter, from_block, span, head, 1, say)
+        self.read_on_parallel(l1, bridge, minter, from_block, span, head, 1, &|_| {}, say)
     }
 
     /// [`OldBridgeLogs::read_on`] with `parallel` windows asked at once, each on its own Tor circuit (22/12, the lead:
@@ -1163,6 +1168,7 @@ impl OldBridgeLogs {
         span: u64,
         head: u64,
         parallel: usize,
+        keep: &dyn Fn(&OldBridgeLogs),
         say: &dyn Fn(&str),
     ) -> anyhow::Result<()> {
         let mut span = self.window.unwrap_or(span).max(1);
@@ -1176,7 +1182,7 @@ impl OldBridgeLogs {
             }
         };
         let from = next.last.as_ref().map_or(from_block, |(b, _)| b + 1);
-        self.read_stream(next, Stream::Bridge, l1, bridge, from, head, &mut span, parallel, say)?;
+        self.read_stream(next, Stream::Bridge, l1, bridge, from, head, &mut span, parallel, keep, say)?;
         // the minter, apart
         let Some((m, m_from)) = minter else {
             if self.minter.is_some() {
@@ -1200,7 +1206,7 @@ impl OldBridgeLogs {
             }
         };
         let from = next.minter_last.as_ref().map_or(m_from, |(b, _)| b + 1);
-        self.read_stream(next, Stream::Minter, l1, &m, from, head, &mut span, parallel, say)
+        self.read_stream(next, Stream::Minter, l1, &m, from, head, &mut span, parallel, keep, say)
     }
 
     /// This reading without one stream's logs (the other one's kept).
@@ -1231,6 +1237,7 @@ impl OldBridgeLogs {
         head: u64,
         span: &mut u64,
         parallel: usize,
+        keep: &dyn Fn(&OldBridgeLogs),
         say: &dyn Fn(&str),
     ) -> anyhow::Result<()> {
         let what = match s {
@@ -1293,6 +1300,7 @@ impl OldBridgeLogs {
                         }
                         next.window = Some(*span);
                         *self = next.clone();
+                        keep(self);
                         since = 0;
                         say(&format!("{what} read up to L1 block {to} of {head}: {} points, kept", next.points.len()));
                     }
@@ -1560,7 +1568,16 @@ fn readable_head(rpc: &dyn crate::base_capture::BaseRpc, confirmations: u64) -> 
 }
 
 /// N-04: gate A's reading of Base on one endpoint, every call at block `at`, its old bridge's logs read on from `logs`.
-fn read_base(rpc: &dyn crate::base_capture::BaseRpc, cfg: &GatesConfig, at: u64, logs: &mut OldBridgeLogs, index: &BTreeMap<u64, Body>, say: &dyn Fn(&str)) -> anyhow::Result<BaseRead> {
+#[allow(clippy::too_many_arguments)]
+fn read_base(
+    rpc: &dyn crate::base_capture::BaseRpc,
+    cfg: &GatesConfig,
+    at: u64,
+    logs: &mut OldBridgeLogs,
+    index: &BTreeMap<u64, Body>,
+    keep: &dyn Fn(&OldBridgeLogs),
+    say: &dyn Fn(&str),
+) -> anyhow::Result<BaseRead> {
     let tag = format!("0x{at:x}");
     let bridge = format!("0x{}", hex::encode(crate::fill::parse20(&cfg.old_bridge)?));
     let call = |to: &str, sig: &str, arg: &[u8]| call_at(rpc, to, &[&crate::l1::selector(sig)[..], arg].concat(), &tag);
@@ -1584,7 +1601,7 @@ fn read_base(rpc: &dyn crate::base_capture::BaseRpc, cfg: &GatesConfig, at: u64,
         cfg.logs_parallel,
         crate::snapshot_tool::PARALLEL_MAX
     );
-    logs.read_on_parallel(rpc, &bridge, minter.as_deref().map(|m| (m, minter_from)), cfg.l1_from_block, cfg.logs_span, at, cfg.logs_parallel, say)?;
+    logs.read_on_parallel(rpc, &bridge, minter.as_deref().map(|m| (m, minter_from)), cfg.l1_from_block, cfg.logs_span, at, cfg.logs_parallel, keep, say)?;
     let token: [u8; 20] = w(&bridge, "token()")?[12..].try_into().expect("20 bytes");
     let total_supply = u128_of(w(&format!("0x{}", hex::encode(token)), "totalSupply()")?);
     let next_burn_index = u64_of(w(&bridge, "nextBurnIndex()")?);
@@ -1685,19 +1702,27 @@ pub fn read_base_on(
     let mut readings: Vec<(String, Result<BaseRead, String>)> = Vec::new();
     let mut heads = Vec::new();
     for (name, rpc) in endpoints {
-        let chain = rpc.rpc("eth_chainId", serde_json::json!([])).and_then(|v| crate::l1::hex_u64(&v));
+        // 22/12 (the lead): asked again on a failure or a rate limit (drpc under load), before the endpoint is set aside
+        let tell = |m: &str| say(&format!("{name}: {m}"));
+        let chain = asked_again("eth_chainId", &tell, || rpc.rpc("eth_chainId", serde_json::json!([])).and_then(|v| crate::l1::hex_u64(&v)));
         if !crate::fast_run::base_chain(chain, cfg.l1_chain_id).map_err(|e| anyhow::anyhow!("gate A's Base endpoint {name}: {e:#}"))? {
             readings.push((name.clone(), Err("eth_chainId not answered".into())));
             continue;
         }
-        match readable_head(*rpc, crate::relayer::DEFAULT_L1_CONFIRMATIONS) {
+        match asked_again("its readable head", &tell, || readable_head(*rpc, crate::relayer::DEFAULT_L1_CONFIRMATIONS)) {
             Ok(head) => heads.push((name, *rpc, head)),
             Err(e) => readings.push((name.clone(), Err(format!("{e:#}")))),
         }
     }
     let at = heads.iter().map(|(_, _, h)| *h).min().unwrap_or(0);
     for (name, rpc, _) in heads {
-        let reading = read_base(rpc, cfg, at, logs.entry(name.clone()).or_default(), index, &|m: &str| say(&format!("{name}: {m}")));
+        // 22/12 (the lead): its logs written to logs_state_dir at each commit, not only after the read
+        let keep = |l: &OldBridgeLogs| {
+            if let Err(e) = save_one_kept_logs(cfg, name, l) {
+                say(&format!("{name}: gate A's logs not kept: {e:#}"));
+            }
+        };
+        let reading = read_base(rpc, cfg, at, logs.entry(name.clone()).or_default(), index, &keep, &|m: &str| say(&format!("{name}: {m}")));
         readings.push((name.clone(), reading.map_err(|e| format!("{e:#}"))));
     }
     Ok((at, agreed_base(readings, at)?))
