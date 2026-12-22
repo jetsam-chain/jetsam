@@ -757,6 +757,23 @@ fn post_json(egress: &Egress, url: &str, body: &[u8], timeout: Duration, bearer:
                     }
                 }
                 said.truncate(ERROR_EXCERPT_BYTES);
+                // 22/12: drpc sends its refusal of a range (HTTP 400) in chunks: its reason is the chunks' bytes, as far
+                // as they were read (an excerpt may end inside one)
+                if head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked")) {
+                    let (mut body, mut at) = (Vec::new(), 0usize);
+                    while let Some(eol) = said.get(at..).and_then(|t| t.windows(2).position(|w| w == b"\r\n")) {
+                        let size_text = String::from_utf8_lossy(&said[at..at + eol]).into_owned();
+                        let Ok(size) = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16) else { break };
+                        at += eol + 2;
+                        if size == 0 {
+                            break;
+                        }
+                        let end = at.saturating_add(size).min(said.len());
+                        body.extend_from_slice(&said[at..end]);
+                        at = end.saturating_add(2);
+                    }
+                    said = body;
+                }
                 return Err(HttpRefusal { url: url.to_string(), status_line: head.lines().next().unwrap_or("").to_string(), body: said }.into());
             }
             let chunked = head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked"));

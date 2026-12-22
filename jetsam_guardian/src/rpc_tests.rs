@@ -909,3 +909,23 @@ fn a_non_200_answer_keeps_a_bounded_clean_excerpt_of_its_body() {
     assert!(!e.chars().any(|c| c.is_control()), "{e:?}");
     assert!(e.contains("red"), "{e}");
 }
+
+/// 22/12: drpc's free plan refuses a range over 100 blocks with HTTP 400 and a CHUNKED body (as read through Tor that
+/// day: `6e\r\n{...}\r\n0\r\n\r\n`); its JSON-RPC message is read through the chunks, so the refusal is a refusal of
+/// the range, never a failure counted.
+#[test]
+fn a_range_refusal_sent_in_chunks_with_http_400_is_a_refusal_of_the_range() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = s.read(&mut buf).unwrap();
+        let body = r#"{"id":1,"jsonrpc":"2.0","error":{"message":"ranges over 100 blocks are not supported on free plan","code":35}}"#;
+        write!(s, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n", body.len(), body).unwrap();
+    });
+    let e = call(&format!("http://127.0.0.1:{port}"), "eth_getLogs", json!([]), Duration::from_secs(5)).unwrap_err();
+    let h = e.downcast_ref::<HttpRefusal>().expect("an HttpRefusal");
+    assert_eq!(h.message().as_deref(), Some("ranges over 100 blocks are not supported on free plan"));
+    assert!(range_refused(&e), "{e:#}");
+}
