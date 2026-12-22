@@ -1186,3 +1186,117 @@ fn a_scanner_keeps_its_window_through_failures_that_are_not_range_refusals() {
     assert_eq!(crate::snapshot::retry_wait(Duration::from_secs(30), 3), Duration::from_secs(90));
     assert_eq!(crate::snapshot::retry_wait(Duration::from_secs(30), 25), Duration::from_secs(300));
 }
+
+// ---- 22/12 (the lead): N windows asked at once, each on its own Tor circuit ----
+
+/// [`Mock`] asked on circuits: each circuit an `eth_getLogs` came on kept; the windows from `limited` answered drpc's
+/// "Public endpoint rate limit" once each; a window holding `broken` fails every time; a range over `max_range` refused
+/// as drpc refuses it (typed).
+struct Circuits {
+    inner: Mock,
+    circuits: Mutex<Vec<usize>>,
+    limited: Mutex<Vec<u64>>,
+    broken: Option<u64>,
+    max_range: Option<u64>,
+}
+
+impl Circuits {
+    fn new(inner: Mock) -> Self {
+        Circuits { inner, circuits: Mutex::new(vec![]), limited: Mutex::new(vec![]), broken: None, max_range: None }
+    }
+}
+
+impl BaseRpc for Circuits {
+    fn rpc(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.inner.rpc(method, params)
+    }
+
+    fn rpc_on(&self, circuit: usize, method: &str, params: Value) -> anyhow::Result<Value> {
+        if method == "eth_getLogs" {
+            let from = crate::l1::hex_u64(&params[0]["fromBlock"])?;
+            let to = crate::l1::hex_u64(&params[0]["toBlock"])?;
+            lock(&self.circuits).push(circuit);
+            if self.max_range.is_some_and(|m| to - from + 1 > m) {
+                lock(&self.inner.w).windows.push((from, to));
+                return Err(anyhow::Error::new(crate::rpc::RpcErrorAnswer {
+                    said: "eth_getLogs: ranges over 100 blocks are not supported on free plan".into(),
+                    message: "ranges over 100 blocks are not supported on free plan".into(),
+                }));
+            }
+            let mut limited = lock(&self.limited);
+            if let Some(i) = limited.iter().position(|b| *b == from) {
+                limited.remove(i);
+                lock(&self.inner.w).windows.push((from, to));
+                return Err(anyhow::Error::new(crate::rpc::RpcErrorAnswer {
+                    said: "eth_getLogs: You reached Public endpoint rate limit, please upgrade to paid plan".into(),
+                    message: "You reached Public endpoint rate limit, please upgrade to paid plan".into(),
+                }));
+            }
+            drop(limited);
+            if self.broken.is_some_and(|b| (from..=to).contains(&b)) {
+                lock(&self.inner.w).windows.push((from, to));
+                anyhow::bail!("the endpoint failed on {from}..={to}");
+            }
+        }
+        self.inner.rpc(method, params)
+    }
+}
+
+/// The windows of a parallel read are asked on circuits 1..=N at once and applied in block order: the same scan as one
+/// window after the other.
+#[test]
+fn parallel_windows_are_asked_on_their_own_circuits_and_applied_in_block_order() {
+    let one = Mock::new(honest_logs(), 25_000, 2_500);
+    let serial = Mutex::new(LogScan::new(watched(), FROM, 1_000));
+    advance(&serial, &one, 25_000, 1_000).unwrap();
+    let c = Circuits::new(Mock::new(honest_logs(), 25_000, 2_500));
+    let scan = Mutex::new(LogScan::new(watched(), FROM, 1_000));
+    assert_eq!(advance_parallel(&scan, &c, 4, Duration::ZERO, 25_000, 1_000).unwrap(), 25);
+    let (a, b) = (lock(&serial), lock(&scan));
+    assert_eq!((b.next, b.transfers.clone(), b.records.clone(), b.genesis.clone()), (a.next, a.transfers.clone(), a.records.clone(), a.genesis.clone()));
+    let mut used = lock(&c.circuits).clone();
+    used.sort_unstable();
+    used.dedup();
+    assert_eq!(used, vec![1, 2, 3, 4]);
+    // at most max_windows windows applied
+    let c = Circuits::new(Mock::new(honest_logs(), 25_000, 2_500));
+    let scan = Mutex::new(LogScan::new(watched(), FROM, 1_000));
+    assert_eq!(advance_parallel(&scan, &c, 4, Duration::ZERO, 25_000, 6).unwrap(), 6);
+    assert_eq!(lock(&scan).next, FROM + 6_000);
+}
+
+/// A window refused for the endpoint's rate limit is asked again after a pause: no failure, the window not halved.
+#[test]
+fn a_rate_limited_window_is_asked_again_never_a_failure_nor_a_smaller_window() {
+    let c = Circuits::new(Mock::new(honest_logs(), 25_000, 2_500));
+    lock(&c.limited).extend([5_000, 5_000, 9_000]);
+    let scan = Mutex::new(LogScan::new(watched(), FROM, 1_000));
+    assert_eq!(advance_parallel(&scan, &c, 4, Duration::ZERO, 25_000, 1_000).unwrap(), 25);
+    assert_eq!({ let s = lock(&scan); (s.next, s.window) }, (25_001, 1_000));
+    assert_eq!(lock(&c.inner.w).windows.iter().filter(|w| **w == (5_000, 5_999)).count(), 3);
+}
+
+/// A window that fails: the windows before it are applied, none after it (no hole); the window is halved as by
+/// [`advance`] (the caller sets it back on a failure that is no refusal of the range).
+#[test]
+fn a_failed_window_keeps_the_windows_before_it_and_none_after_it() {
+    let mut c = Circuits::new(Mock::new(honest_logs(), 25_000, 2_500));
+    c.broken = Some(3_500);
+    let scan = Mutex::new(LogScan::new(watched(), FROM, 1_000));
+    assert!(advance_parallel(&scan, &c, 4, Duration::ZERO, 25_000, 1_000).is_err());
+    assert_eq!(lock(&scan).next, 3_000, "1 000..=2 999 applied, 3 000.. asked again later, 4 000.. not applied");
+    assert!(lock(&scan).transfers.iter().all(|t| t.block < 3_000));
+}
+
+/// A refusal of the range: the error says it ([`range_too_large`]), the window halved, nothing applied from it on.
+#[test]
+fn a_refusal_of_the_range_in_parallel_halves_the_window() {
+    let mut c = Circuits::new(Mock::new(honest_logs(), 25_000, 2_500));
+    c.max_range = Some(500);
+    let scan = Mutex::new(LogScan::new(watched(), FROM, 1_000));
+    let e = advance_parallel(&scan, &c, 4, Duration::ZERO, 25_000, 1_000).unwrap_err();
+    assert!(range_too_large(&e), "{e:#}");
+    assert_eq!({ let s = lock(&scan); (s.next, s.window) }, (FROM, 500));
+    assert_eq!(advance_parallel(&scan, &c, 4, Duration::ZERO, 25_000, 1_000).unwrap(), 49);
+    assert_eq!(lock(&scan).next, 25_001);
+}

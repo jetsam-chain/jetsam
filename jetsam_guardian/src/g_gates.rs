@@ -907,6 +907,10 @@ pub struct GatesConfig {
     /// L1 blocks per `eth_getLogs` (the endpoint's bound; 5 000 by default, as the robots).
     #[serde(default = "default_logs_span")]
     pub logs_span: u64,
+    /// 22/12 (the lead): `eth_getLogs` windows asked at once, each on its own Tor circuit, 1 to
+    /// [`crate::snapshot_tool::PARALLEL_MAX`] (1 by default: one after the other).
+    #[serde(default = "default_logs_parallel")]
+    pub logs_parallel: usize,
     /// `Config.firstBurnIndex` of the old bridge, from its deployment record (1 for the first bridge).
     pub first_burn_index: u64,
     /// A relayer's archive directory (`<state_dir>/archive`: `index.json`, `blocks/`), read only.
@@ -947,6 +951,10 @@ pub struct GateNodeConfig {
     /// mseed1 and mseed4 (the operator's rule).
     #[serde(default)]
     pub required: bool,
+}
+
+fn default_logs_parallel() -> usize {
+    1
 }
 
 fn default_logs_span() -> u64 {
@@ -1140,6 +1148,23 @@ impl OldBridgeLogs {
         head: u64,
         say: &dyn Fn(&str),
     ) -> anyhow::Result<()> {
+        self.read_on_parallel(l1, bridge, minter, from_block, span, head, 1, say)
+    }
+
+    /// [`OldBridgeLogs::read_on`] with `parallel` windows asked at once, each on its own Tor circuit (22/12, the lead:
+    /// gates.toml `logs_parallel`), applied in block order up to the first window that failed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_on_parallel(
+        &mut self,
+        l1: &dyn crate::base_capture::BaseRpc,
+        bridge: &str,
+        minter: Option<(&str, u64)>,
+        from_block: u64,
+        span: u64,
+        head: u64,
+        parallel: usize,
+        say: &dyn Fn(&str),
+    ) -> anyhow::Result<()> {
         let mut span = self.window.unwrap_or(span).max(1);
         // the old bridge
         let next = match &self.last {
@@ -1151,7 +1176,7 @@ impl OldBridgeLogs {
             }
         };
         let from = next.last.as_ref().map_or(from_block, |(b, _)| b + 1);
-        self.read_stream(next, Stream::Bridge, l1, bridge, from, head, &mut span, say)?;
+        self.read_stream(next, Stream::Bridge, l1, bridge, from, head, &mut span, parallel, say)?;
         // the minter, apart
         let Some((m, m_from)) = minter else {
             if self.minter.is_some() {
@@ -1175,7 +1200,7 @@ impl OldBridgeLogs {
             }
         };
         let from = next.minter_last.as_ref().map_or(m_from, |(b, _)| b + 1);
-        self.read_stream(next, Stream::Minter, l1, &m, from, head, &mut span, say)
+        self.read_stream(next, Stream::Minter, l1, &m, from, head, &mut span, parallel, say)
     }
 
     /// This reading without one stream's logs (the other one's kept).
@@ -1196,7 +1221,18 @@ impl OldBridgeLogs {
 
     /// One stream read on from `from` to `head` into `next`, kept in `self` at each commit and at the end.
     #[allow(clippy::too_many_arguments)]
-    fn read_stream(&mut self, mut next: OldBridgeLogs, s: Stream, l1: &dyn crate::base_capture::BaseRpc, address: &str, mut from: u64, head: u64, span: &mut u64, say: &dyn Fn(&str)) -> anyhow::Result<()> {
+    fn read_stream(
+        &mut self,
+        mut next: OldBridgeLogs,
+        s: Stream,
+        l1: &dyn crate::base_capture::BaseRpc,
+        address: &str,
+        mut from: u64,
+        head: u64,
+        span: &mut u64,
+        parallel: usize,
+        say: &dyn Fn(&str),
+    ) -> anyhow::Result<()> {
         let what = match s {
             Stream::Bridge => "CheckpointAccepted",
             Stream::Minter => "GenesisSupplyRecorded",
@@ -1204,38 +1240,62 @@ impl OldBridgeLogs {
         if from <= head {
             let head_hash = asked_again(&format!("the hash of L1 block {head}"), say, || block_hash(l1, head))?;
             let mut since = 0usize;
-            while from <= head {
-                let to = head.min(from.saturating_add(*span - 1));
-                let logs = match asked_again(&format!("eth_getLogs {from}..={to}"), say, || fetch_logs(l1, s, address, from, to)) {
-                    Ok(logs) => logs,
-                    Err(e) if crate::rpc::range_refused(&e) && *span > GATE_A_LOGS_FLOOR => {
-                        *span = (*span / 2).max(GATE_A_LOGS_FLOOR);
-                        say(&format!("eth_getLogs {from}..={to} refused for its range: {} blocks a window now", *span));
-                        continue;
-                    }
-                    Err(e) => {
-                        // 22/12 (the lead): the window taken is kept, even when nothing was read since the last commit
-                        self.window = Some(*span);
-                        return Err(e);
-                    }
-                };
-                next.apply(&logs, s)?;
-                match s {
-                    Stream::Bridge => next.raw.extend(logs),
-                    Stream::Minter => next.minter_raw.extend(logs),
+            'read: while from <= head {
+                // 22/12 (the lead): `parallel` windows asked at once (each on its own Tor circuit), applied in block order
+                let mut windows = Vec::new();
+                let mut f = from;
+                while windows.len() < parallel.max(1) && f <= head {
+                    let t = head.min(f.saturating_add(*span - 1));
+                    windows.push((f, t));
+                    f = t + 1;
                 }
-                from = to + 1;
-                since += 1;
-                if since >= GATE_A_COMMIT_WINDOWS && from <= head {
-                    let kept = Some((to, asked_again(&format!("the hash of L1 block {to}"), say, || block_hash(l1, to))?));
-                    match s {
-                        Stream::Bridge => next.last = kept,
-                        Stream::Minter => next.minter_last = kept,
+                let answers = if let Some(l1) = l1.as_sync().filter(|_| parallel > 1) {
+                    // what the windows' readers say, said once they are all back (in their order)
+                    let heard = std::sync::Mutex::new(Vec::new());
+                    let answers = crate::snapshot::ask_in_parallel(&windows, GATE_A_RETRY_PAUSE, &|c, f, t| {
+                        let tell = |l: &str| heard.lock().unwrap_or_else(|p| p.into_inner()).push(l.to_string());
+                        asked_again(&format!("eth_getLogs {f}..={t} (Tor circuit {c})"), &tell, || fetch_logs_on(l1, Some(c), s, address, f, t))
+                    });
+                    for l in heard.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                        say(&l);
                     }
-                    next.window = Some(*span);
-                    *self = next.clone();
-                    since = 0;
-                    say(&format!("{what} read up to L1 block {to} of {head}: {} points, kept", next.points.len()));
+                    answers
+                } else {
+                    let (f, t) = windows[0];
+                    vec![asked_again(&format!("eth_getLogs {f}..={t}"), say, || fetch_logs_on(l1, None, s, address, f, t))]
+                };
+                for ((f, to), answer) in windows.into_iter().zip(answers) {
+                    let logs = match answer {
+                        Ok(logs) => logs,
+                        Err(e) if crate::rpc::range_refused(&e) && *span > GATE_A_LOGS_FLOOR => {
+                            *span = (*span / 2).max(GATE_A_LOGS_FLOOR);
+                            say(&format!("eth_getLogs {f}..={to} refused for its range: {} blocks a window now", *span));
+                            continue 'read;
+                        }
+                        Err(e) => {
+                            // 22/12 (the lead): the window taken is kept, even when nothing was read since the last commit
+                            self.window = Some(*span);
+                            return Err(e);
+                        }
+                    };
+                    next.apply(&logs, s)?;
+                    match s {
+                        Stream::Bridge => next.raw.extend(logs),
+                        Stream::Minter => next.minter_raw.extend(logs),
+                    }
+                    from = to + 1;
+                    since += 1;
+                    if since >= GATE_A_COMMIT_WINDOWS && from <= head {
+                        let kept = Some((to, asked_again(&format!("the hash of L1 block {to}"), say, || block_hash(l1, to))?));
+                        match s {
+                            Stream::Bridge => next.last = kept,
+                            Stream::Minter => next.minter_last = kept,
+                        }
+                        next.window = Some(*span);
+                        *self = next.clone();
+                        since = 0;
+                        say(&format!("{what} read up to L1 block {to} of {head}: {} points, kept", next.points.len()));
+                    }
                 }
             }
             say(&format!("{what} read up to L1 block {head}: {} points", next.points.len()));
@@ -1300,13 +1360,17 @@ impl OldBridgeLogs {
 
 /// One `eth_getLogs` of one stream over `from..=to`: the old bridge's `CheckpointAccepted`, `Burned` and `Paused`, or the
 /// minter's `GenesisSupplyRecorded` (E-1: an answer that is not a list is an error).
-fn fetch_logs(l1: &dyn crate::base_capture::BaseRpc, s: Stream, address: &str, from: u64, to: u64) -> anyhow::Result<Vec<serde_json::Value>> {
+fn fetch_logs_on(l1: &dyn crate::base_capture::BaseRpc, circuit: Option<usize>, s: Stream, address: &str, from: u64, to: u64) -> anyhow::Result<Vec<serde_json::Value>> {
     let topics = match s {
         Stream::Bridge => serde_json::json!([[crate::l1::TOPIC_CHECKPOINT_ACCEPTED, TOPIC_BURNED, TOPIC_PAUSED]]),
         Stream::Minter => serde_json::json!([crate::snapshot::GENESIS_SUPPLY_RECORDED_TOPIC]),
     };
     let filter = serde_json::json!([{ "address": address, "fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}"), "topics": topics }]);
-    match l1.rpc("eth_getLogs", filter)? {
+    let answer = match circuit {
+        Some(c) => l1.rpc_on(c, "eth_getLogs", filter)?,
+        None => l1.rpc("eth_getLogs", filter)?,
+    };
+    match answer {
         serde_json::Value::Array(logs) => Ok(logs),
         other => anyhow::bail!("eth_getLogs {from}..={to} answered {} instead of a list of logs", other.to_string().chars().take(200).collect::<String>()),
     }
@@ -1514,7 +1578,13 @@ fn read_base(rpc: &dyn crate::base_capture::BaseRpc, cfg: &GatesConfig, at: u64,
         Some(nb) => Some(w(nb, "snapshotter()")?).filter(|w| *w != [0u8; 32]).map(|w| format!("0x{}", hex::encode(&w[12..]))),
     };
     let minter_from = cfg.minter_from_block.unwrap_or(cfg.l1_from_block);
-    logs.read_on(rpc, &bridge, minter.as_deref().map(|m| (m, minter_from)), cfg.l1_from_block, cfg.logs_span, at, say)?;
+    anyhow::ensure!(
+        (1..=crate::snapshot_tool::PARALLEL_MAX).contains(&cfg.logs_parallel),
+        "gates.toml logs_parallel = {}: 1 to {}",
+        cfg.logs_parallel,
+        crate::snapshot_tool::PARALLEL_MAX
+    );
+    logs.read_on_parallel(rpc, &bridge, minter.as_deref().map(|m| (m, minter_from)), cfg.l1_from_block, cfg.logs_span, at, cfg.logs_parallel, say)?;
     let token: [u8; 20] = w(&bridge, "token()")?[12..].try_into().expect("20 bytes");
     let total_supply = u128_of(w(&format!("0x{}", hex::encode(token)), "totalSupply()")?);
     let next_burn_index = u64_of(w(&bridge, "nextBurnIndex()")?);

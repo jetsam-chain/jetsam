@@ -124,7 +124,17 @@ pub struct Wanted {
     pub now: Option<u64>,
     /// build: the pause before an endpoint is asked again after a failure (None: [`PRESCAN_PAUSE`]).
     pub pause: Option<std::time::Duration>,
+    /// prescan only (22/12, the lead): `--parallel N`, each endpoint's windows asked N at once, each on its own Tor
+    /// circuit ([`crate::snapshot::advance_parallel`]); 1: one after the other.
+    pub parallel: usize,
 }
+
+/// `--parallel`: at most this many windows of one endpoint asked at once.
+pub const PARALLEL_MAX: usize = 16;
+
+/// The first wait before a window refused for the endpoint's rate limit is asked again (n times this after n refusals,
+/// at most 10 times).
+pub const RATE_LIMIT_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One leaf of the file: a holder at B, its amount (µJTM, decimal), its proof (§16), whether it is a contract at B.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -406,7 +416,7 @@ pub fn compare_states(dir: &std::path::Path, names: &[String], w: &Wanted) -> an
 /// One endpoint of [`prescan`]: its chain checked, its finalized block read, its scan resumed from its state (or from
 /// the first block) and read to that block, kept after each batch of windows; a window the endpoint says is too large
 /// halved and asked again at once; another failure retried after `pause`, given up after [`PRESCAN_TRIES`] in a row.
-fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::Path, pause: std::time::Duration, say: &(dyn Fn(&str) + Sync)) -> anyhow::Result<u64> {
+fn prescan_endpoint(name: &str, rpc: &(dyn BaseRpc + Sync), w: &Wanted, dir: &std::path::Path, pause: std::time::Duration, say: &(dyn Fn(&str) + Sync)) -> anyhow::Result<u64> {
     let tell = |l: &str| say(&format!("Base endpoint {name}: {l}"));
     let failed = std::cell::Cell::new(0usize);
     let failure = |e: anyhow::Error| -> anyhow::Result<()> {
@@ -468,7 +478,13 @@ fn prescan_endpoint(name: &str, rpc: &dyn BaseRpc, w: &Wanted, dir: &std::path::
         if next > fin {
             break;
         }
-        match crate::snapshot::advance(&scan, rpc, fin, crate::snapshot::WINDOWS_PER_PASS) {
+        // 22/12 (the lead): --parallel N, N windows at once, each on its own Tor circuit, applied in block order
+        let advanced = if w.parallel > 1 {
+            crate::snapshot::advance_parallel(&scan, rpc, w.parallel, pause.min(RATE_LIMIT_PAUSE), fin, crate::snapshot::WINDOWS_PER_PASS)
+        } else {
+            crate::snapshot::advance(&scan, rpc, fin, crate::snapshot::WINDOWS_PER_PASS)
+        };
+        match advanced {
             Ok(_) => {
                 failed.set(0);
                 keep(&mut file);
@@ -1004,7 +1020,7 @@ pub const USAGE: &str = "jg-snapshot build --base <url> --base <url> [--base <ur
      blocks only): a later run reads again the 1000 blocks before it and the blocks after; the bulk can be read days \
      before the pause by a run with a --block already final (that run's file may be refused: its scan is kept all the same)]\n\
      jg-snapshot prescan --base <url> --base <url> [--base <url>…, each on another host] --old-wjtm <0x…> --old-bridge <0x…> \
-     --minter <0x…> --bridge <0x…> --from-block <n> --scan-state <dir> [--chain-id <id>] [--log-window <n>] [--until-block <U>, below each endpoint's finalized block: read up to U, bound to U]: build's scan \
+     --minter <0x…> --bridge <0x…> --from-block <n> --scan-state <dir> [--chain-id <id>] [--log-window <n>] [--until-block <U>, below each endpoint's finalized block: read up to U, bound to U] [--parallel <N>, 1 to 16: N windows at once, each on its own Tor circuit]: build's scan \
      of the old wJTM's logs read up to each endpoint's finalized block into <dir> (eth_chainId, the finalized block and \
      eth_getLogs only: the minter and the bridge need not be deployed yet), for the build at B to resume, then the kept \
      scans compared on the blocks they all read (an error if they differ); never run while a build on the same <dir> runs; \
@@ -1183,6 +1199,14 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 scan_state: Some(std::path::PathBuf::from(state)),
                 now: None,
                 pause: None,
+                parallel: match a.value("--parallel") {
+                    None => 1,
+                    Some(n) => {
+                        let n: usize = n.parse().map_err(|_| anyhow::anyhow!("--parallel: not a number"))?;
+                        anyhow::ensure!((1..=PARALLEL_MAX).contains(&n), "--parallel {n}: 1 to {PARALLEL_MAX}");
+                        n
+                    }
+                },
                 until_block: a.value("--until-block").map(|u| u.parse()).transpose().map_err(|_| anyhow::anyhow!("--until-block: not a number"))?,
             };
             let urls = a.values("--base");
@@ -1223,6 +1247,7 @@ pub fn cli(args: &[String]) -> anyhow::Result<()> {
                 until_block: None,
                 now: None,
                 pause: None,
+                parallel: 1,
             };
             let urls = a.values("--base");
             // F-04 (the team lead, 19/12): the --base endpoints checked as fast-run's (FR-7, M-7) before any scan: two at

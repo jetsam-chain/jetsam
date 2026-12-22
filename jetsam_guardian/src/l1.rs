@@ -382,6 +382,18 @@ impl L1 {
         })
     }
 
+    /// 22/12 (the lead): the call on Tor circuit `circuit` ([`crate::rpc::Egress::OnionCircuit`]): one endpoint reached
+    /// through Tor only; any other (several endpoints, another egress): as [`L1::rpc`].
+    pub fn rpc_on(&self, circuit: usize, method: &str, params: Value) -> anyhow::Result<Value> {
+        match self.egress {
+            crate::rpc::Egress::Onion { socks } if self.more.is_empty() => {
+                let circuit = u16::try_from(circuit).map_err(|_| anyhow::anyhow!("circuit {circuit}: too large"))?;
+                crate::rpc::call_via(&crate::rpc::Egress::OnionCircuit { socks, circuit }, &self.url, method, params, self.timeout)
+            }
+            _ => self.rpc(method, params),
+        }
+    }
+
     /// M-7 for endpoint `i` (`url`) of several: it said the chain wanted (asked once, until it does). Not said: an
     /// error that is no answer (the next endpoint is asked).
     fn chain_said(&self, i: usize, url: &str) -> anyhow::Result<()> {

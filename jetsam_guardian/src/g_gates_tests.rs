@@ -512,6 +512,10 @@ struct L1LogsState {
 }
 
 impl crate::base_capture::BaseRpc for L1Logs {
+    fn as_sync(&self) -> Option<&(dyn crate::base_capture::BaseRpc + Sync)> {
+        Some(self)
+    }
+
     fn rpc(&self, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         let hex = |v: &serde_json::Value| u64::from_str_radix(v.as_str().unwrap_or_default().trim_start_matches("0x"), 16).unwrap();
         let mut st = self.st.lock().unwrap();
@@ -1821,4 +1825,35 @@ fn a_window_that_fails_now_and_then_is_asked_again_before_the_pass_fails() {
     l1.st.lock().unwrap().fail_times = None;
     assert!(logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 100, 2_099, &|_| {}).is_err());
     assert_eq!(windows(&l1), vec![(2_000, 2_099); GATE_A_TRIES]);
+}
+
+/// 22/12 (the lead): gates.toml `logs_parallel = N`: N windows asked at once (each on its own Tor circuit), applied in
+/// block order: the same reading as one window after the other, a refusal of the range halving as before, a failing
+/// window asked again; 1 to 16, 1 by default.
+#[test]
+fn gate_a_in_parallel_reads_what_one_window_after_the_other_reads() {
+    let burns = vec![(1_050, 1, 10), (1_950, 2, 20), (4_321, 3, 30), (9_999, 4, 40)];
+    let serial = L1Logs { burns: burns.clone(), pauses: vec![], records: vec![], st: Default::default() };
+    let mut one = OldBridgeLogs::default();
+    one.read_on(&serial, OLD_BRIDGE, None, 1_000, 100, 12_000, &|_| {}).unwrap();
+    let l1 = L1Logs { burns, pauses: vec![], records: vec![], st: Default::default() };
+    l1.st.lock().unwrap().max_range = Some(100);
+    l1.st.lock().unwrap().fail_at = Some(4_321);
+    l1.st.lock().unwrap().fail_times = Some(2);
+    let mut eight = OldBridgeLogs::default();
+    eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 5_000, 12_000, 8, &|_| {}).unwrap();
+    assert_eq!((eight.burns, eight.burned, eight.read_to(), eight.window), (one.burns, one.burned, one.read_to(), Some(100)));
+    assert_eq!(eight.raw, one.raw, "the same logs, in block order");
+    // a window that never answers: what was read before it is kept up to the last commit, none after it
+    l1.st.lock().unwrap().fail_at = Some(20_050);
+    l1.st.lock().unwrap().fail_times = None;
+    windows(&l1);
+    assert!(eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 100, 30_000, 8, &|_| {}).is_err());
+    let committed = eight.read_to().unwrap();
+    assert!((12_000..20_000).contains(&committed), "{committed}");
+    eight.read_on_parallel(&l1, OLD_BRIDGE, None, 1_000, 100, 20_000, 8, &|_| {}).unwrap();
+    assert_eq!((eight.burns, eight.read_to()), (4, Some(20_000)), "nothing counted twice");
+    // gates.toml
+    assert_eq!(cosign_gates_toml("").logs_parallel, 1);
+    assert_eq!(cosign_gates_toml("logs_parallel = 8\n").logs_parallel, 8);
 }

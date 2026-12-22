@@ -85,8 +85,8 @@ fn onion_egress_routes_loopback_direct_onion_through_socks_and_refuses_the_rest(
     assert_eq!(e.route("http://127.0.0.2:8545/x").unwrap(), Route::Loopback("127.0.0.2:8545".parse().unwrap()));
     assert_eq!(e.route("http://[::1]:8545/").unwrap(), Route::Loopback("[::1]:8545".parse().unwrap()));
     let a = onion('a');
-    assert_eq!(e.route(&format!("http://{a}:19711/rpc")).unwrap(), Route::Socks { proxy, host: a.clone(), port: 19711 });
-    assert_eq!(e.route(&format!("http://{a}")).unwrap(), Route::Socks { proxy, host: a.clone(), port: 80 });
+    assert_eq!(e.route(&format!("http://{a}:19711/rpc")).unwrap(), Route::Socks { proxy, host: a.clone(), port: 19711, circuit: None });
+    assert_eq!(e.route(&format!("http://{a}")).unwrap(), Route::Socks { proxy, host: a.clone(), port: 80, circuit: None });
     for url in [
         "http://10.77.0.1:19711".to_string(),
         "http://203.0.113.7:8545".into(),
@@ -473,10 +473,10 @@ fn a_json_rpc_batch_is_one_request_and_its_answers_are_matched_by_id() {
 fn c2_onion_egress_sends_an_https_name_to_tor_as_a_name() {
     let proxy: std::net::SocketAddr = "127.0.0.1:9050".parse().unwrap();
     let e = Egress::onion("127.0.0.1:9050").unwrap();
-    assert_eq!(e.route("https://mainnet.base.org").unwrap(), Route::Socks { proxy, host: "mainnet.base.org".into(), port: 443 });
+    assert_eq!(e.route("https://mainnet.base.org").unwrap(), Route::Socks { proxy, host: "mainnet.base.org".into(), port: 443, circuit: None });
     assert_eq!(
         e.route("https://base-rpc.publicnode.com:8443/x").unwrap(),
-        Route::Socks { proxy, host: "base-rpc.publicnode.com".into(), port: 8443 }
+        Route::Socks { proxy, host: "base-rpc.publicnode.com".into(), port: 8443, circuit: None }
     );
     let a = onion('a');
     for url in [
@@ -928,4 +928,52 @@ fn a_range_refusal_sent_in_chunks_with_http_400_is_a_refusal_of_the_range() {
     let h = e.downcast_ref::<HttpRefusal>().expect("an HttpRefusal");
     assert_eq!(h.message().as_deref(), Some("ranges over 100 blocks are not supported on free plan"));
     assert!(range_refused(&e), "{e:#}");
+}
+
+/// 22/12 (the lead): an isolated circuit: the SOCKS5 connection offers user/password (RFC 1929) only, user `jtm-<i>`,
+/// so Tor (IsolateSOCKSAuth, on by default) gives each circuit number its own circuit; the name still reaches Tor as a
+/// name, and the route is the onion egress's otherwise.
+#[test]
+fn an_isolated_circuit_authenticates_to_tor_with_its_own_user_name() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let h = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut greeting = [0u8; 3];
+        s.read_exact(&mut greeting).unwrap();
+        s.write_all(&[5, 2]).unwrap();
+        let mut ver_len = [0u8; 2];
+        s.read_exact(&mut ver_len).unwrap();
+        let mut user = vec![0u8; ver_len[1] as usize];
+        s.read_exact(&mut user).unwrap();
+        let mut plen = [0u8; 1];
+        s.read_exact(&mut plen).unwrap();
+        let mut pass = vec![0u8; plen[0] as usize];
+        s.read_exact(&mut pass).unwrap();
+        s.write_all(&[1, 0]).unwrap();
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).unwrap();
+        let mut rest = vec![0u8; head[4] as usize + 2];
+        s.read_exact(&mut rest).unwrap();
+        s.write_all(&[5, 0, 0, 1, 10, 0, 0, 1, 0x1f, 0x90]).unwrap();
+        let mut req = String::new();
+        let mut buf = vec![0u8; 4096];
+        while !req.contains("\"params\"") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0);
+            req.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": 9}).to_string();
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        (greeting.to_vec(), ver_len[0], String::from_utf8(user).unwrap(), pass.len(), String::from_utf8(rest[..head[4] as usize].to_vec()).unwrap())
+    });
+    let e = Egress::OnionCircuit { socks: proxy, circuit: 3 };
+    let a = onion('c');
+    assert_eq!(e.route(&format!("http://{a}:19711/")).unwrap(), Route::Socks { proxy, host: a.clone(), port: 19711, circuit: Some(3) });
+    assert!(e.route("http://localhost:1").is_err(), "the onion egress's rules");
+    assert_eq!(call_via(&e, &format!("http://{a}:19711/"), "x", json!([]), Duration::from_secs(5)).unwrap(), json!(9));
+    let (greeting, ver, user, plen, host) = h.join().unwrap();
+    assert_eq!(greeting, vec![5, 1, 2], "user/password offered, alone");
+    assert_eq!((ver, user.as_str(), host.as_str()), (1, "jtm-3", a.as_str()));
+    assert!(plen > 0);
 }

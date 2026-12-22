@@ -226,7 +226,7 @@ impl BaseRpc for Down {
 }
 
 fn wanted() -> Wanted {
-    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None, until_block: None, now: Some(TIME_B), pause: Some(std::time::Duration::ZERO) }
+    Wanted { chain_id: CHAIN, old_wjtm: TOKEN, old_bridge: OLD_BRIDGE, minter: MINTER, bridge: BRIDGE, from_block: FROM, block: B, deadline: None, code_batch: CODE_BATCH, log_window: 10_000, scan_state: None, until_block: None, now: Some(TIME_B), pause: Some(std::time::Duration::ZERO), parallel: 1 }
 }
 
 fn build_on(endpoints: &[&dyn BaseRpc]) -> anyhow::Result<SnapshotFile> {
@@ -1829,4 +1829,29 @@ fn build_and_deposit_refuse_a_deadline_passed_or_less_than_600_s_away() {
     assert!(e.as_deref().is_some_and(|e| e.contains("deadline")), "{e:?}");
     assert!(deposit_calldata(&f, 3, d + 1).is_err());
     assert!(deposit_calldata(&f, 3, d - crate::snapshot::DEADLINE_MARGIN_SECS - 1).is_ok());
+}
+
+/// 22/12 (the lead): `--parallel N`: each endpoint's windows asked N at once (each on its own Tor circuit), applied
+/// in block order: the same state as a prescan of one window after the other, a refusal of the range halving as
+/// before; N is 1 to 16.
+#[test]
+fn a_prescan_in_parallel_keeps_the_same_state_as_one_window_after_the_other() {
+    let (serial, parallel) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let one = Wanted { log_window: 100, scan_state: Some(serial.path().join("scan")), ..wanted() };
+    let eight = Wanted { log_window: 100, scan_state: Some(parallel.path().join("scan")), parallel: 8, ..wanted() };
+    let mut seen = vec![];
+    for w in [&one, &eight] {
+        let (mut e0, mut e1) = (base(3), base(3));
+        e0.max_logs_range = Some(200);
+        for e in [&mut e0, &mut e1] {
+            e.finalized = 3_900;
+            e.revert = Some("0x");
+        }
+        let (r, said) = prescan_said(&e0, &e1, w);
+        assert_eq!(r.unwrap_or_else(|e| panic!("{e:#} {said:?}")), vec![3_900, 3_900], "{said:?}");
+        let s = kept_state(w.scan_state.as_deref().unwrap(), "--base[0]").1.state;
+        seen.push((s.next, serde_json::to_string(&s.transfers).unwrap()));
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[1].0, 3_901);
 }

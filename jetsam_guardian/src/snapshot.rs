@@ -343,13 +343,22 @@ fn parse_log(lg: &Value, w: &Watched, kept: &[[u8; 32]; 3], from: u64, to: u64) 
 /// The logs the scan keeps in blocks `from..=to`, in chain order: ONE `eth_getLogs` (the three contracts, the three
 /// topics); an answer that is no list, a log outside the filter or the window, or the same log twice is an error.
 pub fn read_logs(rpc: &dyn BaseRpc, w: &Watched, from: u64, to: u64) -> anyhow::Result<Vec<Event>> {
+    read_logs_on(rpc, None, w, from, to)
+}
+
+/// [`read_logs`] on Tor circuit `circuit` ([`BaseRpc::rpc_on`]); None: as `rpc`.
+fn read_logs_on(rpc: &dyn BaseRpc, circuit: Option<usize>, w: &Watched, from: u64, to: u64) -> anyhow::Result<Vec<Event>> {
     let filter = json!([{
         "address": [hex0x(&w.token), hex0x(&w.minter), hex0x(&w.bridge)],
         "fromBlock": format!("0x{from:x}"),
         "toBlock": format!("0x{to:x}"),
         "topics": [[TRANSFER_TOPIC, GENESIS_SUPPLY_RECORDED_TOPIC, BRIDGE_GENESIS_TOPIC]],
     }]);
-    let logs = match rpc.rpc("eth_getLogs", filter)? {
+    let answer = match circuit {
+        Some(c) => rpc.rpc_on(c, "eth_getLogs", filter)?,
+        None => rpc.rpc("eth_getLogs", filter)?,
+    };
+    let logs = match answer {
         Value::Array(logs) => logs,
         other => anyhow::bail!("eth_getLogs {from}..={to} answered {} instead of a list of logs", other.to_string().chars().take(120).collect::<String>()),
     };
@@ -521,6 +530,82 @@ pub fn advance(scan: &Mutex<LogScan>, rpc: &dyn BaseRpc, upto: u64, max_windows:
                 let mut s = lock(scan);
                 s.window = (s.window / 2).max(LOGS_WINDOW_FLOOR);
                 return Err(e.context(format!("eth_getLogs {from}..={to}: read again at the next pass, {} blocks a window now", s.window)));
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// 22/12 (the lead): the asks of one window an endpoint refuses for its rate limit ([`crate::rpc::rate_limit_said`])
+/// before it is a failure: drpc's free plan refused 2 calls in 20 through Tor that day, 6 in 30 asked at once.
+pub const RATE_LIMIT_TRIES: usize = 30;
+
+/// 22/12 (the lead): `windows` asked at once, window i on Tor circuit i + 1 (`ask(circuit, from, to)`), their answers
+/// in the order of `windows`. A window refused for the endpoint's rate limit is asked again after
+/// [`retry_wait`]`(pause, n)`, at most [`RATE_LIMIT_TRIES`] times; any other answer is returned as it is.
+pub fn ask_in_parallel<T: Send>(windows: &[(u64, u64)], pause: Duration, ask: &(dyn Fn(usize, u64, u64) -> anyhow::Result<T> + Sync)) -> Vec<anyhow::Result<T>> {
+    std::thread::scope(|sc| {
+        let asked: Vec<_> = windows
+            .iter()
+            .enumerate()
+            .map(|(i, &(from, to))| {
+                sc.spawn(move || {
+                    let mut n = 0;
+                    loop {
+                        match ask(i + 1, from, to) {
+                            Err(e) if crate::rpc::rate_limit_said(&e) && n + 1 < RATE_LIMIT_TRIES => {
+                                n += 1;
+                                std::thread::sleep(retry_wait(pause, n));
+                            }
+                            Err(e) if crate::rpc::rate_limit_said(&e) => {
+                                return Err(e.context(format!(
+                                    "eth_getLogs {from}..={to} refused for the endpoint's rate limit {RATE_LIMIT_TRIES} times in a row on Tor \
+                                     circuit {}: the endpoint refuses these Tor exits",
+                                    i + 1
+                                )))
+                            }
+                            answer => return answer,
+                        }
+                    }
+                })
+            })
+            .collect();
+        asked.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the reader of a window panicked")))).collect()
+    })
+}
+
+/// [`advance`] with `parallel` windows asked at once, each on its own Tor circuit ([`ask_in_parallel`]): their logs
+/// applied in block order, up to the first window that failed (none after it: no hole); that failure halves the
+/// window and ends the call as in [`advance`]. A window refused for the rate limit is asked again, never a failure.
+pub fn advance_parallel(scan: &Mutex<LogScan>, rpc: &(dyn BaseRpc + Sync), parallel: usize, pause: Duration, upto: u64, max_windows: usize) -> anyhow::Result<usize> {
+    let mut read = 0;
+    while read < max_windows {
+        let (w, windows) = {
+            let s = lock(scan);
+            if s.stopped || s.next > upto {
+                break;
+            }
+            let mut windows = Vec::new();
+            let mut from = s.next;
+            while windows.len() < parallel.max(1).min(max_windows - read) && from <= upto {
+                let to = upto.min(from.saturating_add(s.window - 1));
+                windows.push((from, to));
+                from = to + 1;
+            }
+            (s.watched, windows)
+        };
+        let answers = ask_in_parallel(&windows, pause, &|c, from, to| read_logs_on(rpc, Some(c), &w, from, to));
+        for ((from, to), answer) in windows.into_iter().zip(answers) {
+            match answer {
+                Ok(events) => {
+                    lock(scan).apply(from, to, events);
+                    read += 1;
+                }
+                Err(e) => {
+                    let mut s = lock(scan);
+                    s.window = (s.window / 2).max(LOGS_WINDOW_FLOOR);
+                    return Err(e.context(format!("eth_getLogs {from}..={to}: read again at the next pass, {} blocks a window now", s.window)));
+                }
             }
         }
     }

@@ -80,6 +80,19 @@ pub trait BaseRpc {
     fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
         bail!("no JSON-RPC batch here ({} calls)", calls.len())
     }
+
+    /// 22/12 (the lead): the call on Tor circuit `circuit` (1, 2, …: one a window of a parallel scan): an endpoint
+    /// reached through Tor asks it on that isolated circuit ([`crate::rpc::Egress::OnionCircuit`]); otherwise as `rpc`.
+    fn rpc_on(&self, circuit: usize, method: &str, params: Value) -> anyhow::Result<Value> {
+        let _ = circuit;
+        self.rpc(method, params)
+    }
+
+    /// 22/12 (the lead): this endpoint as one that threads may share (its parallel reads); None: read one window after
+    /// the other.
+    fn as_sync(&self) -> Option<&(dyn BaseRpc + Sync)> {
+        None
+    }
 }
 
 impl BaseRpc for crate::l1::L1 {
@@ -89,6 +102,14 @@ impl BaseRpc for crate::l1::L1 {
 
     fn rpc_batch(&self, calls: &[(&str, Value)]) -> anyhow::Result<Vec<Value>> {
         crate::l1::L1::batch(self, calls)
+    }
+
+    fn rpc_on(&self, circuit: usize, method: &str, params: Value) -> anyhow::Result<Value> {
+        crate::l1::L1::rpc_on(self, circuit, method, params)
+    }
+
+    fn as_sync(&self) -> Option<&(dyn BaseRpc + Sync)> {
+        Some(self)
     }
 }
 

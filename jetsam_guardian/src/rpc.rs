@@ -104,6 +104,10 @@ pub enum Egress {
     /// `socks` (Tor resolves it, never this machine); anything else is
     /// refused before any socket or DNS lookup.
     Onion { socks: SocketAddr },
+    /// 22/12 (the lead): [`Egress::Onion`] on an isolated circuit: Tor's SOCKS port is asked with user `jtm-<circuit>`
+    /// (RFC 1929), so Tor (IsolateSOCKSAuth, on by default) keeps each circuit number on its own circuit. The parallel
+    /// `eth_getLogs` of a scan, one circuit a window.
+    OnionCircuit { socks: SocketAddr, circuit: u16 },
     /// `[egress] mode = "clearnet"` of the private rehearsal (D66): plain TCP
     /// to a loopback IP address or to an IP address of the rehearsal's private
     /// bridge 10.77.0.0/24, nothing else (no name, so no lookup).
@@ -128,7 +132,7 @@ pub enum Route {
     /// Plain TCP to an IP address of the private rehearsal's bridge: no lookup.
     Bridge(SocketAddr),
     /// Tor's SOCKS5 port, `CONNECT <host>:<port>` with the host as a NAME.
-    Socks { proxy: SocketAddr, host: String, port: u16 },
+    Socks { proxy: SocketAddr, host: String, port: u16, circuit: Option<u16> },
 }
 
 /// A `http[s]://host[:port][/path]` URL taken apart (the port defaults to 80,
@@ -227,6 +231,10 @@ impl Egress {
     pub fn route(&self, url: &str) -> anyhow::Result<Route> {
         let t = target(url)?;
         match self {
+            Egress::OnionCircuit { socks, circuit } => match (Egress::Onion { socks: *socks }).route(url)? {
+                Route::Socks { proxy, host, port, .. } => Ok(Route::Socks { proxy, host, port, circuit: Some(*circuit) }),
+                other => Ok(other),
+            },
             Egress::Clearnet => {
                 anyhow::ensure!(
                     !t.host.ends_with(".onion"),
@@ -244,7 +252,7 @@ impl Egress {
                          with it), not {}",
                         t.host
                     );
-                    return Ok(Route::Socks { proxy: *socks, host: t.host.to_string(), port: t.port });
+                    return Ok(Route::Socks { proxy: *socks, host: t.host.to_string(), port: t.port, circuit: None });
                 }
                 if let Ok(ip) = t.host.parse::<std::net::IpAddr>() {
                     anyhow::ensure!(
@@ -259,7 +267,7 @@ impl Egress {
                      a public name only as https://, through Tor)",
                     t.host
                 );
-                Ok(Route::Socks { proxy: *socks, host: t.host.to_string(), port: t.port })
+                Ok(Route::Socks { proxy: *socks, host: t.host.to_string(), port: t.port, circuit: None })
             }
             Egress::PrivateBridge => {
                 let refused = || {
@@ -303,13 +311,31 @@ fn socks_reply(code: u8) -> &'static str {
     }
 }
 
-/// SOCKS5 (RFC 1928) on `s`: no authentication, `CONNECT host:port` with the
-/// host as a domain name (address type 3), the reply consumed whole.
-fn socks5_connect(s: &mut Bounded, host: &str, port: u16) -> anyhow::Result<()> {
-    s.write_all(&[5, 1, 0])?;
-    let mut choice = [0u8; 2];
-    s.read_exact(&mut choice)?;
-    anyhow::ensure!(choice == [5, 0], "the SOCKS port did not accept the no-authentication method ({choice:?})");
+/// SOCKS5 (RFC 1928) on `s`: no authentication (or, on an isolated `circuit`, user `jtm-<circuit>` by RFC 1929),
+/// `CONNECT host:port` with the host as a domain name (address type 3), the reply consumed whole.
+fn socks5_connect(s: &mut Bounded, host: &str, port: u16, circuit: Option<u16>) -> anyhow::Result<()> {
+    match circuit {
+        None => {
+            s.write_all(&[5, 1, 0])?;
+            let mut choice = [0u8; 2];
+            s.read_exact(&mut choice)?;
+            anyhow::ensure!(choice == [5, 0], "the SOCKS port did not accept the no-authentication method ({choice:?})");
+        }
+        Some(c) => {
+            s.write_all(&[5, 1, 2])?;
+            let mut choice = [0u8; 2];
+            s.read_exact(&mut choice)?;
+            anyhow::ensure!(choice == [5, 2], "the SOCKS port did not accept the user/password method ({choice:?})");
+            let user = format!("jtm-{c}");
+            let mut auth = vec![1, user.len() as u8];
+            auth.extend_from_slice(user.as_bytes());
+            auth.extend_from_slice(&[1, b'x']);
+            s.write_all(&auth)?;
+            let mut said = [0u8; 2];
+            s.read_exact(&mut said)?;
+            anyhow::ensure!(said[1] == 0, "the SOCKS port refused the user {user} ({said:?})");
+        }
+    }
     let len = u8::try_from(host.len()).map_err(|_| anyhow::anyhow!("host name too long for SOCKS"))?;
     let mut req = vec![5, 1, 0, 3, len];
     req.extend_from_slice(host.as_bytes());
@@ -439,8 +465,8 @@ fn connect(route: &Route, t: &Target<'_>, timeout: Duration, deadline: std::time
         Route::Socks { proxy, .. } => TcpStream::connect_timeout(proxy, timeout)?,
     };
     let mut s = Bounded { s, per_io: timeout, deadline };
-    if let Route::Socks { host, port, .. } = route {
-        socks5_connect(&mut s, host, *port)?;
+    if let Route::Socks { host, port, circuit, .. } = route {
+        socks5_connect(&mut s, host, *port, *circuit)?;
     }
     if !t.tls {
         return Ok(Conn::Plain(s));
@@ -538,6 +564,23 @@ fn rate_limited(e: &Value) -> bool {
         }
     }
     e.get("code").and_then(Value::as_i64) == Some(-32005) || said.to_string().contains("429")
+}
+
+/// 22/12 (the lead): an endpoint that refused a call for its rate limit, as it said it: [`RateLimited`], HTTP 429, or
+/// a JSON-RPC message that says "rate limit", "too many requests" or "request limit" (drpc's free plan: "You reached
+/// Public endpoint rate limit, please upgrade to paid plan", code 15). Asked again after a pause, never a failure.
+pub fn rate_limit_said(e: &anyhow::Error) -> bool {
+    let says = |m: &str| {
+        let m = m.to_ascii_lowercase();
+        m.contains("rate limit") || m.contains("too many requests") || m.contains("request limit")
+    };
+    if e.downcast_ref::<RateLimited>().is_some() {
+        return true;
+    }
+    if let Some(h) = e.downcast_ref::<HttpRefusal>() {
+        return h.status() == Some(429) || h.message().is_some_and(|m| says(&m));
+    }
+    e.downcast_ref::<RpcErrorAnswer>().is_some_and(|a| says(&a.message))
 }
 
 /// F-04: the endpoint answered (a JSON-RPC error: another endpoint would say the same), as opposed to an endpoint that
