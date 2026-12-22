@@ -1027,6 +1027,36 @@ const GATE_A_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(3
 #[cfg(test)]
 const GATE_A_RETRY_PAUSE: std::time::Duration = std::time::Duration::ZERO;
 
+/// 22/12 (the lead): the isolated Tor circuits gate A asks each endpoint's own calls on (its chain, its head, its
+/// eth_call, its blocks' hashes, its logs one window after the other), another one at each call: an endpoint that
+/// throttles one Tor exit (drpc's 429) is asked through the next. Its parallel windows use circuits 1 to 16.
+pub const GATE_A_CALL_CIRCUITS: std::ops::Range<usize> = 100..116;
+
+/// An endpoint asked on [`GATE_A_CALL_CIRCUITS`] in turn ([`crate::base_capture::BaseRpc::rpc_on`]).
+struct InTurn<'a> {
+    rpc: &'a dyn crate::base_capture::BaseRpc,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::base_capture::BaseRpc for InTurn<'_> {
+    fn rpc(&self, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.rpc.rpc_on(GATE_A_CALL_CIRCUITS.start + n % GATE_A_CALL_CIRCUITS.len(), method, params)
+    }
+
+    fn rpc_batch(&self, calls: &[(&str, serde_json::Value)]) -> anyhow::Result<Vec<serde_json::Value>> {
+        self.rpc.rpc_batch(calls)
+    }
+
+    fn rpc_on(&self, circuit: usize, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        self.rpc.rpc_on(circuit, method, params)
+    }
+
+    fn as_sync(&self) -> Option<&(dyn crate::base_capture::BaseRpc + Sync)> {
+        self.rpc.as_sync()
+    }
+}
+
 /// `ask` until it answers, at most [`GATE_A_TRIES`] times; a refusal of the range is returned at once.
 fn asked_again<T>(what: &str, say: &dyn Fn(&str), mut ask: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let mut n = 0;
@@ -1701,17 +1731,20 @@ pub fn read_base_on(
 ) -> anyhow::Result<(u64, AgreedBase)> {
     let mut readings: Vec<(String, Result<BaseRead, String>)> = Vec::new();
     let mut heads = Vec::new();
-    for (name, rpc) in endpoints {
+    // 22/12 (the lead): each endpoint asked on isolated Tor circuits, another one at each call
+    let in_turn: Vec<(&String, InTurn)> = endpoints.iter().map(|(name, rpc)| (name, InTurn { rpc: *rpc, next: Default::default() })).collect();
+    for (name, rpc) in &in_turn {
+        let rpc: &dyn crate::base_capture::BaseRpc = rpc;
         // 22/12 (the lead): asked again on a failure or a rate limit (drpc under load), before the endpoint is set aside
         let tell = |m: &str| say(&format!("{name}: {m}"));
         let chain = asked_again("eth_chainId", &tell, || rpc.rpc("eth_chainId", serde_json::json!([])).and_then(|v| crate::l1::hex_u64(&v)));
         if !crate::fast_run::base_chain(chain, cfg.l1_chain_id).map_err(|e| anyhow::anyhow!("gate A's Base endpoint {name}: {e:#}"))? {
-            readings.push((name.clone(), Err("eth_chainId not answered".into())));
+            readings.push(((*name).clone(), Err("eth_chainId not answered".into())));
             continue;
         }
-        match asked_again("its readable head", &tell, || readable_head(*rpc, crate::relayer::DEFAULT_L1_CONFIRMATIONS)) {
-            Ok(head) => heads.push((name, *rpc, head)),
-            Err(e) => readings.push((name.clone(), Err(format!("{e:#}")))),
+        match asked_again("its readable head", &tell, || readable_head(rpc, crate::relayer::DEFAULT_L1_CONFIRMATIONS)) {
+            Ok(head) => heads.push((*name, rpc, head)),
+            Err(e) => readings.push(((*name).clone(), Err(format!("{e:#}")))),
         }
     }
     let at = heads.iter().map(|(_, _, h)| *h).min().unwrap_or(0);

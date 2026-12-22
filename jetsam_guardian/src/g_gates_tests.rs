@@ -1916,3 +1916,38 @@ fn gate_a_writes_its_logs_file_at_each_commit() {
     assert_eq!(kept.read_to(), Some(committed), "up to its last commit before 8 000");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// [`GateBase`] whose plain circuit is refused for its rate limit every time (a Tor exit drpc throttles, 22/12), each
+/// isolated circuit answering; the circuits asked kept.
+struct ThrottledExit {
+    inner: GateBase,
+    circuits: Mutex<Vec<usize>>,
+}
+
+impl crate::base_capture::BaseRpc for ThrottledExit {
+    fn rpc(&self, method: &str, _params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        Err(anyhow::Error::new(crate::rpc::RpcErrorAnswer {
+            said: format!("{method}: You reached Public endpoint rate limit, please upgrade to paid plan"),
+            message: "You reached Public endpoint rate limit, please upgrade to paid plan".into(),
+        }))
+    }
+
+    fn rpc_on(&self, circuit: usize, method: &str, params: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        self.circuits.lock().unwrap().push(circuit);
+        self.inner.rpc(method, params)
+    }
+}
+
+/// 22/12 (the lead): gate A asks each endpoint (its chain, its head, its eth_call, its blocks' hashes, its logs) on
+/// isolated Tor circuits, another one at each call: an endpoint that throttles one Tor exit is still read.
+#[test]
+fn gate_a_asks_each_endpoint_on_isolated_circuits_another_at_each_call() {
+    let e0 = gate_base(1_000, 10_000_000);
+    let t = ThrottledExit { inner: gate_base(1_000, 10_000_000), circuits: Mutex::new(vec![]) };
+    let named: Vec<(String, &dyn crate::base_capture::BaseRpc)> = vec![("l1_rpcs[0]".into(), &e0), ("l1_rpcs[1]".into(), &t)];
+    let (_, agreed) = read_base_on(&named, &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).unwrap();
+    assert!(agreed.red.is_empty() && agreed.aside.is_empty(), "{agreed:?}");
+    let used = t.circuits.lock().unwrap().clone();
+    assert!(used.len() > 5 && used.iter().all(|c| *c >= GATE_A_CALL_CIRCUITS.start), "{used:?}");
+    assert!(used.windows(2).all(|w| w[0] != w[1]), "another circuit at each call: {used:?}");
+}
