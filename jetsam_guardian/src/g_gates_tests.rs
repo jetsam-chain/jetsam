@@ -504,6 +504,9 @@ struct L1LogsState {
     windows: Vec<(u64, u64)>,
     salt: u64,
     fail_at: Option<u64>,
+    /// 22/12: the failures left at `fail_at` (drpc's "Public endpoint rate limit", one call in ten that day); `None`:
+    /// every time.
+    fail_times: Option<u32>,
     /// drpc's free plan (21/12): a range over this many blocks is refused, typed as its JSON-RPC answer.
     max_range: Option<u64>,
 }
@@ -528,7 +531,10 @@ impl crate::base_capture::BaseRpc for L1Logs {
                         message: "ranges over 100 blocks are not supported on free plan".into(),
                     }));
                 }
-                if st.fail_at.is_some_and(|f| (from..=to).contains(&f)) {
+                if st.fail_at.is_some_and(|f| (from..=to).contains(&f)) && st.fail_times != Some(0) {
+                    if let Some(n) = st.fail_times.as_mut() {
+                        *n -= 1;
+                    }
                     anyhow::bail!("the endpoint failed on {from}..={to}");
                 }
                 let logs: Vec<serde_json::Value> = self
@@ -594,7 +600,9 @@ fn gate_a_reads_the_old_bridges_logs_on_from_the_last_block_read() {
     // the second window fails after the first was read: nothing of this read is kept
     l1.st.lock().unwrap().fail_at = Some(19_500);
     assert!(logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 20_000, &|_| {}).is_err());
-    assert_eq!(windows(&l1), vec![(14_001, 19_000), (19_001, 20_000)]);
+    let mut asked = vec![(14_001, 19_000)];
+    asked.extend([(19_001, 20_000); GATE_A_TRIES]); // 22/12: a failing window is asked again GATE_A_TRIES times
+    assert_eq!(windows(&l1), asked);
     assert_eq!((logs.burns, logs.burned, logs.read_to()), (3, 60, Some(14_000)), "the failed read kept nothing");
     l1.st.lock().unwrap().fail_at = None;
     logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 20_000, &|_| {}).unwrap();
@@ -1776,4 +1784,41 @@ fn the_cosigners_gate_a_reads_the_checked_gates_and_says_each_verdict() {
     assert!(said[0].starts_with("COSIGN gate A read: RED") && said[0].contains("the Base endpoints disagree"), "{said:?}");
     assert!(said[1].starts_with("COSIGN gate A read: NOT_READY") && said[1].contains("the L1 endpoint is down"), "{said:?}");
     assert!(said[2].starts_with("COSIGN gate A read: GREEN"), "{said:?}");
+}
+
+/// 22/12 (the lead): a pass that halved its window and then failed on something else (a 429, Tor) before it read any
+/// window keeps the window it took: the next pass (a new process, from the file) does not ask the refused ranges again.
+#[test]
+fn a_pass_that_failed_before_reading_keeps_the_window_it_halved_to() {
+    let l1 = L1Logs { burns: vec![(1_500, 1, 10)], pauses: vec![], records: vec![], st: Default::default() };
+    l1.st.lock().unwrap().max_range = Some(100);
+    l1.st.lock().unwrap().fail_at = Some(1_000);
+    let mut logs = OldBridgeLogs::default();
+    assert!(logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 5_000, 1_999, &|_| {}).is_err());
+    assert_eq!((logs.read_to(), logs.window), (None, Some(100)), "nothing read, the window kept");
+    windows(&l1);
+    l1.st.lock().unwrap().fail_at = None;
+    logs.read_on(&l1, OLD_BRIDGE, None, 1_000, logs.window.unwrap(), 1_999, &|_| {}).unwrap();
+    assert!(windows(&l1).iter().all(|(f, t)| t - f + 1 <= 100), "no range refused again");
+    assert_eq!((logs.burns, logs.read_to()), (1, Some(1_999)));
+}
+
+/// 22/12: drpc's free plan answers "Public endpoint rate limit" to about one call in ten (2 of 20 through Tor that day):
+/// a window that fails is asked again (at most GATE_A_TRIES times) before the pass fails, or no read of 50 windows
+/// would ever reach its commit.
+#[test]
+fn a_window_that_fails_now_and_then_is_asked_again_before_the_pass_fails() {
+    let l1 = L1Logs { burns: vec![(1_550, 1, 10)], pauses: vec![], records: vec![], st: Default::default() };
+    l1.st.lock().unwrap().fail_at = Some(1_550);
+    l1.st.lock().unwrap().fail_times = Some(GATE_A_TRIES as u32 - 1);
+    let mut logs = OldBridgeLogs::default();
+    logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 100, 1_999, &|_| {}).unwrap();
+    let w = windows(&l1);
+    assert_eq!(w.iter().filter(|x| **x == (1_500, 1_599)).count(), GATE_A_TRIES, "asked again until it answered: {w:?}");
+    assert_eq!((logs.burns, logs.read_to()), (1, Some(1_999)));
+    // a window that never answers: the pass fails after GATE_A_TRIES asks
+    l1.st.lock().unwrap().fail_at = Some(2_050);
+    l1.st.lock().unwrap().fail_times = None;
+    assert!(logs.read_on(&l1, OLD_BRIDGE, None, 1_000, 100, 2_099, &|_| {}).is_err());
+    assert_eq!(windows(&l1), vec![(2_000, 2_099); GATE_A_TRIES]);
 }

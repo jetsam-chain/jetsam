@@ -1008,6 +1008,32 @@ pub const GATE_A_COMMIT_WINDOWS: usize = 50;
 /// The smallest window gate A asks (drpc's free plan: 100 blocks).
 pub const GATE_A_LOGS_FLOOR: u64 = crate::snapshot::LOGS_WINDOW_FLOOR;
 /// The version of gate A's logs file.
+/// 22/12: the asks of one `eth_getLogs` window (or one block's hash) before a pass of gate A fails: drpc's free plan
+/// says "Public endpoint rate limit" to about one call in ten (2 of 20 through Tor that day), and a pass keeps its logs
+/// only every [`GATE_A_COMMIT_WINDOWS`] windows. A refusal of the range is never asked again as it is (the window halves).
+pub const GATE_A_TRIES: usize = 6;
+
+/// The wait after the n-th failure of a window ([`crate::snapshot::retry_wait`]: n times this, a new Tor circuit likely).
+#[cfg(not(test))]
+const GATE_A_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const GATE_A_RETRY_PAUSE: std::time::Duration = std::time::Duration::ZERO;
+
+/// `ask` until it answers, at most [`GATE_A_TRIES`] times; a refusal of the range is returned at once.
+fn asked_again<T>(what: &str, say: &dyn Fn(&str), mut ask: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut n = 0;
+    loop {
+        match ask() {
+            Err(e) if !crate::rpc::range_refused(&e) && n + 1 < GATE_A_TRIES => {
+                n += 1;
+                say(&format!("{what}: failure {n} of {GATE_A_TRIES}, asked again: {e:#}"));
+                std::thread::sleep(crate::snapshot::retry_wait(GATE_A_RETRY_PAUSE, n));
+            }
+            r => return r,
+        }
+    }
+}
+
 pub const GATE_A_LOGS_VERSION: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1176,18 +1202,22 @@ impl OldBridgeLogs {
             Stream::Minter => "GenesisSupplyRecorded",
         };
         if from <= head {
-            let head_hash = block_hash(l1, head)?;
+            let head_hash = asked_again(&format!("the hash of L1 block {head}"), say, || block_hash(l1, head))?;
             let mut since = 0usize;
             while from <= head {
                 let to = head.min(from.saturating_add(*span - 1));
-                let logs = match fetch_logs(l1, s, address, from, to) {
+                let logs = match asked_again(&format!("eth_getLogs {from}..={to}"), say, || fetch_logs(l1, s, address, from, to)) {
                     Ok(logs) => logs,
                     Err(e) if crate::rpc::range_refused(&e) && *span > GATE_A_LOGS_FLOOR => {
                         *span = (*span / 2).max(GATE_A_LOGS_FLOOR);
                         say(&format!("eth_getLogs {from}..={to} refused for its range: {} blocks a window now", *span));
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        // 22/12 (the lead): the window taken is kept, even when nothing was read since the last commit
+                        self.window = Some(*span);
+                        return Err(e);
+                    }
                 };
                 next.apply(&logs, s)?;
                 match s {
@@ -1197,7 +1227,7 @@ impl OldBridgeLogs {
                 from = to + 1;
                 since += 1;
                 if since >= GATE_A_COMMIT_WINDOWS && from <= head {
-                    let kept = Some((to, block_hash(l1, to)?));
+                    let kept = Some((to, asked_again(&format!("the hash of L1 block {to}"), say, || block_hash(l1, to))?));
                     match s {
                         Stream::Bridge => next.last = kept,
                         Stream::Minter => next.minter_last = kept,
