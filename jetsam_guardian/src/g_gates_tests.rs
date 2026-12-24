@@ -1626,6 +1626,64 @@ fn two_base_endpoints_that_disagree_make_gate_a_red() {
     assert!(format!("{e:#}").contains("two independent"), "{e:#}");
 }
 
+/// G0 (24/12, the lead): two endpoints that read the same logs agree whatever window each one asks (publicnode 10 000,
+/// drpc 100 on its free plan) and whatever the logs look like as each one gave them (fields in another order, a field
+/// more such as blockTimestamp or removed): only what was read is compared.
+#[test]
+fn two_endpoints_that_read_the_same_logs_agree_whatever_their_window_and_raw_answers() {
+    let (e0, e1) = (gate_base(1_000, 10_000_000), gate_base(1_000, 10_000_000));
+    let (_, agreed) = read_base_on(&named(&[&e0, &e1]), &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).unwrap();
+    let a = agreed.base;
+    assert!(a.logs.points.len() == 2 && !a.logs.raw.is_empty() && !a.logs.minter_raw.is_empty(), "{:?}", a.logs);
+    // (1) another window kept
+    let mut b = a.clone();
+    b.logs.window = Some(if a.logs.window == Some(100) { 10_000 } else { 100 });
+    assert!(base_disagreement(&a, &b).is_empty(), "another window: {:?}", base_disagreement(&a, &b));
+    // (2) the same logs given otherwise: fields in another order, a field more
+    let mut b = a.clone();
+    for raw in [&mut b.logs.raw, &mut b.logs.minter_raw] {
+        raw.reverse();
+        for log in raw.iter_mut() {
+            let mut o = serde_json::Map::new();
+            o.insert("removed".into(), serde_json::json!(false));
+            o.insert("blockTimestamp".into(), serde_json::json!("0x6789"));
+            o.extend(log.as_object().unwrap().clone());
+            *log = serde_json::Value::Object(o);
+        }
+    }
+    assert!(base_disagreement(&a, &b).is_empty(), "the same logs given otherwise: {:?}", base_disagreement(&a, &b));
+}
+
+/// G0 (24/12, the lead): the guard still bites on what was read: a point, a burn, a pause, the minter's records or the
+/// last block read that differ make the two endpoints disagree on the old bridge's logs.
+#[test]
+fn two_endpoints_that_read_another_point_or_burn_still_disagree() {
+    let (e0, e1) = (gate_base(1_000, 10_000_000), gate_base(1_000, 10_000_000));
+    let (_, agreed) = read_base_on(&named(&[&e0, &e1]), &gate_base_cfg(), &mut BTreeMap::new(), &archive(), &|_| {}).unwrap();
+    let a = agreed.base;
+    let logs = "the old bridge's logs";
+    let differs: Vec<(&str, Box<dyn Fn(&mut OldBridgeLogs)>)> = vec![
+        ("a point less", Box::new(|l| {
+            let k = *l.points.keys().next().unwrap();
+            l.points.remove(&k);
+        })),
+        ("a burn more", Box::new(|l| {
+            l.burns += 1;
+            l.burned += 7;
+            l.burn_indices.insert(99);
+        })),
+        ("a pause more", Box::new(|l| l.pauses.push((700, 3600)))),
+        ("no minter's record", Box::new(|l| l.records.clear())),
+        ("another last block", Box::new(|l| l.last = Some((999, "0x01".into())))),
+    ];
+    for (what, change) in differs {
+        let mut b = a.clone();
+        change(&mut b.logs);
+        let d = base_disagreement(&a, &b);
+        assert!(d.iter().any(|x| x.starts_with(logs)), "{what}: {d:?}");
+    }
+}
+
 // ---------------------------------------------------------------- N-10: two pauses, the budget not spent
 
 /// N-10 (the lead's decision): two pauses in the freeze window totalling less than the 96 h budget (pause n° 2

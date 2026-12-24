@@ -1157,6 +1157,23 @@ impl OldBridgeLogs {
         self.last.as_ref().map(|(b, _)| *b)
     }
 
+    /// G0 (24/12, the lead): two endpoints' readings compared on what was read only: the last block read and its hash,
+    /// the points, the burns, the pauses, the minter and its records. Never on the window each one asks (publicnode
+    /// 10 000, drpc 100), nor on the logs as each one gave them (`raw`, `minter_raw`: fields in another order, or more).
+    pub fn same_reading(&self, o: &Self) -> bool {
+        self.last == o.last
+            && self.points == o.points
+            && self.burned == o.burned
+            && self.burns == o.burns
+            && self.burn_indices == o.burn_indices
+            && self.burn_log == o.burn_log
+            && self.pauses == o.pauses
+            && self.minter == o.minter
+            && self.records == o.records
+            && self.minter_from == o.minter_from
+            && self.minter_last == o.minter_last
+    }
+
     /// N-02: where the minter's last `GenesisSupplyRecorded` read is (L1 block, log index), if it recorded `supply`
     /// under `paused_until` (the values its `genesisSupply()` and `recordedPausedUntil()` give); None otherwise.
     pub fn last_record(&self, supply: u128, paused_until: u64) -> Option<(u64, u64)> {
@@ -1540,7 +1557,7 @@ pub struct AgreedBase {
 fn base_disagreement(a: &BaseRead, b: &BaseRead) -> Vec<&'static str> {
     let ok_map = |m: &BTreeMap<[u8; 32], Result<u64, String>>| m.iter().map(|(k, v)| (*k, v.as_ref().ok().copied())).collect::<BTreeMap<_, _>>();
     [
-        (a.logs != b.logs, "the old bridge's logs (CheckpointAccepted, Burned, Paused, GenesisSupplyRecorded)"),
+        (!a.logs.same_reading(&b.logs), "the old bridge's logs (CheckpointAccepted, Burned, Paused, GenesisSupplyRecorded)"),
         (a.genesis != b.genesis, "genesisId()"),
         (a.final_id != b.final_id, "finalId()"),
         (a.tip_id != b.tip_id, "tip()"),
