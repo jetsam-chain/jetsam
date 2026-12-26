@@ -82,7 +82,12 @@ resolver = "2"
 # co-signatures of our five signers, the old wJTM snapshotted), every
 # coinbase carries the 1.7.4 tag (ceiling - 174 uJTM), and a peer below
 # 1.7.4 is refused.
-version = "1.7.4"
+# 1.7.5 keeps the 1.7.4 consensus rules and activation heights, and pins
+# blocks R - 1 and R (the public network's v1.7.4 crossing) with the seed
+# headers they were read from: a node installed or re-synced from now on
+# can only follow the real chain, and a snapshot boundary at or above R
+# installs again.
+version = "1.7.5"
 edition = "2021"
 license = "Apache-2.0"
 

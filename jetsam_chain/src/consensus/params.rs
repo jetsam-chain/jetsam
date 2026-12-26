@@ -1549,7 +1549,18 @@ pub(crate) const PINS_THROUGH_V1_7: [(u64, [u8; 32]); PINS_THROUGH_V1_7_COUNT] =
 /// R − 1 and R, after the v1.7.2 crossing, so the branch of the nodes left on
 /// 1.7.3 or older is refused by its id at R whatever its height or its work.
 #[cfg(not(feature = "testnet"))]
-pub const V1_7_4_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = None;
+pub const V1_7_4_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = Some((
+    [
+        0x03, 0xd7, 0xce, 0x47, 0x3c, 0x92, 0x42, 0xdd, 0xfb, 0xad, 0xb3, 0x37, 0xcc, 0x97, 0x85,
+        0x6e, 0xe5, 0x2b, 0x88, 0x14, 0xc2, 0x01, 0xd1, 0xa5, 0x2e, 0x78, 0xb5, 0x22, 0xe9, 0xf1,
+        0xe5, 0x3d,
+    ],
+    [
+        0x6d, 0x36, 0x4d, 0xf9, 0xdc, 0x81, 0xa9, 0x1b, 0x37, 0x1f, 0xba, 0xb8, 0xb8, 0x0f, 0x42,
+        0x08, 0x42, 0x17, 0x6d, 0x76, 0xc4, 0x69, 0x4d, 0xfa, 0x10, 0x69, 0x4e, 0x99, 0x9f, 0xea,
+        0xc6, 0x08,
+    ],
+));
 /// The test chain and the private rehearsal declare no v1.7.4 crossing (their pins, if any, are
 /// [`HARD_CHECKPOINTS`]'): the co-signer's past-R check (`jetsam_guardian::cosign`) reads this name on every
 /// profile.
@@ -1560,7 +1571,11 @@ pub const V1_7_4_CROSSING_PINS: Option<([u8; 32], [u8; 32])> = None;
 /// `jetsam_getHeaderByHeight`, identical on the four seeds), the source of
 /// [`V1_7_4_CROSSING_PINS`]. `None` with the pins.
 #[cfg(not(feature = "testnet"))]
-pub const V1_7_4_CROSSING_SEED_HEADERS: Option<[&str; 3]> = None;
+pub const V1_7_4_CROSSING_SEED_HEADERS: Option<[&str; 3]> = Some([
+    "10234f9dc08a211e6ccde1474e24c037cd092eea56a3bddd055ee382616a071113a97bc59b9b7d5467b2df0c07f2509e24c524b08e6bea5f75ff2e1f383e9ae6722491ab92bae00cd7261b68cf737fe78edc3c7230debc241f20af4907cd408c2545306b00000000bf20010000000000b5d62e858b47b510663140ad4fe2b842403322d8b8ddf3369cca5c5542e5bb4794091a0000000000276d00000000e93e7e62ea4afefb35bdb0dc41b9c82951ef86bbabe00789f58cab8168d63a0000001800000059be020000000000786e050000000000",
+    "03d7ce473c9242ddfbadb337cc97856ee52b8814c201d1a52e78b522e9f1e53d81082a9925466c4ed59cc42ef6ec77c0002cb998fda7b33cf861e7acf5329b07270a09a93224bf854910b728f5023121367db85c2a52fe392a3699d7c08121eccb45306b00000000c0200100000000005dc24ea08a5560b51c36c3c27660886327af0d095f0132d527585558495e3eb7cfa8000000003000ea67d908e008255e60a287b2a1fd5b09187c33dfa371e93cc2c16681a9b3bab032b4987039000000180000005fbe020000000000836e050000000000",
+    "6d364df9dc81a91b371fbab8b80f420842176d76c4694dfa10694e999feac6083e23bfb45306ff70c012cabd30c49002de670bac02cdc16a3e965bda7fb074ba427b3945d1406a9d570028346f7c18f1375a51b224f2096fc677e2fcb73965b8a247306b00000000c1200100000000005dc24ea08a5560b51c36c3c27660886327af0d095f0132d527585558495e3eb766b800000000c000466a153be20a407d66264767064ce5bfc4f57687e9d87adad9673a3a57c6cfccb88df72e390000001800000064be0200000000008c6e050000000000",
+]);
 
 #[cfg(not(feature = "testnet"))]
 const PINS_THROUGH_V1_7_2_COUNT: usize =
