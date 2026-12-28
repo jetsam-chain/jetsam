@@ -29,3 +29,6 @@ zstd          = { version = "0.13", features = ["zstdmt"] }
 tempfile = "3"
 # the fast lane's tests sign with deterministic test keys (the same crate as jetsam_chain)
 blst = "=0.3.16"
+# the template tests build canonical WalletAuthorizationBundle fixtures whose
+# source commitment they set (the proof's field types live here).
+jetsam_fri_binius = { path = "../jetsam_fri_binius" }

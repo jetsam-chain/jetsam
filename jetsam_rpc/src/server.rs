@@ -1295,6 +1295,11 @@ pub struct RpcHandler {
     pub client_objects: Option<crate::client_objects::SharedRpcClientObjects>,
     /// The node's record of refused branches (T3.10b, `getObservedBranches`).
     pub observed_branches: crate::observed_branches::SharedObservedBranches,
+    /// The parent for which the external-mining path serves a coinbase-only
+    /// template. While the tip is that parent, templates on it carry the
+    /// coinbase alone; when the parent changes, the next template on it
+    /// carries a full selection again.
+    external_mining_coinbase_only_parent: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 #[derive(Clone)]
@@ -1811,6 +1816,16 @@ impl RpcHandler {
         // The cap the block will be judged by is the one active at its own
         // height, the child of this parent.
         let child_height = snapshot.parent.height.saturating_add(1);
+        // Shared with the in-process miner: when this exact parent is the one
+        // recorded for coinbase-only service, serve the coinbase alone. A
+        // template on a parent carries the full selection once per parent,
+        // then the coinbase alone while the tip stays on it.
+        let template_parent_id = block_id(&snapshot.parent);
+        let build_coinbase_only = *self
+            .external_mining_coinbase_only_parent
+            .lock()
+            .map_err(|_| rpc_err("external mining coinbase-only lock poisoned"))?
+            == Some(template_parent_id);
         let snapshot_ts = snapshot;
         let max_user_pages = {
             let mut capacity = self
@@ -1834,10 +1849,18 @@ impl RpcHandler {
             .map_err(rpc_err)?;
             capacity.page_limit(child_height)
         };
-        let tmpl = builder
-            .build_from_snapshot_with_limit(snapshot_ts, addr, block_ts, max_user_pages)
-            .await
-            .ok_or_else(|| rpc_err("template build failed"))?;
+        let tmpl = match if build_coinbase_only {
+            builder
+                .build_coinbase_only_from_snapshot(snapshot_ts, addr, block_ts)
+                .await
+        } else {
+            builder
+                .build_from_snapshot_with_limit(snapshot_ts, addr, block_ts, max_user_pages)
+                .await
+        } {
+            Some(tmpl) => tmpl,
+            None => return Err(rpc_err("template build failed")),
+        };
 
         let height = tmpl.inner.height;
         let n_txs = tmpl.inner.n_txs();
@@ -1947,8 +1970,22 @@ impl RpcHandler {
         })
         .await
         .map_err(|error| rpc_err(format!("HistoryStep preparation task failed: {error}")))?;
-        let prepared = prepared
-            .map_err(|error| rpc_err(format!("HistoryStep preparation failed: {error}")))?;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Record this parent so the next request for it is served
+                // with the coinbase alone; the following parent is served a
+                // full template again. Only a full template records the
+                // parent here, so one that is already coinbase only leaves
+                // the record unchanged.
+                if !build_coinbase_only {
+                    if let Ok(mut pin) = self.external_mining_coinbase_only_parent.lock() {
+                        *pin = Some(template_parent_id);
+                    }
+                }
+                return Err(rpc_err(format!("HistoryStep preparation failed: {error}")));
+            }
+        };
         // This post-proof re-check used to throw away a FINISHED HistoryStep
         // proof (~6 s) over a transient state, while the preview had ALREADY
         // been published to workers — they were mining a template_id that would
@@ -5558,6 +5595,7 @@ pub async fn start_rpc_server(
         ))),
         client_objects,
         observed_branches,
+        external_mining_coinbase_only_parent: Arc::new(Mutex::new(None)),
     };
 
     anyhow::ensure!(!rpc_cookie.is_empty(), "the RPC cookie is empty");

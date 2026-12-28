@@ -581,6 +581,15 @@ impl BlockMiner {
 
         tracing::debug!("BlockMiner started");
 
+        // The parent for which the current build carries the coinbase alone.
+        // While the tip is that parent, the next build on it carries the
+        // coinbase alone; once the parent changes, a full template is built
+        // again, so there is one full build per parent. A coinbase-only build
+        // never records a parent here, so a parent is recorded from a full
+        // build only. The value stays None until a full build records a
+        // parent, and returns to None when the tip moves on.
+        let mut coinbase_only_parent: Option<[u8; 32]> = None;
+
         'mining: loop {
             // Clean shutdown: stop() sets `stopped` permanently; break before
             // starting a new template build so the task exits promptly.
@@ -643,6 +652,9 @@ impl BlockMiner {
             // The cap the block will be judged by is the one active at the
             // block's own height, which is the child of this parent.
             let child_height = snapshot.parent.height.saturating_add(1);
+            // Identity of the parent this template builds on, for the
+            // parent-attached record below.
+            let parent_id = block_id(&snapshot.parent);
             // The ladder is a function of that height too, and the sizes on
             // file were taken on one relation's bank. Crossing the activation
             // height therefore means taking them again, here, rather than
@@ -662,10 +674,16 @@ impl BlockMiner {
                 continue;
             }
             let max_effective_pages = proof_capacity.page_limit(child_height);
-            let tmpl = match builder
-                .build_from_snapshot_with_limit(snapshot, addr, now, max_effective_pages)
-                .await
-            {
+            let building_coinbase_only = coinbase_only_parent == Some(parent_id);
+            let tmpl = match if building_coinbase_only {
+                builder
+                    .build_coinbase_only_from_snapshot(snapshot, addr, now)
+                    .await
+            } else {
+                builder
+                    .build_from_snapshot_with_limit(snapshot, addr, now, max_effective_pages)
+                    .await
+            } {
                 Some(t) => t,
                 None => {
                     tracing::warn!("template build failed, retrying in 1s");
@@ -776,6 +794,16 @@ impl BlockMiner {
                         %error,
                         "HistoryStep witness preparation failed"
                     );
+                    // Record this parent so the next build on it carries the
+                    // coinbase alone, whatever the mempool keeps offering; the
+                    // next parent is built full again. Only a full build
+                    // records the parent here, so a build that is already
+                    // coinbase only leaves the record unchanged. This keeps at
+                    // most one full build per parent before the build on it
+                    // becomes coinbase only while the tip stays on it.
+                    if !building_coinbase_only {
+                        coinbase_only_parent = Some(parent_id);
+                    }
                     let _ = self.events.send(MinerEvent::ProveFailed { height, error });
                     continue;
                 }

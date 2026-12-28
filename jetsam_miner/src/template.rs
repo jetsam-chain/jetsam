@@ -438,6 +438,41 @@ impl TemplateBuilder {
         now_unix: u64,
         max_effective_pages: usize,
     ) -> Option<BlockTemplate> {
+        self.build_from_snapshot_limited(snapshot, miner_address, now_unix, max_effective_pages, false)
+            .await
+    }
+
+    /// A block with no user objects at all: the coinbase and the mandatory
+    /// development payout only. Strips the mempool selection and every held
+    /// or offered object, so nothing but the coinbase and that payout
+    /// remain. The in-process miner and the external-mining path build this
+    /// variant for a parent recorded for coinbase-only service; the next
+    /// block, on a new parent, carries a full selection again, built from
+    /// the mempool.
+    pub async fn build_coinbase_only_from_snapshot(
+        &self,
+        snapshot: TemplateChainSnapshot,
+        miner_address: Address,
+        now_unix: u64,
+    ) -> Option<BlockTemplate> {
+        self.build_from_snapshot_limited(
+            snapshot,
+            miner_address,
+            now_unix,
+            jetsam_chain::consensus::paged_spend::BlockProofClass::B25.page_capacity(),
+            true,
+        )
+        .await
+    }
+
+    async fn build_from_snapshot_limited(
+        &self,
+        snapshot: TemplateChainSnapshot,
+        miner_address: Address,
+        now_unix: u64,
+        max_effective_pages: usize,
+        coinbase_only: bool,
+    ) -> Option<BlockTemplate> {
         let parent = snapshot.parent;
         if !mining_launch_is_open(&parent, now_unix) {
             return None;
@@ -632,37 +667,56 @@ impl TemplateBuilder {
             user_epoch_anchor,
             &|anchor: &[u8; 32]| user_epoch_anchors.accepts(*anchor, child_generation),
         );
-        let offers_destination = !offer.is_empty();
-        // v1.7 guardian slot (T3.7): after the destination objects, in the
-        // order of T1.1 §10, within the section's objects and bytes.
+        // v1.7 guardian slot (T3.7): the minable held guardian payments the
+        // pool has, forgetting those the block rule refuses (a `JTMBGC01`). The
+        // planner itself is given to the source-commitment filter below; the
+        // fetch stays here because it is async.
         let guardian_rules = jetsam_chain::consensus::guardian::GuardianRules::current();
-        let guardian_offer = match &snapshot.guardian {
-            Some(state) => {
-                // v1.7.2 R: a held guardian payment the block rule refuses
-                // (a `JTMBGC01`) is forgotten, never offered.
+        let guardian_candidates = match &snapshot.guardian {
+            Some(_) => {
                 let (candidates, refused): (Vec<_>, Vec<_>) =
                     self.mempool.guardian_candidates().await.into_iter().partition(|held| {
-                        minable_held_payment(&held.intent.payment.pages, child_height, &destination_rules)
+                        minable_held_payment(
+                            &held.intent.payment.pages,
+                            child_height,
+                            &destination_rules,
+                        )
                     });
                 if !refused.is_empty() {
                     self.mempool
                         .forget_guardian(&refused.iter().map(|held| held.seq).collect::<Vec<_>>())
                         .await;
                 }
-                let anchor_ok =
-                    |anchor: &[u8; 32]| user_epoch_anchors.accepts(*anchor, child_generation);
-                crate::guardian_slot::plan_guardian_offer(
-                    state,
-                    &guardian_rules,
-                    child_height,
-                    &snapshot,
-                    candidates,
-                    &anchor_ok,
-                    &offer.section_for(&offer.payment_order()),
-                )
+                candidates
             }
-            None => crate::guardian_slot::GuardianOffer::default(),
+            None => Vec::new(),
         };
+        let anchor_ok = |anchor: &[u8; 32]| user_epoch_anchors.accepts(*anchor, child_generation);
+        // One authorization per source commitment across the template's
+        // sections: the offer, then the guardian offer the planner places over
+        // what the offer leaves, then the held client payments. The guardian
+        // objects follow the destination objects in the order of T1.1 §10
+        // within the section's objects and bytes; the kept caps seed the fee
+        // selection below.
+        let (offer, guardian_offer, held_payments, seen_source_commitment_caps) =
+            filter_special_source_commitments(
+                offer,
+                guardian_candidates,
+                held_payments,
+                |offer, candidates| match &snapshot.guardian {
+                    Some(state) => crate::guardian_slot::plan_guardian_offer(
+                        state,
+                        &guardian_rules,
+                        child_height,
+                        &snapshot,
+                        candidates,
+                        &anchor_ok,
+                        &offer.section_for(&offer.payment_order()),
+                    ),
+                    None => crate::guardian_slot::GuardianOffer::default(),
+                },
+            );
+        let offers_destination = !offer.is_empty();
         let offers_guardian = !guardian_offer.is_empty();
         let held_pages: usize = held_payments
             .iter()
@@ -740,6 +794,9 @@ impl TemplateBuilder {
             ),
             None => entries,
         };
+        // One authorization per source commitment in a template, the selection
+        // seeded with the caps the offer, guardian and held payments keep.
+        let entries = drop_duplicate_source_commitments_seeded(entries, seen_source_commitment_caps);
         // Keep each authorization paired with its indivisible logical group;
         // flatten only the public pages passed into the chain template.
         let (authorization_bytes, groups): (Vec<Option<Vec<u8>>>, Vec<_>) = entries
@@ -758,6 +815,24 @@ impl TemplateBuilder {
                 })
             })
             .unzip();
+        // The template's authorizations, in block order: the selection, then
+        // the offer, the guardian offer and the held payments. If a source
+        // commitment still repeats among them, log it; nothing here changes
+        // what the block carries.
+        if live_authorizations_repeat_a_source_commitment(
+            authorization_bytes
+                .iter()
+                .filter_map(|bytes| bytes.as_deref())
+                .chain(offer.payments().map(|payment| payment.authorization_bytes.as_slice()))
+                .chain(
+                    guardian_offer
+                        .payments()
+                        .map(|payment| payment.authorization_bytes.as_slice()),
+                )
+                .chain(held_payments.iter().map(|payment| payment.authorization_bytes.as_slice())),
+        ) {
+            tracing::warn!("template objects overlap");
+        }
         let mut proof_by_hash: HashMap<jetsam_poseidon2b::primitives::TxBodyHash, Option<Vec<u8>>> =
             authorization_bytes
                 .into_iter()
@@ -951,13 +1026,13 @@ impl TemplateBuilder {
                 Ok::<_, Refusal>((built, slot, section))
             };
             let selections = Selections {
-                txs: txs.clone(),
-                mempool_txs,
-                destination_txs: destination_txs.clone(),
-                guardian_txs: guardian_txs.clone(),
-                offers_clients,
-                offers_destination,
-                offers_guardian,
+                txs: if coinbase_only { Vec::new() } else { txs.clone() },
+                mempool_txs: if coinbase_only { Vec::new() } else { mempool_txs },
+                destination_txs: if coinbase_only { Vec::new() } else { destination_txs.clone() },
+                guardian_txs: if coinbase_only { Vec::new() } else { guardian_txs.clone() },
+                offers_clients: offers_clients && !coinbase_only,
+                offers_destination: offers_destination && !coinbase_only,
+                offers_guardian: offers_guardian && !coinbase_only,
             };
             let (built, culprits) = build_with_fallbacks(
                 &selections,
@@ -1466,6 +1541,200 @@ pub(crate) fn template_timestamp(
         prev_timestamps,
         v1_6_activation,
     ))
+}
+
+/// A source commitment: the `proof.source_commitment.cap.hashes` of a
+/// payment's authorization, decoded to a
+/// [`jetsam_gkr::WalletAuthorizationBundle`]. One authorization per source
+/// commitment is kept in a template.
+type SourceCommitmentCap = Vec<[u8; 32]>;
+
+/// The source commitment of a payment's authorization, or `None` when it does
+/// not decode. Never panics: `from_bytes` returns `Err`, mapped to `None`.
+fn payment_source_commitment_cap(
+    payment: &jetsam_tx::PagedSpendIntent,
+) -> Option<SourceCommitmentCap> {
+    let bundle = jetsam_gkr::WalletAuthorizationBundle::from_bytes(&payment.authorization_bytes).ok()?;
+    Some(bundle.proof.source_commitment.cap.hashes.clone())
+}
+
+/// Record `cap` in `seen`; return whether it was already there (keeping the
+/// first occurrence).
+fn note_source_commitment_cap(seen: &mut Vec<SourceCommitmentCap>, cap: SourceCommitmentCap) -> bool {
+    if seen.iter().any(|s| *s == cap) {
+        true
+    } else {
+        seen.push(cap);
+        false
+    }
+}
+
+/// Record the source commitment of each decodable payment in `seen`.
+fn seed_source_commitment_caps<'a>(
+    seen: &mut Vec<SourceCommitmentCap>,
+    payments: impl Iterator<Item = &'a jetsam_tx::PagedSpendIntent>,
+) {
+    for payment in payments {
+        if let Some(cap) = payment_source_commitment_cap(payment) {
+            note_source_commitment_cap(seen, cap);
+        }
+    }
+}
+
+/// One authorization per source commitment within the offer: the first of each
+/// is kept and any later repeat removed with [`DestinationOffer::without`].
+/// Returns the offer and the caps it keeps. Pure, so it is unit-testable.
+fn dedup_offer_source_commitments(
+    offer: crate::destination_slot::DestinationOffer,
+) -> (crate::destination_slot::DestinationOffer, Vec<SourceCommitmentCap>) {
+    // The offer's payments in `DestinationOffer::payments` order: committee
+    // update, releases, contradictions, revocation, game code.
+    let mut seen = Vec::new();
+    let mut culprits = crate::destination_slot::Culprits::default();
+    // The committee update is traversed first, so it is never a later repeat:
+    // its cap only seeds the set for the payments after it.
+    if let Some(update) = &offer.committee_update {
+        if let Some(cap) = payment_source_commitment_cap(&update.payment) {
+            note_source_commitment_cap(&mut seen, cap);
+        }
+    }
+    for release in &offer.releases {
+        if let Some(cap) = payment_source_commitment_cap(&release.payment) {
+            if note_source_commitment_cap(&mut seen, cap) {
+                culprits.releases.push(release.release.n);
+            }
+        }
+    }
+    for contradiction in &offer.contradictions {
+        if let Some(cap) = payment_source_commitment_cap(&contradiction.payment) {
+            if note_source_commitment_cap(&mut seen, cap) {
+                culprits.contradictions.push(contradiction.n());
+            }
+        }
+    }
+    if let Some(revocation) = &offer.revocation {
+        if let Some(cap) = payment_source_commitment_cap(&revocation.payment) {
+            if note_source_commitment_cap(&mut seen, cap) {
+                culprits.revocation = true;
+            }
+        }
+    }
+    if let Some(game_code) = &offer.game_code {
+        if let Some(cap) = payment_source_commitment_cap(&game_code.payment) {
+            if note_source_commitment_cap(&mut seen, cap) {
+                culprits.game_code = true;
+            }
+        }
+    }
+    (offer.without(&culprits), seen)
+}
+
+/// Leave out the guardian candidates whose authorization repeats a cap in
+/// `seen` or that of an earlier kept candidate, keeping the first of each.
+/// `plan_guardian_offer` then pairs (F-4) over what is left. Pure.
+fn drop_guardian_candidates_sharing_a_source_commitment(
+    candidates: Vec<jetsam_mempool::guardian::HeldGuardian>,
+    seen: &[SourceCommitmentCap],
+) -> Vec<jetsam_mempool::guardian::HeldGuardian> {
+    let mut seen = seen.to_vec();
+    let mut kept = Vec::with_capacity(candidates.len());
+    for held in candidates {
+        let repeats = payment_source_commitment_cap(&held.intent.payment)
+            .is_some_and(|cap| note_source_commitment_cap(&mut seen, cap));
+        if !repeats {
+            kept.push(held);
+        }
+    }
+    kept
+}
+
+/// Keep one held payment per source commitment: the first of each is kept and
+/// any later repeat (of a cap in `seen` or an earlier kept held payment) left
+/// out. Pure.
+fn drop_held_payments_sharing_a_source_commitment(
+    held_payments: Vec<jetsam_tx::PagedSpendIntent>,
+    seen: &[SourceCommitmentCap],
+) -> Vec<jetsam_tx::PagedSpendIntent> {
+    let mut seen = seen.to_vec();
+    let mut kept = Vec::with_capacity(held_payments.len());
+    for payment in held_payments {
+        let repeats = payment_source_commitment_cap(&payment)
+            .is_some_and(|cap| note_source_commitment_cap(&mut seen, cap));
+        if !repeats {
+            kept.push(payment);
+        }
+    }
+    kept
+}
+
+/// Keep one authorization per source commitment across a template's sections,
+/// in placement order: the offer first, then the guardian offer the planner
+/// places over what the offer leaves, then the held client payments. Returns
+/// the kept offer, that guardian offer, the kept held payments and the caps
+/// they keep (to seed the fee selection). `plan_guardians` plans over the
+/// candidates left after the offer. Pure given the planner.
+fn filter_special_source_commitments(
+    offer: crate::destination_slot::DestinationOffer,
+    guardian_candidates: Vec<jetsam_mempool::guardian::HeldGuardian>,
+    held_payments: Vec<jetsam_tx::PagedSpendIntent>,
+    plan_guardians: impl FnOnce(
+        &crate::destination_slot::DestinationOffer,
+        Vec<jetsam_mempool::guardian::HeldGuardian>,
+    ) -> crate::guardian_slot::GuardianOffer,
+) -> (
+    crate::destination_slot::DestinationOffer,
+    crate::guardian_slot::GuardianOffer,
+    Vec<jetsam_tx::PagedSpendIntent>,
+    Vec<SourceCommitmentCap>,
+) {
+    let (offer, mut seen) = dedup_offer_source_commitments(offer);
+    let candidates = drop_guardian_candidates_sharing_a_source_commitment(guardian_candidates, &seen);
+    let guardian_offer = plan_guardians(&offer, candidates);
+    seed_source_commitment_caps(&mut seen, guardian_offer.payments());
+    let held_payments = drop_held_payments_sharing_a_source_commitment(held_payments, &seen);
+    seed_source_commitment_caps(&mut seen, held_payments.iter());
+    (offer, guardian_offer, held_payments, seen)
+}
+
+/// One authorization per source commitment in a template. Keeps the first
+/// occurrence (selection is fee-ordered, so the higher-fee one) of each
+/// authorization source commitment and drops any later entry that repeats it.
+/// Entries with no decodable authorization pass through unchanged. `seen`
+/// seeds the set with the caps the offer, guardian and held payments keep, so
+/// a selection entry repeating one of them is dropped too.
+fn drop_duplicate_source_commitments_seeded(
+    entries: Vec<jetsam_mempool::SelectedMempoolEntry>,
+    mut seen: Vec<SourceCommitmentCap>,
+) -> Vec<jetsam_mempool::SelectedMempoolEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let Some(bytes) = entry.cached_authorization.as_deref() else {
+                return true;
+            };
+            let Ok(bundle) = jetsam_gkr::WalletAuthorizationBundle::from_bytes(bytes) else {
+                return true;
+            };
+            !note_source_commitment_cap(&mut seen, bundle.proof.source_commitment.cap.hashes.clone())
+        })
+        .collect()
+}
+
+/// Whether the authorizations (in order) hold two with the same source
+/// commitment. An authorization that does not decode contributes no cap.
+fn live_authorizations_repeat_a_source_commitment<'a>(
+    authorizations: impl Iterator<Item = &'a [u8]>,
+) -> bool {
+    let mut seen: Vec<SourceCommitmentCap> = Vec::new();
+    for bytes in authorizations {
+        let Ok(bundle) = jetsam_gkr::WalletAuthorizationBundle::from_bytes(bytes) else {
+            continue;
+        };
+        if note_source_commitment_cap(&mut seen, bundle.proof.source_commitment.cap.hashes.clone()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The destination rules of a template for the child at `child_height`: the
@@ -2160,4 +2429,540 @@ mod tests {
         assert_eq!(child_destination_rules(dormant, u64::MAX), dormant);
     }
 
+    // -----------------------------------------------------------------------
+    // One authorization per source commitment in a template.
+    // -----------------------------------------------------------------------
+
+    /// Canonical `WalletAuthorizationBundle` bytes whose source commitment is
+    /// keyed by `cap_tag`: the same tag gives the same commitment, a different
+    /// tag a different one. `grind_nonce` varies the bytes and leaves the
+    /// commitment unchanged. Structurally canonical (it round-trips
+    /// `to_bytes`/`from_bytes`); every other field is arbitrary, and mirrors
+    /// the shape of the gkr crate's own wire fixture.
+    fn fixture_authorization_bytes(cap_tag: u8, grind_nonce: u32) -> Vec<u8> {
+        use jetsam_core::{Block128, Block256};
+        use jetsam_fri_binius::interleaved_commit::{
+            MerkleCap, SourceBatchedMerkleProof, SourceHash,
+        };
+        use jetsam_fri_binius::zk_capsule_pcs::{
+            ZkCapsulePcsMidCommitment, ZkCapsulePcsOpening, ZkCapsulePcsSourceCommitment,
+            ZkCapsulePcsTailReveal, ZK_CAPSULE_PCS_MID_SYMBOLS, ZK_CAPSULE_PCS_SOURCE_SYMBOLS,
+        };
+        use jetsam_fri_binius::zk_phase_a::ZkPhaseAProof;
+        use jetsam_gkr::zk_authorization::{
+            ZkAuthCapsuleOwnerProof, ZkAuthorizationProof, ZkAuthorizationUpper,
+        };
+        use jetsam_gkr::zk_mlecheck::ZkMleCheckRoundProof;
+
+        let wide = |i: usize| {
+            Block256::new(
+                Block128::from(i as u128),
+                Block128::from((i as u128).rotate_left(37) ^ 0xC1_0256),
+            )
+        };
+        let hash = |i: usize| -> SourceHash {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            h
+        };
+        // The source cap: SOURCE_CAP_HASHES (== 8) hashes keyed by `cap_tag`.
+        let cap_hash = |i: usize| -> SourceHash {
+            let mut h = [0u8; 32];
+            h[0] = cap_tag;
+            h[1..9].copy_from_slice(&(i as u64).to_le_bytes());
+            h
+        };
+        let owner = ZkAuthCapsuleOwnerProof {
+            mask_mu: wide(1),
+            rounds: std::array::from_fn(|round| ZkMleCheckRoundProof {
+                coeffs_without_constant: std::array::from_fn(|c| wide(round * 16 + c + 2)),
+            }),
+            mask_final: wide(113),
+            terminal_operand_claims: std::array::from_fn(|i| wide(i + 114)),
+        };
+        let proof = ZkAuthorizationProof {
+            source_commitment: ZkCapsulePcsSourceCommitment {
+                cap: MerkleCap { hashes: (0..8).map(cap_hash).collect() },
+            },
+            owner,
+            sigma: wide(119),
+            phase_a: ZkPhaseAProof::default(),
+            phase_b_value: wide(120),
+            upper: ZkAuthorizationUpper::new(std::array::from_fn(|i| wide(i + 121))),
+            mid_commitment: ZkCapsulePcsMidCommitment {
+                cap: MerkleCap { hashes: (0..8).map(hash).collect() },
+            },
+            tail: ZkCapsulePcsTailReveal {
+                coefficients: std::array::from_fn(|i| wide(i + 300)),
+            },
+            grind_nonce: grind_nonce.into(),
+            opening: ZkCapsulePcsOpening {
+                source_joint_symbols: (0..ZK_CAPSULE_PCS_SOURCE_SYMBOLS)
+                    .map(|i| Block128::from((i + 1_000) as u128))
+                    .collect(),
+                source_batch: SourceBatchedMerkleProof {
+                    siblings: (20_000..20_017).map(hash).collect(),
+                },
+                mid_symbols: (0..ZK_CAPSULE_PCS_MID_SYMBOLS).map(|i| wide(i + 3_000)).collect(),
+                mid_batch: SourceBatchedMerkleProof {
+                    siblings: (30_000..30_009).map(hash).collect(),
+                },
+            },
+        };
+        jetsam_gkr::WalletAuthorizationBundle { proof }
+            .to_bytes()
+            .expect("canonical fixture bundle encodes")
+    }
+
+    /// The source commitment of `cap_tag` (the grind nonce does not change it).
+    fn fixture_cap(cap_tag: u8) -> SourceCommitmentCap {
+        jetsam_gkr::WalletAuthorizationBundle::from_bytes(&fixture_authorization_bytes(cap_tag, 0))
+            .expect("fixture decodes")
+            .proof
+            .source_commitment
+            .cap
+            .hashes
+    }
+
+    /// The source commitments of some payments, in order.
+    fn caps_of(payments: &[jetsam_tx::PagedSpendIntent]) -> Vec<SourceCommitmentCap> {
+        payments.iter().filter_map(payment_source_commitment_cap).collect()
+    }
+
+    /// A single-page spend from `input_slot` (distinct slots give distinct
+    /// logical txids and no mempool slot conflict). The authorization is set by
+    /// the caller.
+    fn dedup_page(input_slot: u32) -> jetsam_tx::TxPage {
+        use jetsam_tx::{
+            output_bitmap_bit, TxBody, TxInput, TxOutput, PAGED_SPEND_END_BIT,
+            PAGED_SPEND_START_BIT, TX_INPUTS, TX_OUTPUTS,
+        };
+        let mut inputs = [TxInput::dummy(); TX_INPUTS];
+        inputs[0] = TxInput {
+            slot_index: input_slot,
+            amount: 1_000,
+            creation_id: jetsam_chain::consensus::params::coinbase_creation_id(3),
+        };
+        let mut outputs = [TxOutput::dummy(); TX_OUTPUTS];
+        outputs[0] = TxOutput { slot_index: input_slot + 1, amount: 900, owner: Address([0xB6; 32]) };
+        jetsam_tx::TxPage::new(TxBody {
+            epoch_anchor: [7u8; 32],
+            fee: 100,
+            input_owner: Address([0xA5; 32]),
+            inputs,
+            outputs,
+            validity_bitmap: 1 | output_bitmap_bit(0) | PAGED_SPEND_START_BIT | PAGED_SPEND_END_BIT,
+            is_coinbase: false,
+        })
+        .unwrap()
+    }
+
+    fn payment_with_cap(
+        input_slot: u32,
+        cap_tag: u8,
+        grind_nonce: u32,
+    ) -> jetsam_tx::PagedSpendIntent {
+        jetsam_tx::PagedSpendIntent::new(
+            vec![dedup_page(input_slot)],
+            fixture_authorization_bytes(cap_tag, grind_nonce),
+        )
+        .unwrap()
+    }
+
+    fn committee_update_carrying(
+        payment: jetsam_tx::PagedSpendIntent,
+    ) -> jetsam_mempool::destination::CommitteeUpdateIntent {
+        jetsam_mempool::destination::CommitteeUpdateIntent { payload: vec![0u8; 4], payment }
+    }
+
+    fn release_carrying(
+        n: u64,
+        payment: jetsam_tx::PagedSpendIntent,
+    ) -> jetsam_mempool::destination::ReleaseIntent {
+        jetsam_mempool::destination::ReleaseIntent {
+            release: jetsam_chain::consensus::vault::VaultRelease {
+                n,
+                owner: Address([0xA1; 32]),
+                amount: 1_000,
+                storage_proof: Vec::new(),
+            },
+            finality: Vec::new(),
+            account_proof: Vec::new(),
+            payment,
+            base: None,
+            fast: None,
+        }
+    }
+
+    fn guardian_candidate_carrying(
+        seq: u64,
+        payment: jetsam_tx::PagedSpendIntent,
+    ) -> jetsam_mempool::guardian::HeldGuardian {
+        let funder = Address([0x71; 32]);
+        let object = jetsam_chain::consensus::guardian::RewardFund { funder, amount: 5 }.object();
+        jetsam_mempool::guardian::HeldGuardian {
+            seq,
+            group: jetsam_mempool::guardian::group_facts(&payment.pages, funder, 100),
+            intent: jetsam_mempool::guardian::GuardianIntent { object, payment },
+        }
+    }
+
+    fn selected_with_cap(
+        input_slot: u32,
+        cap_tag: u8,
+        grind_nonce: u32,
+    ) -> jetsam_mempool::SelectedMempoolEntry {
+        let pages = vec![dedup_page(input_slot)];
+        jetsam_mempool::SelectedMempoolEntry {
+            logical_txid: jetsam_tx::validate_paged_spend(&pages).unwrap().logical_txid,
+            pages,
+            cached_authorization: Some(fixture_authorization_bytes(cap_tag, grind_nonce)),
+        }
+    }
+
+    /// A reward-funding guardian candidate for `fund_address`, arrival `seq`,
+    /// its payment carrying the fixture authorization keyed by
+    /// `(cap_tag, grind_nonce)` and paying `amount` into the reward pool.
+    fn funding_candidate(
+        seq: u64,
+        fund_address: Address,
+        amount: u64,
+        cap_tag: u8,
+        grind_nonce: u32,
+    ) -> jetsam_mempool::guardian::HeldGuardian {
+        use jetsam_tx::{
+            output_bitmap_bit, TxBody, TxInput, TxOutput, TxPage, PAGED_SPEND_END_BIT,
+            PAGED_SPEND_START_BIT, TX_INPUTS, TX_OUTPUTS,
+        };
+        let object = jetsam_chain::consensus::guardian::RewardFund { funder: fund_address, amount }
+            .object();
+        let fee = 50_000u64;
+        let slot = 8 * (seq as u32 + 1);
+        let mut inputs = [TxInput::dummy(); TX_INPUTS];
+        inputs[0] = TxInput { slot_index: slot, amount: amount + fee, creation_id: 50 };
+        let mut outputs = [TxOutput::dummy(); TX_OUTPUTS];
+        outputs[0] = TxOutput {
+            slot_index: slot + 1,
+            amount,
+            owner: jetsam_chain::consensus::guardian::REWARD_POOL,
+        };
+        outputs[1] = TxOutput { slot_index: slot + 2, amount: 0, owner: object.marker() };
+        let page = TxPage::new(TxBody {
+            epoch_anchor: [7u8; 32],
+            fee,
+            input_owner: fund_address,
+            inputs,
+            outputs,
+            validity_bitmap: 1
+                | output_bitmap_bit(0)
+                | output_bitmap_bit(1)
+                | PAGED_SPEND_START_BIT
+                | PAGED_SPEND_END_BIT,
+            is_coinbase: false,
+        })
+        .unwrap();
+        let payment =
+            jetsam_tx::PagedSpendIntent::new(vec![page], fixture_authorization_bytes(cap_tag, grind_nonce))
+                .unwrap();
+        jetsam_mempool::guardian::HeldGuardian {
+            seq,
+            group: jetsam_mempool::guardian::group_facts(&payment.pages, fund_address, fee),
+            intent: jetsam_mempool::guardian::GuardianIntent { object, payment },
+        }
+    }
+
+    /// A branch a reward funding does not consult.
+    struct FundingBranch;
+    impl jetsam_chain::consensus::guardian::GuardianBranch for FundingBranch {
+        fn block_id(&self, _: u64) -> Option<[u8; 32]> {
+            None
+        }
+        fn chain_work(&self, _: u64) -> Option<[u8; 32]> {
+            None
+        }
+    }
+
+    fn seqs(candidates: &[jetsam_mempool::guardian::HeldGuardian]) -> Vec<u64> {
+        candidates.iter().map(|held| held.seq).collect()
+    }
+
+    /// The fixture matches within a tag and differs across tags, and a
+    /// different grind nonce changes the bytes but not the source commitment.
+    /// Guards every test below.
+    #[test]
+    fn source_commitment_fixture_matches_within_a_tag_and_differs_across_tags() {
+        assert_eq!(fixture_cap(1), fixture_cap(1), "same tag => same source commitment");
+        assert_ne!(fixture_cap(1), fixture_cap(2), "different tag => different source commitment");
+        assert_ne!(
+            fixture_authorization_bytes(1, 100),
+            fixture_authorization_bytes(1, 200),
+            "a different grind nonce gives different bytes"
+        );
+        let cap_of = |bytes: &[u8]| {
+            jetsam_gkr::WalletAuthorizationBundle::from_bytes(bytes)
+                .expect("fixture decodes")
+                .proof
+                .source_commitment
+                .cap
+                .hashes
+        };
+        assert_eq!(
+            cap_of(&fixture_authorization_bytes(1, 100)),
+            cap_of(&fixture_authorization_bytes(1, 200)),
+            "the same tag gives the same source commitment whatever the grind nonce"
+        );
+    }
+
+    /// The offer keeps the first of two payments that share a source
+    /// commitment and drops the later one via `without`.
+    #[test]
+    fn offer_keeps_one_authorization_per_source_commitment() {
+        let offer = crate::destination_slot::DestinationOffer {
+            committee_update: Some(committee_update_carrying(payment_with_cap(10, 1, 1))),
+            releases: vec![release_carrying(3, payment_with_cap(20, 1, 2))],
+            ..Default::default()
+        };
+        let (offer, caps) = dedup_offer_source_commitments(offer);
+        assert!(offer.committee_update.is_some(), "the first offer payment is kept");
+        assert!(offer.releases.is_empty(), "the later one is removed via `without`");
+        assert_eq!(caps.len(), 1, "one source commitment kept");
+    }
+
+    /// Two vault releases share one source commitment: the first is kept and
+    /// the later one removed via `without`.
+    #[test]
+    fn two_releases_of_one_source_keep_one_authorization() {
+        let offer = crate::destination_slot::DestinationOffer {
+            releases: vec![
+                release_carrying(3, payment_with_cap(20, 40, 1)),
+                release_carrying(4, payment_with_cap(30, 40, 2)),
+            ],
+            ..Default::default()
+        };
+        let (offer, caps) = dedup_offer_source_commitments(offer);
+        assert_eq!(
+            offer.releases.iter().map(|r| r.release.n).collect::<Vec<_>>(),
+            vec![3],
+            "the first release is kept, the later repeat removed via `without`"
+        );
+        assert_eq!(caps.len(), 1, "one source commitment kept");
+    }
+
+    /// A guardian candidate sharing a source commitment already kept by the
+    /// offer is left out before planning; a distinct candidate stays.
+    #[test]
+    fn guardian_candidate_sharing_an_offer_source_commitment_is_left_out() {
+        let offer = crate::destination_slot::DestinationOffer {
+            committee_update: Some(committee_update_carrying(payment_with_cap(10, 3, 1))),
+            ..Default::default()
+        };
+        let (_offer, offer_caps) = dedup_offer_source_commitments(offer);
+        let candidates = vec![
+            guardian_candidate_carrying(0, payment_with_cap(30, 3, 2)),
+            guardian_candidate_carrying(1, payment_with_cap(40, 9, 1)),
+        ];
+        let kept = drop_guardian_candidates_sharing_a_source_commitment(candidates, &offer_caps);
+        assert_eq!(seqs(&kept), vec![1], "the candidate sharing the offer's cap is left out");
+    }
+
+    /// Guardian candidates keep the first of any that share a source
+    /// commitment.
+    #[test]
+    fn guardian_candidates_keep_one_authorization_per_source_commitment() {
+        let candidates = vec![
+            guardian_candidate_carrying(0, payment_with_cap(30, 5, 1)),
+            guardian_candidate_carrying(1, payment_with_cap(40, 5, 2)),
+            guardian_candidate_carrying(2, payment_with_cap(50, 6, 1)),
+        ];
+        let kept = drop_guardian_candidates_sharing_a_source_commitment(candidates, &[]);
+        assert_eq!(seqs(&kept), vec![0, 2], "the first is kept, the later repeat left out");
+    }
+
+    /// A held payment sharing a source commitment already kept by a section is
+    /// left out; a distinct held payment is kept.
+    #[test]
+    fn a_held_payment_sharing_a_kept_source_commitment_is_left_out() {
+        let offer = crate::destination_slot::DestinationOffer {
+            committee_update: Some(committee_update_carrying(payment_with_cap(10, 7, 1))),
+            ..Default::default()
+        };
+        let (_offer, offer_caps) = dedup_offer_source_commitments(offer);
+        let held = vec![payment_with_cap(60, 8, 1), payment_with_cap(70, 7, 2)];
+        let kept = drop_held_payments_sharing_a_source_commitment(held, &offer_caps);
+        assert_eq!(caps_of(&kept), vec![fixture_cap(8)], "only the distinct held payment is kept");
+    }
+
+    /// Held payments keep the first of any that share a source commitment;
+    /// distinct held payments are all kept.
+    #[test]
+    fn held_payments_keep_one_authorization_per_source_commitment() {
+        let colliding = vec![payment_with_cap(60, 11, 1), payment_with_cap(70, 11, 2)];
+        assert_eq!(
+            caps_of(&drop_held_payments_sharing_a_source_commitment(colliding, &[])),
+            vec![fixture_cap(11)],
+            "the first is kept, the later repeat left out"
+        );
+        let distinct = vec![payment_with_cap(60, 11, 1), payment_with_cap(70, 12, 1)];
+        assert_eq!(
+            drop_held_payments_sharing_a_source_commitment(distinct, &[]).len(),
+            2,
+            "distinct held payments are kept"
+        );
+    }
+
+    /// A held payment sharing a source commitment with the planned guardian
+    /// offer is left out; a distinct held payment is kept.
+    #[test]
+    fn a_held_payment_sharing_a_planned_guardian_source_commitment_is_left_out() {
+        let guardian_offer = crate::guardian_slot::GuardianOffer {
+            held: vec![guardian_candidate_carrying(0, payment_with_cap(30, 13, 1))],
+        };
+        let mut seen = Vec::new();
+        seed_source_commitment_caps(&mut seen, guardian_offer.payments());
+        let held = vec![payment_with_cap(60, 14, 1), payment_with_cap(70, 13, 2)];
+        let kept = drop_held_payments_sharing_a_source_commitment(held, &seen);
+        assert_eq!(
+            caps_of(&kept),
+            vec![fixture_cap(14)],
+            "the held payment sharing the planned guardian cap is left out, the distinct one kept"
+        );
+    }
+
+    /// Through the grouped filter: the guardian offer the planner places seeds
+    /// the set, so a held payment sharing its source commitment is left out and
+    /// a distinct one is kept.
+    #[test]
+    fn the_grouped_filter_seeds_held_payments_with_the_planned_guardian() {
+        let held = vec![payment_with_cap(60, 14, 1), payment_with_cap(70, 13, 2)];
+        let (_, _, kept, _) = filter_special_source_commitments(
+            crate::destination_slot::DestinationOffer::default(),
+            Vec::new(),
+            held,
+            |_offer, _candidates| crate::guardian_slot::GuardianOffer {
+                held: vec![guardian_candidate_carrying(0, payment_with_cap(30, 13, 1))],
+            },
+        );
+        assert_eq!(
+            caps_of(&kept),
+            vec![fixture_cap(14)],
+            "the held payment repeating the planned guardian is left out, the distinct one kept"
+        );
+    }
+
+    /// A funding pair before the latch funds nothing when one half is left out
+    /// for sharing a source commitment the offer keeps. The real planner places
+    /// the pair when both halves are present (F-4), and none when only one is.
+    #[test]
+    fn a_guardian_funding_pair_losing_one_half_to_a_kept_cap_funds_nothing() {
+        use jetsam_chain::consensus::development_allocation::{
+            LAB_FUND_ADDRESS, NETWORK_FUND_ADDRESS,
+        };
+        use jetsam_chain::consensus::params::MICRO_PER_JTM;
+        let amount = 5 * MICRO_PER_JTM;
+        let rules = jetsam_chain::consensus::guardian::GuardianRules {
+            activation_height: Some(1_000),
+            delegation_height: Some(1_064),
+            ..jetsam_chain::consensus::guardian::GuardianRules::consensus()
+        };
+        let state = jetsam_chain::consensus::guardian::GuardianState::at_v1_7(10);
+        let height = 1_065;
+        let any_anchor = |_: &[u8; 32]| true;
+        let plan = |offer: &crate::destination_slot::DestinationOffer, candidates| {
+            crate::guardian_slot::plan_guardian_offer(
+                &state,
+                &rules,
+                height,
+                &FundingBranch,
+                candidates,
+                &any_anchor,
+                &offer.section_for(&offer.payment_order()),
+            )
+        };
+
+        // Both halves present and distinct: the planner places the pair.
+        let both = vec![
+            funding_candidate(0, NETWORK_FUND_ADDRESS, amount, 20, 1),
+            funding_candidate(1, LAB_FUND_ADDRESS, amount, 21, 1),
+        ];
+        let (_, control_offer, _, _) = filter_special_source_commitments(
+            crate::destination_slot::DestinationOffer::default(),
+            both,
+            Vec::new(),
+            plan,
+        );
+        assert_eq!(control_offer.held.len(), 2, "both halves present: the pair is placed");
+
+        // One half repeats a cap the offer keeps: it is left out before
+        // planning, so the half pair that is left funds nothing.
+        let offer = crate::destination_slot::DestinationOffer {
+            committee_update: Some(committee_update_carrying(payment_with_cap(10, 30, 1))),
+            ..Default::default()
+        };
+        let candidates = vec![
+            funding_candidate(0, NETWORK_FUND_ADDRESS, amount, 30, 2),
+            funding_candidate(1, LAB_FUND_ADDRESS, amount, 31, 1),
+        ];
+        let (offer, guardian_offer, held, _) =
+            filter_special_source_commitments(offer, candidates, Vec::new(), plan);
+        assert!(guardian_offer.is_empty(), "a half pair funds nothing");
+        assert!(
+            !live_authorizations_repeat_a_source_commitment(
+                offer
+                    .payments()
+                    .map(|p| p.authorization_bytes.as_slice())
+                    .chain(guardian_offer.payments().map(|p| p.authorization_bytes.as_slice()))
+                    .chain(held.iter().map(|p| p.authorization_bytes.as_slice()))
+            ),
+            "no source commitment repeats across the sections"
+        );
+    }
+
+    /// The seeded selection keeps one authorization per source commitment: an
+    /// entry repeating a seeded cap is dropped, and unseeded, the first of each
+    /// is kept.
+    #[test]
+    fn seeded_selection_keeps_one_authorization_per_source_commitment() {
+        let entries = vec![selected_with_cap(80, 1, 1), selected_with_cap(90, 2, 1)];
+        let kept = drop_duplicate_source_commitments_seeded(entries, vec![fixture_cap(1)]);
+        assert_eq!(kept.len(), 1, "the entry repeating the seeded cap is dropped");
+        assert_eq!(
+            kept[0].logical_txid,
+            selected_with_cap(90, 2, 1).logical_txid,
+            "the other entry is kept"
+        );
+
+        let entries = vec![
+            selected_with_cap(80, 1, 1),
+            selected_with_cap(90, 1, 2),
+            selected_with_cap(100, 2, 1),
+        ];
+        assert_eq!(
+            drop_duplicate_source_commitments_seeded(entries, Vec::new()).len(),
+            2,
+            "unseeded, the first of each source commitment is kept"
+        );
+    }
+
+    /// The check detects a repeated source commitment among authorizations
+    /// (repeats that differ byte for byte included), and authorizations that do
+    /// not decode never trip it.
+    #[test]
+    fn detects_a_repeated_source_commitment_among_authorizations() {
+        let a = fixture_authorization_bytes(1, 1);
+        let b = fixture_authorization_bytes(1, 2);
+        let c = fixture_authorization_bytes(2, 1);
+        assert!(live_authorizations_repeat_a_source_commitment(
+            [a.as_slice(), b.as_slice()].into_iter()
+        ));
+        assert!(!live_authorizations_repeat_a_source_commitment(
+            [a.as_slice(), c.as_slice()].into_iter()
+        ));
+        let undecodable = vec![0xFFu8; 8];
+        assert!(
+            !live_authorizations_repeat_a_source_commitment(
+                [undecodable.as_slice(), undecodable.as_slice()].into_iter()
+            ),
+            "an authorization that does not decode contributes no cap"
+        );
+    }
 }
