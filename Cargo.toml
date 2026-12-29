@@ -87,11 +87,11 @@ resolver = "2"
 # headers they were read from: a node installed or re-synced from now on
 # can only follow the real chain, and a snapshot boundary at or above R
 # installs again.
-# 1.7.6 keeps the 1.7.4 consensus rules and activation heights, adds no
-# pin and no fork: a block-production update, recommended for every node
-# and pool. Blocks carry the same 1.7.4 coinbase tag, so 1.7.4 and 1.7.5
-# nodes accept them.
-version = "1.7.6"
+# 1.7.7 keeps the 1.7.4 consensus rules and activation heights, adds no
+# pin and no fork: a node and wallet reliability update, recommended for
+# every node and pool. Blocks carry the same 1.7.4 coinbase tag, so 1.7.4
+# through 1.7.6 nodes accept them.
+version = "1.7.7"
 edition = "2021"
 license = "Apache-2.0"
 
