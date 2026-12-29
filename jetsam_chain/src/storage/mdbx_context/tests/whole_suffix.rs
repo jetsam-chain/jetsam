@@ -529,10 +529,10 @@ fn a_store_whose_tip_is_inside_a_suffix_extends_and_reorganizes() {
         }
 
         let ancestor = (held + 1).saturating_sub(CONSENSUS_FINALITY_DEPTH as usize);
-        let other = branch(&blocks[..ancestor], 0x66, held + 2 - ancestor);
-        if ancestor + other.len() > CHAIN {
+        if held + 2 > CHAIN {
             continue;
         }
+        let other = branch(&blocks[..ancestor], 0x66, held + 2 - ancestor);
         let mut node = reopen(node, directory.path());
         reorg_to(&mut node, ancestor as u64, &other);
         let mut node = reopen(node, directory.path());
