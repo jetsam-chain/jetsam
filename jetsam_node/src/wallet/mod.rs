@@ -229,14 +229,31 @@ fn recover_outgoing_receipts_from_block(
     (recovered, history_changed)
 }
 
+/// The retained body `bytes` of the block `header`, the canonical one at its
+/// height.
+fn retained_canonical_block(
+    bytes: &[u8],
+    header: &jetsam_chain::block_header::BlockHeader,
+) -> Result<jetsam_chain::block::Block, String> {
+    let height = header.height;
+    let block = jetsam_chain::block::Block::from_bytes(bytes)
+        .map_err(|error| format!("decode retained block body {height}: {error:?}"))?;
+    if jetsam_chain::block_id(&block.header) != jetsam_chain::block_id(header) {
+        return Err(format!("retained block body {height} is not canonical"));
+    }
+    Ok(block)
+}
+
 /// Reconcile the durable receipt cache with permanent canonical headers and
 /// recover any receipt lost in the crash window between chain commit and the
-/// wallet-side fsync. Recovery reads only the consensus-retained body window.
+/// wallet-side fsync. One commit stores up to a whole window of served
+/// bodies: recovery reads that window, and the bodies alone, since only the
+/// last block of a suffix has a terminal of its own.
 pub fn reconcile_receipts_at_startup(
     wallet: &mut WalletState,
     chain: &jetsam_chain::storage::MdbxChainContext,
 ) -> Result<(usize, usize), String> {
-    use jetsam_chain::consensus::params::RECENT_BLOCK_RETENTION_DEPTH;
+    use jetsam_chain::consensus::params::RETAINED_BLOCK_SERVING_DEPTH;
     use jetsam_chain::consensus::receipt::{
         verify_against_header, verify_merkle_inclusion, JetsamReceipt,
     };
@@ -292,23 +309,25 @@ pub fn reconcile_receipts_at_startup(
         .collect::<std::collections::HashSet<_>>();
     let tip = chain.tip_height();
     let first = tip
-        .saturating_sub(RECENT_BLOCK_RETENTION_DEPTH.saturating_sub(1))
+        .saturating_sub(RETAINED_BLOCK_SERVING_DEPTH.saturating_sub(1))
         .max(1);
     let mut recovered = 0usize;
     let mut history_changed = false;
     if first <= tip {
         for height in first..=tip {
-            let Some(bundle_bytes) = chain
+            let Some(block_bytes) = chain
                 .store
-                .get_recent_accepted_block_bundle_bounded(height)
-                .map_err(|error| format!("load retained accepted block {height}: {error}"))?
+                .get_recent_block(height)
+                .map_err(|error| format!("load retained block body {height}: {error}"))?
             else {
                 continue;
             };
-            let bundle = jetsam_chain::AcceptedBlockBundle::decode(&bundle_bytes)
-                .map_err(|error| format!("decode retained accepted block {height}: {error}"))?;
-            let block = jetsam_chain::block::Block::from_bytes(bundle.block_bytes())
-                .map_err(|error| format!("decode retained block body {height}: {error:?}"))?;
+            let header = chain
+                .store
+                .get_header(height)
+                .map_err(|error| format!("load canonical header {height}: {error}"))?
+                .ok_or_else(|| format!("canonical header {height} is missing"))?;
+            let block = retained_canonical_block(&block_bytes, &header)?;
             let (block_recovered, block_history_changed) = recover_outgoing_receipts_from_block(
                 wallet,
                 &owned_addresses,
@@ -1564,6 +1583,231 @@ mod tests {
         assert_eq!(recovered_again, 0);
         drop(guard);
         drop(dir);
+    }
+
+    type Chain = jetsam_chain::storage::MdbxChainContext;
+
+    /// The next block of `chain`, of `miner`, with its proof of work.
+    fn next_block(
+        chain: &mut Chain,
+        miner: jetsam_poseidon2b::primitives::Address,
+        payment: Option<jetsam_tx::Transaction>,
+    ) -> jetsam_chain::Block {
+        use jetsam_chain::consensus::{build_block_template, expected_target};
+        let parent = *chain.tip_header();
+        let height = parent.height + 1;
+        // Wide enough for the difficulty to stay at its floor.
+        let timestamp = parent.timestamp + 3_600;
+        let target = expected_target(&chain.anchor_info().unwrap(), height, parent.timestamp);
+        let counts = chain.finalized_active_counts().unwrap();
+        let build = |chain: &Chain, payments| {
+            build_block_template(
+                &parent,
+                &chain.state,
+                &counts,
+                payments,
+                miner,
+                timestamp,
+                target,
+            )
+            .unwrap()
+            .into_block(0)
+        };
+        let mut block = build(chain, Vec::new());
+        if let Some(payment) = payment {
+            block.transactions.push(payment.clone());
+            chain.preload_segments_for_block(&block).unwrap();
+            block = build(chain, vec![payment]);
+        }
+        let go_on = std::sync::atomic::AtomicBool::new(false);
+        block.header.nonce = jetsam_miner::search_pow_parallel(&block.header, &go_on)
+            .unwrap()
+            .nonce;
+        block
+    }
+
+    fn terminal_of(block: &jetsam_chain::Block) -> Vec<u8> {
+        let mut terminal = jetsam_chain::HistoryStepTerminalMetadata::new(
+            block.header.height,
+            jetsam_chain::block_header::semantic_header_id(&block.header),
+            0,
+        )
+        .unwrap()
+        .encode_prefix()
+        .to_vec();
+        terminal.push(1);
+        terminal
+    }
+
+    fn accept(chain: &mut Chain, block: &jetsam_chain::Block) {
+        let bundle =
+            jetsam_chain::AcceptedBlockBundle::try_from_parts(block.to_bytes(), terminal_of(block))
+                .unwrap();
+        chain
+            .apply_next_block(
+                &bundle,
+                block.header.timestamp,
+                |block, state| {
+                    jetsam_chain::materialize_accepted_block_state(state, block)
+                        .map_err(|error| format!("{error:?}"))
+                },
+                |_| Ok(Default::default()),
+            )
+            .unwrap();
+    }
+
+    /// A node that stops once a whole suffix is stored, before its wallet has
+    /// followed it, finds at its next start the receipt of a payment made in
+    /// the suffix's first block.
+    #[test]
+    fn a_restart_recovers_the_receipts_of_a_whole_suffix() {
+        use jetsam_chain::consensus::params::{coinbase_creation_id, RETAINED_BLOCK_SERVING_DEPTH};
+        use jetsam_chain::consensus::receipt::{
+            verify_against_header, verify_merkle_inclusion, JetsamReceipt,
+        };
+        use jetsam_chain::consensus::{fee_breakdown, tx_epoch_anchor_height_for_child};
+        use jetsam_poseidon2b::primitives::Address;
+        use jetsam_tx::{
+            output_bitmap_bit, Transaction, TxBody, TxInput, TxOutput, PAGED_SPEND_END_BIT,
+            PAGED_SPEND_START_BIT, TX_INPUTS, TX_OUTPUTS,
+        };
+        // The test and rehearsal profiles arm the TowerWalk proof of work at
+        // height 6, too slow to search here.
+        const SUFFIX: usize = if cfg!(any(feature = "testnet", feature = "rehearsal-v1-7")) {
+            3
+        } else {
+            RETAINED_BLOCK_SERVING_DEPTH as usize
+        };
+        const BASE: usize = 2;
+
+        let dir = TempDir::new().unwrap();
+        let key = dir.path().join("wallet.key");
+        let mut wallet = WalletState::create_or_load(key.clone()).unwrap();
+        let owner = wallet.active_address();
+        let (miner, recipient) = (Address([0x77; 32]), Address([0xA5; 32]));
+
+        let mut producer = Chain::open_or_create(&dir.path().join("producer")).unwrap();
+        let mut blocks = Vec::new();
+        for _ in 0..BASE {
+            let block = next_block(&mut producer, owner, None);
+            accept(&mut producer, &block);
+            blocks.push(block);
+        }
+        // The wallet's first reward, paid whole.
+        let coin = blocks[0].transactions[0].body.outputs[0];
+        let parent = *producer.tip_header();
+        let fee = fee_breakdown(1, 1, parent.active_slot_count, parent.log_slots).required_total;
+        let anchor_height = tx_epoch_anchor_height_for_child(parent.height + 1);
+        let anchor = producer.store.get_header(anchor_height).unwrap().unwrap();
+        let mut inputs = [TxInput::dummy(); TX_INPUTS];
+        inputs[0] = TxInput {
+            slot_index: coin.slot_index,
+            amount: coin.amount,
+            creation_id: coinbase_creation_id(1),
+        };
+        let mut outputs = [TxOutput::dummy(); TX_OUTPUTS];
+        outputs[0] = TxOutput {
+            slot_index: coin.slot_index.wrapping_add(1_000) % (1 << 20),
+            amount: coin.amount - fee,
+            owner: recipient,
+        };
+        let payment = Transaction::new(TxBody {
+            epoch_anchor: jetsam_chain::block_id(&anchor),
+            fee,
+            input_owner: owner,
+            inputs,
+            outputs,
+            validity_bitmap: 1 | output_bitmap_bit(0) | PAGED_SPEND_START_BIT | PAGED_SPEND_END_BIT,
+            is_coinbase: false,
+        });
+        let mut payment = Some(payment);
+        for _ in 0..SUFFIX {
+            let block = next_block(&mut producer, miner, payment.take());
+            accept(&mut producer, &block);
+            blocks.push(block);
+        }
+        let paid_in = blocks[BASE].clone();
+        let txid = jetsam_chain::try_compute_logical_txids(&paid_in.transactions)
+            .unwrap()
+            .last()
+            .unwrap()
+            .0;
+        wallet
+            .record_pending_send(txid, coin.amount - fee, recipient.0)
+            .unwrap();
+        drop(wallet);
+
+        let store = dir.path().join("node");
+        let mut node = Chain::open_or_create(&store).unwrap();
+        for block in &blocks[..BASE] {
+            accept(&mut node, block);
+        }
+        let suffix = &blocks[BASE..];
+        let tip = suffix.last().unwrap();
+        let anchor_height = tx_epoch_anchor_height_for_child(tip.header.height);
+        let verified = jetsam_chain::storage::verify_history_step_terminal_candidate(
+            tip.header,
+            producer.store.get_header(anchor_height).unwrap().unwrap(),
+            terminal_of(tip),
+            |_| Ok(Default::default()),
+        )
+        .unwrap();
+        let authority = node
+            .authorize_preverified_recursive_suffix_with_root(verified, None)
+            .unwrap();
+        let bodies = suffix
+            .iter()
+            .map(|block| block.to_bytes())
+            .collect::<Vec<_>>();
+        node.apply_verified_recursive_suffix(
+            authority,
+            &bodies,
+            tip.header.timestamp,
+            |block, state| {
+                jetsam_chain::materialize_accepted_block_state(state, block)
+                    .map_err(|error| format!("{error:?}"))
+            },
+        )
+        .unwrap();
+        drop(node);
+
+        let node = Chain::open_or_create(&store).unwrap();
+        assert_eq!(node.tip_height() as usize, BASE + SUFFIX);
+        let mut wallet = WalletState::create_or_load(key).unwrap();
+        assert_eq!(
+            reconcile_receipts_at_startup(&mut wallet, &node).unwrap(),
+            (0, 1)
+        );
+        let receipt = JetsamReceipt::from_bytes(&wallet.receipts[&txid]).unwrap();
+        assert!(verify_merkle_inclusion(&receipt));
+        assert!(verify_against_header(&receipt, &paid_in.header));
+        let heights = wallet
+            .history
+            .iter()
+            .filter(|entry| entry.tx_hash == txid)
+            .map(|entry| entry.height)
+            .collect::<Vec<_>>();
+        assert_eq!(heights, [paid_in.header.height]);
+        // Once is enough.
+        assert_eq!(
+            reconcile_receipts_at_startup(&mut wallet, &node).unwrap(),
+            (0, 0)
+        );
+    }
+
+    /// No receipt comes from a body that is not the canonical block's.
+    #[test]
+    fn a_retained_body_is_read_as_the_canonical_block_only() {
+        let dir = TempDir::new().unwrap();
+        let mut chain = Chain::open_or_create(dir.path()).unwrap();
+        let miner = jetsam_poseidon2b::primitives::Address([0x77; 32]);
+        let block = next_block(&mut chain, miner, None);
+        let bytes = block.to_bytes();
+        let read = retained_canonical_block(&bytes, &block.header).unwrap();
+        assert_eq!(read.to_bytes(), bytes);
+        let mut other = block.header;
+        other.nonce += 1;
+        assert!(retained_canonical_block(&bytes, &other).is_err());
     }
 
     #[test]
