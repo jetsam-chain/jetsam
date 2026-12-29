@@ -353,6 +353,42 @@ fn try_dispatch_header_fetch(
     true
 }
 
+/// [`try_dispatch_header_fetch`], unless `peer` was asked for the same range
+/// less than [`EXACT_INVENTORY_RETRY_TTL`] ago. For a request made on an
+/// answer; the heartbeat's provider probe comes back to it.
+fn try_dispatch_header_fetch_once_per_ttl(
+    p2p_cmd: &jetsam_p2p::NetworkCommandSender,
+    fetch_in_progress: &mut std::collections::HashSet<libp2p::PeerId>,
+    recent_header_fetches: &mut std::collections::HashMap<(libp2p::PeerId, u64, u16), Instant>,
+    peer: libp2p::PeerId,
+    start_height: u64,
+    count: u16,
+    now: Instant,
+) -> bool {
+    !header_range_recently_requested(recent_header_fetches, &(peer, start_height, count), now)
+        && try_dispatch_header_fetch(
+            p2p_cmd,
+            fetch_in_progress,
+            recent_header_fetches,
+            peer,
+            start_height,
+            count,
+            now,
+        )
+}
+
+/// Whether a header range was asked of a peer less than
+/// [`EXACT_INVENTORY_RETRY_TTL`] before `now`.
+fn header_range_recently_requested(
+    recent_header_fetches: &std::collections::HashMap<(libp2p::PeerId, u64, u16), Instant>,
+    range: &(libp2p::PeerId, u64, u16),
+    now: Instant,
+) -> bool {
+    recent_header_fetches.get(range).is_some_and(|requested| {
+        now.saturating_duration_since(*requested) < EXACT_INVENTORY_RETRY_TTL
+    })
+}
+
 fn finalized_header_search_floor(local_height: u64) -> u64 {
     local_height.saturating_sub(jetsam_chain::consensus::params::CONSENSUS_FINALITY_DEPTH)
 }
@@ -14171,6 +14207,28 @@ mod tests {
         ));
     }
 
+    /// The same range of the same peer waits for its delay; another range, or
+    /// another peer, does not.
+    #[test]
+    fn the_same_header_range_is_not_asked_twice_within_two_seconds() {
+        let (peer, other) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+        let asked = std::time::Instant::now();
+        let recent = std::collections::HashMap::from([((peer, 95, 2), asked)]);
+        let recently = |range, after_ms| {
+            super::header_range_recently_requested(
+                &recent,
+                &range,
+                asked + std::time::Duration::from_millis(after_ms),
+            )
+        };
+        assert!(recently((peer, 95, 2), 0));
+        assert!(recently((peer, 95, 2), 1_999));
+        assert!(!recently((peer, 95, 2), 2_000));
+        assert!(!recently((peer, 95, 3), 0));
+        assert!(!recently((peer, 94, 2), 0));
+        assert!(!recently((other, 95, 2), 0));
+    }
+
     #[test]
     fn connected_tip_probe_covers_only_the_retained_decision_window() {
         assert_eq!(
@@ -19944,7 +20002,7 @@ async fn handle_p2p_events(
                                     2,
                                 );
                                 for peer in candidates {
-                                    try_dispatch_header_fetch(
+                                    try_dispatch_header_fetch_once_per_ttl(
                                         &p2p_cmd,
                                         &mut fetch_in_progress,
                                         &mut recent_header_fetches,
@@ -19990,7 +20048,7 @@ async fn handle_p2p_events(
                                     2,
                                 ));
                                 for peer in candidates {
-                                    try_dispatch_header_fetch(
+                                    try_dispatch_header_fetch_once_per_ttl(
                                         &p2p_cmd,
                                         &mut fetch_in_progress,
                                         &mut recent_header_fetches,
