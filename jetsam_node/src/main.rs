@@ -69,7 +69,6 @@ struct AppliedCompactSuffix {
     applied_blocks: u64,
     payload_bytes: u64,
     apply_elapsed: std::time::Duration,
-    trailing_error: Option<ExactSuffixApplyError>,
 }
 
 enum AppliedExactSuffix {
@@ -6623,6 +6622,61 @@ fn exact_suffix_context_error_condemns_block(
     }
 }
 
+/// Store `blocks` on the canonical tip, whole or not at all, then let the
+/// wallet follow them: it never holds a coin of a block that is not stored.
+fn store_exact_live_suffix(
+    ctx: &mut MdbxChainContext,
+    wallet: &SharedWallet,
+    authority: jetsam_chain::storage::VerifiedRecursiveSuffix,
+    blocks: &[jetsam_chain::Block],
+    body_bytes: &[Vec<u8>],
+    body_sources: &[libp2p::PeerId],
+) -> Result<(), ExactSuffixApplyError> {
+    ctx.apply_verified_recursive_suffix(authority, body_bytes, unix_now(), |block, state| {
+        jetsam_chain::materialize_accepted_block_state(state, block)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .map_err(|failure| {
+        let message = match failure.body_index.and_then(|index| blocks.get(index)) {
+            Some(block) => format!(
+                "apply exact suffix block {}: {failure}",
+                block.header.height
+            ),
+            None => format!("store exact suffix: {failure}"),
+        };
+        exact_suffix_storage_failure(&failure, message, blocks, body_sources)
+    })?;
+    for block in blocks {
+        update_wallet_for_block(wallet, block);
+    }
+    Ok(())
+}
+
+/// Who answers for an exact suffix that was not stored: the block at fault
+/// and the source of its body when a native rule refused what its header
+/// commits to, that source alone when the bytes may not be the block's, and
+/// nobody when no body was being applied or the fault is local.
+fn exact_suffix_storage_failure(
+    failure: &jetsam_chain::storage::IndexedReorgSuffixError,
+    message: String,
+    blocks: &[jetsam_chain::Block],
+    body_sources: &[libp2p::PeerId],
+) -> ExactSuffixApplyError {
+    let Some((block, source)) = failure
+        .body_index
+        .and_then(|index| Some((blocks.get(index)?, *body_sources.get(index)?)))
+    else {
+        return ExactSuffixApplyError::Other(message);
+    };
+    if exact_suffix_context_error_condemns_block(&failure.error, block) {
+        ExactSuffixApplyError::invalid(source, message, &block.header)
+    } else if exact_suffix_context_error_is_body_peer_fault(&failure.error) {
+        ExactSuffixApplyError::body(source, message)
+    } else {
+        ExactSuffixApplyError::Other(message)
+    }
+}
+
 /// A block proved invalid (M3.10) leaves the HeaderDAG with its descendants
 /// and is never re-admitted; the best tip is chosen again among what remains,
 /// and the announced height the node chases falls back to what it can still
@@ -7870,8 +7924,8 @@ async fn apply_exact_suffix_offthread(
                         "exact live suffix base changed before commit".into(),
                     ));
                 }
-                let mut authority = ctx
-                    .begin_preverified_recursive_suffix_with_root(
+                let authority = ctx
+                    .authorize_preverified_recursive_suffix_with_root(
                         verified_terminal,
                         verified_relation_root,
                     )
@@ -7888,64 +7942,35 @@ async fn apply_exact_suffix_offthread(
                     .iter()
                     .fold(0u64, |total, bytes| total.saturating_add(bytes.len() as u64));
                 let mut confirmed_tx_hashes = Vec::new();
-                let mut applied_blocks = 0u64;
-                let mut trailing_error = None;
-                for ((block, bytes), source) in
-                    blocks.iter().zip(&body_bytes).zip(&body_sources)
-                {
-                    let txids = match jetsam_chain::try_compute_logical_txids(&block.transactions) {
-                        Ok(txids) => txids,
-                        Err(error) => {
-                            trailing_error = Some(ExactSuffixApplyError::body(
-                                *source,
-                                format!("exact suffix logical transaction stream: {error}"),
-                            ));
-                            break;
-                        }
-                    };
-                    if let Err(error) = ctx.apply_verified_recursive_suffix_block(
-                        &mut authority,
-                        bytes,
-                        unix_now(),
-                        |block, state| {
-                            jetsam_chain::materialize_accepted_block_state(state, block)
-                                .map_err(|error| format!("{error:?}"))
-                        },
-                    ) {
-                        let message = format!(
-                            "apply exact suffix block {}: {error}",
-                            block.header.height
-                        );
-                        trailing_error = Some(if exact_suffix_context_error_condemns_block(
-                            &error, block,
-                        ) {
-                            ExactSuffixApplyError::invalid(*source, message, &block.header)
-                        } else if exact_suffix_context_error_is_body_peer_fault(&error) {
-                            ExactSuffixApplyError::body(*source, message)
-                        } else {
-                            ExactSuffixApplyError::Other(message)
-                        });
-                        break;
-                    }
-                    update_wallet_for_block(&apply_wallet, block);
-                    confirmed_tx_hashes.extend(txids);
-                    applied_blocks = applied_blocks.saturating_add(1);
+                for (block, source) in blocks.iter().zip(&body_sources) {
+                    confirmed_tx_hashes.extend(
+                        jetsam_chain::try_compute_logical_txids(&block.transactions).map_err(
+                            |error| {
+                                ExactSuffixApplyError::body(
+                                    *source,
+                                    format!("exact suffix logical transaction stream: {error}"),
+                                )
+                            },
+                        )?,
+                    );
                 }
-                if trailing_error.is_none() && !authority.is_complete() {
-                    trailing_error = Some(ExactSuffixApplyError::Other(
-                        "exact suffix ended before its verified tip".into(),
-                    ));
-                }
+                store_exact_live_suffix(
+                    &mut ctx,
+                    &apply_wallet,
+                    authority,
+                    &blocks,
+                    &body_bytes,
+                    &body_sources,
+                )?;
                 let view = ChainView::from_mdbx(&ctx);
                 Ok(AppliedExactSuffix::Live(AppliedCompactSuffix {
                     height: ctx.tip_height(),
                     block_hash: ctx.tip_hash(),
                     confirmed_tx_hashes,
                     view,
-                    applied_blocks,
+                    applied_blocks: blocks.len() as u64,
                     payload_bytes,
                     apply_elapsed: started.elapsed(),
-                    trailing_error,
                 }))
             }
             SyncPlanKind::Reorg => {
@@ -7976,31 +8001,7 @@ async fn apply_exact_suffix_offthread(
                     .map_err(|failure| {
                         let message =
                             format!("apply atomic exact reorg suffix: {}", failure.error);
-                        match failure.body_index {
-                            Some(index)
-                                if blocks.get(index).is_some_and(|block| {
-                                    exact_suffix_context_error_condemns_block(
-                                        &failure.error,
-                                        block,
-                                    )
-                                }) =>
-                            {
-                                match (body_sources.get(index).copied(), blocks.get(index)) {
-                                    (Some(source), Some(block)) => {
-                                        ExactSuffixApplyError::invalid(source, message, &block.header)
-                                    }
-                                    _ => ExactSuffixApplyError::Other(message),
-                                }
-                            }
-                            Some(index)
-                                if exact_suffix_context_error_is_body_peer_fault(
-                                    &failure.error,
-                                ) => match body_sources.get(index).copied() {
-                                Some(source) => ExactSuffixApplyError::body(source, message),
-                                None => ExactSuffixApplyError::Other(message),
-                            },
-                            _ => ExactSuffixApplyError::Other(message),
-                        }
+                        exact_suffix_storage_failure(&failure, message, &blocks, &body_sources)
                     })?;
 
                 let selection = match apply_wallet.lock() {
@@ -8064,7 +8065,7 @@ async fn apply_exact_suffix_offthread(
     .map_err(|error| ExactSuffixApplyError::Other(format!("exact suffix worker panicked: {error}")))??;
 
     match &result {
-        AppliedExactSuffix::Live(applied) if applied.applied_blocks != 0 => {
+        AppliedExactSuffix::Live(applied) => {
             mempool
                 .on_new_block(
                     &applied.confirmed_tx_hashes,
@@ -8085,7 +8086,6 @@ async fn apply_exact_suffix_offthread(
                 .readmit_after_reorg(applied.result.reclaimed_tx_hashes.clone())
                 .await;
         }
-        AppliedExactSuffix::Live(_) => {}
     }
     Ok(result)
 }
@@ -21885,40 +21885,34 @@ async fn handle_p2p_events(
             exact_suffix_apply_inflight = None;
 
             match completed.result {
-                Ok(AppliedExactSuffix::Live(mut applied)) => {
-                    let complete = applied.trailing_error.is_none()
-                        && applied.height == completed.target.height
-                        && applied.block_hash == completed.target.hash;
-                    let selected_tip_committed = complete
-                        && !header_dag_faulted
+                Ok(AppliedExactSuffix::Live(applied)) => {
+                    let selected_tip_committed = !header_dag_faulted
                         && header_dag.best_tip() == completed.target;
-                    if applied.applied_blocks != 0 {
-                        if selected_tip_committed {
-                            mining_peer_quorum
-                                .set_canonical_tip(applied.height, applied.block_hash, true);
-                            mining_peer_quorum.resolve_committed_view();
-                            for source in &completed.confirmation_sources {
-                                mining_peer_quorum.confirm_tip(
-                                    *source,
-                                    applied.height,
-                                    applied.block_hash,
-                                );
-                            }
-                        } else {
-                            // A partial prefix or a target superseded while its
-                            // objects were verified is valid chain progress,
-                            // but it is not authority to mine this parent.
-                            mining_peer_quorum.set_canonical_tip_unresolved(
+                    if selected_tip_committed {
+                        mining_peer_quorum
+                            .set_canonical_tip(applied.height, applied.block_hash, true);
+                        mining_peer_quorum.resolve_committed_view();
+                        for source in &completed.confirmation_sources {
+                            mining_peer_quorum.confirm_tip(
+                                *source,
                                 applied.height,
                                 applied.block_hash,
-                                true,
                             );
                         }
-                        external_mining_attempts
-                            .invalidate_for_tip(applied.height, applied.block_hash);
-                        last_tip_advance = Instant::now();
-                        let _ = template_changes.send(());
+                    } else {
+                        // A target superseded while its objects were verified
+                        // is valid chain progress, but it is not authority to
+                        // mine this parent.
+                        mining_peer_quorum.set_canonical_tip_unresolved(
+                            applied.height,
+                            applied.block_hash,
+                            true,
+                        );
                     }
+                    external_mining_attempts
+                        .invalidate_for_tip(applied.height, applied.block_hash);
+                    last_tip_advance = Instant::now();
+                    let _ = template_changes.send(());
                     tracing::info!(
                         ?completed.plan_id,
                         target_height = completed.target.height,
@@ -21926,70 +21920,26 @@ async fn handle_p2p_events(
                         blocks = applied.applied_blocks,
                         bytes = applied.payload_bytes,
                         elapsed_ms = applied.apply_elapsed.as_millis(),
-                        complete,
+                        complete = true,
                         "header-first exact suffix application completed"
                     );
-                    if let Some(error) = applied.trailing_error.take() {
-                        if client_matrices_awaited(client_objects.as_deref(), &error) {
-                            suffix_client_matrix_wait.begin(Instant::now());
-                            tracing::info!(
-                                height = applied.height,
-                                target_height = completed.target.height,
-                                wait_limit_s = CLIENT_MATRIX_WAIT_LIMIT.as_secs(),
-                                "exact suffix needs registered client matrices this node is still \
-                                 fetching or authenticating (no verdict): judged again once they \
-                                 are held"
-                            );
-                        }
-                        let rejected_sources = error.peer_sources().to_vec();
-                        let newly_rejected = quarantine_exact_suffix_sources(
-                            &mut header_dag,
-                            &mut rejected_suffix_object_peers,
-                            &rejected_sources,
-                        );
-                        if let Some(block) = error.condemned_block() {
-                            condemn_invalid_block(
-                                &mut header_dag,
-                                &mut highest_announced,
-                                block,
-                                applied.height,
-                            );
-                        } else if error.is_body_fault()
-                            && header_dag
-                                .forget_unsupplied_branch(&completed.target.hash, &applied.block_hash)
+                    let relay = p2p_cmd.clone();
+                    let announcement = completed.tip_announcement;
+                    tokio::spawn(async move {
+                        if relay
+                            .send(jetsam_p2p::NetworkCommand::AnnounceAvailability {
+                                announcement,
+                            })
+                            .await
+                            .is_err()
                         {
-                            // Marker without object (M3.10): not condemnable,
-                            // and nobody supplies it any more.
-                            highest_announced = applied.height.max(header_dag.best_tip().height);
+                            tracing::warn!(
+                                height = announcement.header.height,
+                                "P2P command lanes closed before exact availability cascade"
+                            );
                         }
-                        tracing::warn!(
-                            ?completed.plan_id,
-                            height = applied.height,
-                            rejected_sources = rejected_sources.len(),
-                            newly_rejected,
-                            %error,
-                            "exact suffix stopped after a committed valid prefix"
-                        );
-                    }
-                    if complete {
-                        let relay = p2p_cmd.clone();
-                        let announcement = completed.tip_announcement;
-                        tokio::spawn(async move {
-                            if relay
-                                .send(jetsam_p2p::NetworkCommand::AnnounceAvailability {
-                                    announcement,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!(
-                                    height = announcement.header.height,
-                                    "P2P command lanes closed before exact availability cascade"
-                                );
-                            }
-                        });
-                        mark_bootstrap_complete_if_caught_up!(applied.height);
-                    }
+                    });
+                    mark_bootstrap_complete_if_caught_up!(applied.height);
                 }
                 Ok(AppliedExactSuffix::Reorg(applied)) => {
                     let reverted = applied.result.reverted_heights.len();
@@ -27397,6 +27347,115 @@ mod condemned_block_tests {
         let error = outdated_node_version(&altered);
         assert!(!exact_suffix_context_error_condemns_block(&error, &altered));
         assert!(exact_suffix_context_error_is_body_peer_fault(&error));
+    }
+
+    /// The wallet follows a suffix once it is stored, and has nothing of one
+    /// that is not.
+    #[test]
+    fn the_wallet_follows_the_suffix_that_is_stored() {
+        use jetsam_chain::{
+            block_header::semantic_header_id, consensus::expected_target, storage,
+            HistoryStepTerminalMetadata,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let wallet = WalletState::create_or_load(directory.path().join("wallet.key")).unwrap();
+        let owner = wallet.active_address();
+        let wallet: SharedWallet = Arc::new(std::sync::Mutex::new(Some(wallet)));
+        let balance = || wallet.lock().unwrap().as_ref().unwrap().balance();
+        let mut chain = MdbxChainContext::open_or_create(&directory.path().join("chain")).unwrap();
+        let genesis = *chain.tip_header();
+        let mut first = jetsam_chain::consensus::build_block_template(
+            &genesis,
+            &chain.state,
+            &chain.finalized_active_counts().unwrap(),
+            Vec::new(),
+            owner,
+            genesis.timestamp + jetsam_chain::consensus::params::block_time_at(1),
+            expected_target(&chain.anchor_info().unwrap(), 1, genesis.timestamp),
+        )
+        .unwrap()
+        .into_block(0);
+        first.header.nonce =
+            jetsam_chain::consensus::pow::search_pow(&first.header, 0, 2_000_000_000).unwrap();
+        // Another block that pays the wallet, without a proof of work.
+        let mut second = first.clone();
+        second.header.height = 2;
+        second.header.prev_block_hash = jetsam_chain::block_id(&first.header);
+        second.header.timestamp += 1;
+
+        let mut store = |blocks: &[jetsam_chain::Block]| {
+            let tip = blocks.last().unwrap().header;
+            let mut terminal =
+                HistoryStepTerminalMetadata::new(tip.height, semantic_header_id(&tip), 0)
+                    .unwrap()
+                    .encode_prefix()
+                    .to_vec();
+            terminal.push(1);
+            let verified =
+                storage::verify_history_step_terminal_candidate(tip, genesis, terminal, |_| {
+                    Ok(Default::default())
+                })
+                .unwrap();
+            let authority = chain
+                .authorize_preverified_recursive_suffix_with_root(verified, None)
+                .unwrap();
+            let bodies = blocks
+                .iter()
+                .map(|block| block.to_bytes())
+                .collect::<Vec<_>>();
+            let sources = vec![libp2p::PeerId::random(); blocks.len()];
+            let stored =
+                store_exact_live_suffix(&mut chain, &wallet, authority, blocks, &bodies, &sources);
+            (stored.is_ok(), chain.tip_height())
+        };
+        assert_eq!(store(&[first.clone(), second]), (false, 0));
+        assert_eq!(balance(), 0);
+        assert_eq!(store(std::slice::from_ref(&first)), (true, 1));
+        assert!(balance() > 0);
+    }
+
+    /// An exact suffix is stored whole or not at all: whoever answers for one
+    /// that was not is named by the body refused, wherever it stands in it.
+    #[test]
+    fn an_exact_suffix_not_stored_is_answered_for_by_the_body_refused() {
+        use jetsam_chain::storage::{IndexedReorgSuffixError, StoreError};
+        let blocks = [5u64, 6, 7]
+            .map(|amount| b2_block(&b2_parent(), &[(Address([0x66; 32]), amount)], Vec::new()));
+        let sources = [(); 3].map(|()| libp2p::PeerId::random());
+        let answer = |body_index, error| {
+            let failure = IndexedReorgSuffixError { body_index, error };
+            exact_suffix_storage_failure(&failure, "refused".into(), &blocks, &sources)
+        };
+        let committed = || {
+            MdbxContextError::Consensus(ConsensusError::ClientObject(
+                ClientObjectError::RegistryLeavesMismatch,
+            ))
+        };
+        let relayed = || MdbxContextError::Consensus(ConsensusError::BadStateRoot);
+        for index in 0..blocks.len() {
+            let header = &blocks[index].header;
+            let refused = answer(Some(index), committed());
+            assert_eq!(refused.peer_sources(), &sources[index..=index]);
+            assert_eq!(
+                refused.condemned_block(),
+                Some(jetsam_node::networking::ChainPoint::new(
+                    header.height,
+                    jetsam_chain::block_id(header)
+                ))
+            );
+            let refused = answer(Some(index), relayed());
+            assert_eq!(refused.peer_sources(), &sources[index..=index]);
+            assert_eq!(refused.condemned_block(), None);
+            let local = answer(Some(index), StoreError::Decode("local").into());
+            assert!(local.peer_sources().is_empty());
+        }
+        for index in [None, Some(blocks.len())] {
+            for error in [committed(), relayed()] {
+                let refused = answer(index, error);
+                assert!(refused.peer_sources().is_empty());
+                assert_eq!(refused.condemned_block(), None);
+            }
+        }
     }
 
     /// v1.7.2 (P2): every other verdict is what it was, whether or not the

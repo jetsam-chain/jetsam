@@ -1740,6 +1740,86 @@ fn owner_index_key(owner: &[u8; 32], slot_index: u32) -> [u8; OWNER_INDEX_KEY_BY
     key
 }
 
+/// Follow a state transition in the owner index: `slot_changes` holds, once
+/// per slot, the value before it, and `dirty_segments` the values after it.
+fn update_owner_index<'a>(
+    txn: &Transaction<'_, RW, NoWriteMap>,
+    table: &Table<'_>,
+    slot_changes: impl IntoIterator<Item = &'a (u32, SlotValue)>,
+    dirty_segments: &[(u16, u8, Option<&SegmentColumns>)],
+) -> Result<(), StoreError> {
+    // eff_log = log2(slots_per_segment) — same for every dirty segment.
+    let eff_log: u32 = dirty_segments
+        .first()
+        .map(|(_, e, _)| *e as u32)
+        .unwrap_or(crate::consensus::params::LOG_SEGMENT_SIZE);
+
+    for &(slot_index, ref prev_value) in slot_changes {
+        // Remove the pre-block owner, if any.
+        if *prev_value != SlotValue::EMPTY {
+            let owner_key = owner_key_from_fields(prev_value.owner_hi, prev_value.owner_lo);
+            let index_key = owner_index_key(&owner_key, slot_index);
+            let existing: Option<Vec<u8>> = txn.get(table, &index_key)?;
+            let existing =
+                existing.ok_or(StoreError::Decode("missing pre-block owner-index record"))?;
+            if decode_owner_index_value(&existing)? != prev_value.value.0 {
+                return Err(StoreError::Decode("pre-block owner-index value mismatch"));
+            }
+            txn.del(table, index_key, None)?;
+        }
+
+        // Add the post-block owner, if any. Doing both halves for
+        // every first-touch slot also handles live→live physical
+        // reuse with a fresh creation ID.
+        let seg_id = (slot_index >> eff_log) as u16;
+        let local = (slot_index & ((1u32 << eff_log) - 1)) as usize;
+        let post_value = match dirty_segments.iter().find(|(id, _, _)| *id == seg_id) {
+            // A proven transient EMPTY→mint→spend→EMPTY action
+            // collapses to no final slot update. The segment is
+            // legitimately absent and durable post == pre.
+            None => *prev_value,
+            // Spending the last live slot dematerializes the dirty
+            // segment; persistence represents its post-state as an
+            // empty/zero-length column payload.
+            Some((_, _, None)) => SlotValue::EMPTY,
+            Some((_, _, Some(cols))) => {
+                if local >= cols.values.len()
+                    || local >= cols.owners_hi.len()
+                    || local >= cols.owners_lo.len()
+                {
+                    return Err(StoreError::Decode("owner-index dirty segment is truncated"));
+                }
+                SlotValue {
+                    value: cols.values[local],
+                    owner_hi: cols.owners_hi[local],
+                    owner_lo: cols.owners_lo[local],
+                }
+            }
+        };
+        let SlotValue {
+            value,
+            owner_hi,
+            owner_lo,
+        } = post_value;
+        if value.0 != 0 || owner_hi.0 != 0 || owner_lo.0 != 0 {
+            let owner_key = owner_key_from_fields(owner_hi, owner_lo);
+            let index_key = owner_index_key(&owner_key, slot_index);
+            if txn.get::<Vec<u8>>(table, &index_key)?.is_some() {
+                return Err(StoreError::Decode(
+                    "duplicate post-block owner-index record",
+                ));
+            }
+            txn.put(
+                table,
+                index_key,
+                encode_owner_index_value(value.0),
+                WriteFlags::empty(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Decode the canonical owner-index key format.
 #[inline]
 fn decode_owner_index_key(bytes: &[u8]) -> Result<([u8; 32], u32), StoreError> {
@@ -4137,7 +4217,6 @@ impl MdbxStore {
         // Uses undo_log (which records pre-block slot values) and dirty_segments
         // (which hold post-block slot values) to determine what changed.
         {
-            use crate::fri_state::SlotValue;
             let oidx_tbl = txn.open_table(Some(T_OWNER_INDEX))?;
             if rebuild_owner_index {
                 txn.clear_table(&oidx_tbl)?;
@@ -4169,78 +4248,7 @@ impl MdbxStore {
                     item = cursor.next()?;
                 }
             } else {
-                // eff_log = log2(slots_per_segment) — same for every dirty segment.
-                let eff_log: u32 = dirty_segments
-                    .first()
-                    .map(|(_, e, _)| *e as u32)
-                    .unwrap_or(crate::consensus::params::LOG_SEGMENT_SIZE);
-
-                for &(slot_index, ref prev_value) in &undo_log.slot_changes {
-                    // Remove the pre-block owner, if any.
-                    if *prev_value != SlotValue::EMPTY {
-                        let owner_key =
-                            owner_key_from_fields(prev_value.owner_hi, prev_value.owner_lo);
-                        let index_key = owner_index_key(&owner_key, slot_index);
-                        let existing: Option<Vec<u8>> = txn.get(&oidx_tbl, &index_key)?;
-                        let existing = existing
-                            .ok_or(StoreError::Decode("missing pre-block owner-index record"))?;
-                        if decode_owner_index_value(&existing)? != prev_value.value.0 {
-                            return Err(StoreError::Decode("pre-block owner-index value mismatch"));
-                        }
-                        txn.del(&oidx_tbl, index_key, None)?;
-                    }
-
-                    // Add the post-block owner, if any. Doing both halves for
-                    // every first-touch slot also handles live→live physical
-                    // reuse with a fresh creation ID.
-                    let seg_id = (slot_index >> eff_log) as u16;
-                    let local = (slot_index & ((1u32 << eff_log) - 1)) as usize;
-                    let post_value = match dirty_segments.iter().find(|(id, _, _)| *id == seg_id) {
-                        // A proven transient EMPTY→mint→spend→EMPTY action
-                        // collapses to no final slot update. The segment is
-                        // legitimately absent and durable post == pre.
-                        None => *prev_value,
-                        // Spending the last live slot dematerializes the dirty
-                        // segment; persistence represents its post-state as an
-                        // empty/zero-length column payload.
-                        Some((_, _, None)) => SlotValue::EMPTY,
-                        Some((_, _, Some(cols))) => {
-                            if local >= cols.values.len()
-                                || local >= cols.owners_hi.len()
-                                || local >= cols.owners_lo.len()
-                            {
-                                return Err(StoreError::Decode(
-                                    "owner-index dirty segment is truncated",
-                                ));
-                            }
-                            SlotValue {
-                                value: cols.values[local],
-                                owner_hi: cols.owners_hi[local],
-                                owner_lo: cols.owners_lo[local],
-                            }
-                        }
-                    };
-                    let SlotValue {
-                        value,
-                        owner_hi,
-                        owner_lo,
-                    } = post_value;
-                    if value.0 != 0 || owner_hi.0 != 0 || owner_lo.0 != 0 {
-                        let owner_key = owner_key_from_fields(owner_hi, owner_lo);
-                        let index_key = owner_index_key(&owner_key, slot_index);
-                        if txn.get::<Vec<u8>>(&oidx_tbl, &index_key)?.is_some() {
-                            return Err(StoreError::Decode(
-                                "duplicate post-block owner-index record",
-                            ));
-                        }
-                        txn.put(
-                            &oidx_tbl,
-                            index_key,
-                            encode_owner_index_value(value.0),
-                            WriteFlags::empty(),
-                        )?;
-                    }
-                }
+                update_owner_index(&txn, &oidx_tbl, &undo_log.slot_changes, dirty_segments)?;
             }
         }
 
@@ -4261,7 +4269,9 @@ impl MdbxStore {
         Ok(())
     }
 
-    /// Atomically replace the canonical suffix above `ancestor_height`.
+    /// Atomically replace the canonical suffix above `ancestor_height`: a
+    /// reorganization, or, when the ancestor is the tip itself, a suffix that
+    /// extends it.
     ///
     /// Every replacement bundle has already passed HistoryStep verification
     /// in RAM. This transaction installs the final exact state, all replacement
@@ -4309,6 +4319,7 @@ impl MdbxStore {
             return Err(StoreError::Decode("staged reorg object count mismatch"));
         }
         let mut expected_height = ancestor_height.saturating_add(1);
+        let mut transaction_counts = Vec::with_capacity(replacement.len());
         for (accepted, staged) in replacement_objects.iter().copied().zip(replacement) {
             let block = crate::Block::from_bytes(accepted.block_bytes())
                 .map_err(|_| StoreError::Decode("staged reorg block is malformed"))?;
@@ -4332,6 +4343,7 @@ impl MdbxStore {
                     ));
                 }
             }
+            transaction_counts.push(block.transactions.len());
             expected_height = expected_height
                 .checked_add(1)
                 .ok_or(StoreError::Decode("staged reorg height overflow"))?;
@@ -4389,13 +4401,16 @@ impl MdbxStore {
             let mut rebindings = Vec::new();
             for height in first_height..=ancestor_height {
                 let key = u64_key(height);
-                let terminal: Option<Vec<u8>> = txn.get(&terminal_tbl, &key)?;
-                let Some(terminal) = terminal else {
-                    continue;
-                };
-                if terminal.len() != RECURSIVE_SUFFIX_MARKER_BYTES {
+                // The length alone tells a marker from a complete terminal,
+                // which is not read here.
+                if txn.get(&terminal_tbl, &key)?
+                    != Some(ObjectLength(RECURSIVE_SUFFIX_MARKER_BYTES))
+                {
                     continue;
                 }
+                let terminal: Vec<u8> = txn.get(&terminal_tbl, &key)?.ok_or(StoreError::Decode(
+                    "recursive suffix marker disappeared during reorg",
+                ))?;
                 let header_raw: Option<Vec<u8>> = txn.get(&header_tbl, &key)?;
                 let header =
                     header_raw
@@ -4591,9 +4606,12 @@ impl MdbxStore {
         let undo_tbl = txn.open_table(Some(T_UNDO_LOGS))?;
         let recent_tbl = txn.open_table(Some(T_RECENT_BLOCKS))?;
         let terminal_tbl = txn.open_table(Some(T_HISTORY_STEP_TERMINALS))?;
-        for (accepted, staged) in replacement_objects.iter().copied().zip(replacement) {
-            let block = crate::Block::from_bytes(accepted.block_bytes())
-                .map_err(|_| StoreError::Decode("staged reorg block is malformed"))?;
+        for ((accepted, staged), transactions) in replacement_objects
+            .iter()
+            .copied()
+            .zip(replacement)
+            .zip(transaction_counts)
+        {
             let height_key = u64_key(staged.header.height);
             txn.put(
                 &hdr_tbl,
@@ -4650,9 +4668,7 @@ impl MdbxStore {
                 accepted.block_bytes(),
             )?;
             if staged.header.height != 0 {
-                let expected_class = block
-                    .transactions
-                    .len()
+                let expected_class = transactions
                     .checked_sub(1)
                     .and_then(|pages| history_step_class_slot(pages, staged.header.height))
                     .ok_or(StoreError::Decode(
@@ -4695,9 +4711,8 @@ impl MdbxStore {
                     archive_history_step_proof_object(&txn, terminal_bytes.as_ref())?;
                 }
             }
-            let logical_txids = crate::block::try_compute_logical_txids(&block.transactions)
-                .map_err(|_| StoreError::Decode("staged logical tx stream is malformed"))?;
-            for (position, tx_hash) in logical_txids.iter().enumerate() {
+            // The block's own logical txids, compared above.
+            for (position, tx_hash) in staged.undo_log.tx_hashes.iter().enumerate() {
                 txn.put(
                     &tx_idx_tbl,
                     tx_hash.0,
@@ -4771,38 +4786,53 @@ impl MdbxStore {
                 .iter()
                 .map(|staged| (staged.header.height, staged.guardian_journal.as_slice())),
         )?;
-        // Rebuild the owner accelerator from the exact post-reorg segment
-        // table. Clear is an MDBX operation (no all-key Vec), and records are
-        // written as each single decoded segment is visited (no owner map).
         let owner_tbl = txn.open_table(Some(T_OWNER_INDEX))?;
-        txn.clear_table(&owner_tbl)?;
-        let mut cursor = txn.cursor(&seg_tbl)?;
-        let mut item: Option<(Vec<u8>, Vec<u8>)> = cursor.first()?;
-        while let Some((key, raw)) = item {
-            if key.len() != 2 {
-                return Err(StoreError::Decode(
-                    "invalid segment key during reorg owner rebuild",
-                ));
-            }
-            let segment_id = u16::from_le_bytes([key[0], key[1]]);
-            let (effective_log, columns) = decode_segment(&raw).ok_or(StoreError::Decode(
-                "invalid segment during reorg owner rebuild",
-            ))?;
-            visit_live_owner_records(
-                segment_id,
-                effective_log,
-                &columns,
-                |owner, slot_index, packed_value| {
-                    txn.put(
-                        &owner_tbl,
-                        owner_index_key(&owner, slot_index),
-                        encode_owner_index_value(packed_value),
-                        WriteFlags::empty(),
-                    )?;
-                    Ok(())
-                },
+        if ancestor_height == old_tip_height {
+            // Nothing was reverted: the index follows the transition, each slot
+            // from its value before the first staged block that changed it.
+            let mut seen = std::collections::HashSet::new();
+            update_owner_index(
+                &txn,
+                &owner_tbl,
+                replacement
+                    .iter()
+                    .flat_map(|staged| &staged.undo_log.slot_changes)
+                    .filter(|(slot_index, _)| seen.insert(*slot_index)),
+                final_dirty_segments,
             )?;
-            item = cursor.next()?;
+        } else {
+            // Rebuild the owner accelerator from the exact post-reorg segment
+            // table. Clear is an MDBX operation (no all-key Vec), and records are
+            // written as each single decoded segment is visited (no owner map).
+            txn.clear_table(&owner_tbl)?;
+            let mut cursor = txn.cursor(&seg_tbl)?;
+            let mut item: Option<(Vec<u8>, Vec<u8>)> = cursor.first()?;
+            while let Some((key, raw)) = item {
+                if key.len() != 2 {
+                    return Err(StoreError::Decode(
+                        "invalid segment key during reorg owner rebuild",
+                    ));
+                }
+                let segment_id = u16::from_le_bytes([key[0], key[1]]);
+                let (effective_log, columns) = decode_segment(&raw).ok_or(StoreError::Decode(
+                    "invalid segment during reorg owner rebuild",
+                ))?;
+                visit_live_owner_records(
+                    segment_id,
+                    effective_log,
+                    &columns,
+                    |owner, slot_index, packed_value| {
+                        txn.put(
+                            &owner_tbl,
+                            owner_index_key(&owner, slot_index),
+                            encode_owner_index_value(packed_value),
+                            WriteFlags::empty(),
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                item = cursor.next()?;
+            }
         }
         txn.commit()?;
         if let Err(_error) = self.prune_after_commit(final_header.height) {
@@ -4838,6 +4868,67 @@ impl MdbxStore {
             txn.commit()?;
         }
         Ok(())
+    }
+
+    /// Whether `key` of `table` is a row [`Self::prune_after_commit`] has to
+    /// retire at the tip `tip`, by bounded steps, or the watermark of these
+    /// steps. The boundary height keeps its terminal, not its block.
+    #[cfg(test)]
+    pub(crate) fn retires(table: &str, key: &[u8], tip: u64) -> bool {
+        let numeric = || u64::from_le_bytes(key.try_into().unwrap());
+        let object = || u64::from_be_bytes(key[..8].try_into().unwrap());
+        match table {
+            T_RECENT_BLOCKS => numeric() + RETAINED_BLOCK_SERVING_DEPTH <= tip,
+            T_HISTORY_STEP_TERMINALS => numeric() + RETAINED_BLOCK_SERVING_DEPTH < tip,
+            T_BLOCK_BODY_OBJECTS => object() + BLOCK_BODY_OBJECT_RETENTION_DEPTH < tip,
+            T_HISTORY_STEP_PROOF_OBJECTS => {
+                object() + HISTORY_STEP_PROOF_OBJECT_RETENTION_DEPTH < tip
+            }
+            T_RETENTION_META => key == KEY_RETAINED_PAYLOAD_PRUNE_WATERMARK,
+            _ => false,
+        }
+    }
+
+    /// Every row of every table of the chain, in key order.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> std::collections::BTreeMap<&'static str, Vec<(Vec<u8>, Vec<u8>)>> {
+        let txn = self.db.begin_ro_txn().unwrap();
+        [
+            T_HEADERS,
+            T_HEADER_ANCHORS,
+            T_HASH_TO_HEIGHT,
+            T_CHAIN_TIP,
+            T_CONSENSUS_META,
+            T_CHAIN_WORK,
+            T_UNDO_LOGS,
+            T_SEGMENTS,
+            T_SEGMENT_SUMMARIES,
+            T_STATE_META,
+            T_RECENT_BLOCKS,
+            T_BLOCK_BODY_OBJECTS,
+            T_TX_INDEX,
+            T_HISTORY_STEP_TERMINALS,
+            T_HISTORY_STEP_PROOF_OBJECTS,
+            T_OWNER_INDEX,
+            T_RETENTION_META,
+            T_GUARDIAN_JOURNAL,
+            T_BRIDGE_DEPOSIT_BODIES,
+        ]
+        .into_iter()
+        .map(|name| {
+            let mut rows = Vec::new();
+            // The last two are created by their first row.
+            if let Ok(table) = txn.open_table(Some(name)) {
+                let mut cursor = txn.cursor(&table).unwrap();
+                let mut item: Option<(Vec<u8>, Vec<u8>)> = cursor.first().unwrap();
+                while let Some(row) = item {
+                    rows.push(row);
+                    item = cursor.next().unwrap();
+                }
+            }
+            (name, rows)
+        })
+        .collect()
     }
 
     /// Atomically clear every chain table.

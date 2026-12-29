@@ -78,21 +78,22 @@ fn verified(
 
 fn apply_bodies(
     node: &mut MdbxChainContext,
-    authority: &mut VerifiedRecursiveSuffix,
-    bodies: &[crate::AcceptedBlockBundle],
-) -> Result<(), MdbxContextError> {
-    for bundle in bodies {
-        node.apply_verified_recursive_suffix_block(
-            authority,
-            bundle.block_bytes(),
-            header_of(bundle).timestamp,
-            |block, state| {
-                crate::materialize_accepted_block_state(state, block)
-                    .map_err(|error| format!("{error:?}"))
-            },
-        )?;
-    }
-    Ok(())
+    authority: VerifiedRecursiveSuffix,
+    bundles: &[crate::AcceptedBlockBundle],
+) -> Result<(), IndexedReorgSuffixError> {
+    let bodies: Vec<Vec<u8>> = bundles
+        .iter()
+        .map(|bundle| bundle.block_bytes().to_vec())
+        .collect();
+    node.apply_verified_recursive_suffix(
+        authority,
+        &bodies,
+        header_of(bundles.last().unwrap()).timestamp,
+        |block, state| {
+            crate::materialize_accepted_block_state(state, block)
+                .map_err(|error| format!("{error:?}"))
+        },
+    )
 }
 
 /// I1: a node two blocks below the root of the tip's relation is handed a
@@ -105,9 +106,9 @@ fn a_suffix_below_the_root_of_its_tips_relation_is_not_authorized_by_its_tip_alo
     let blocks = block_sequence(TIP as usize);
     for base in [ROOT - 2, ROOT - 1] {
         let directory = tempfile::tempdir().unwrap();
-        let mut node = node_at(directory.path(), &blocks, base);
+        let node = node_at(directory.path(), &blocks, base);
         let tip = verified(&node, &blocks[(TIP - 1) as usize]);
-        let refused = node.begin_preverified_recursive_suffix(tip);
+        let refused = node.authorize_preverified_recursive_suffix_with_root(tip, None);
         let error = refused.expect_err("blocks up to the root would be proved by nothing");
         assert!(
             error.to_string().contains("starts below the root"),
@@ -118,14 +119,16 @@ fn a_suffix_below_the_root_of_its_tips_relation_is_not_authorized_by_its_tip_alo
     let directory = tempfile::tempdir().unwrap();
     let mut node = node_at(directory.path(), &blocks, ROOT);
     let tip = verified(&node, &blocks[(TIP - 1) as usize]);
-    let mut authority = node.begin_preverified_recursive_suffix(tip).unwrap();
-    apply_bodies(&mut node, &mut authority, &blocks[ROOT as usize..]).unwrap();
+    let authority = node
+        .authorize_preverified_recursive_suffix_with_root(tip, None)
+        .unwrap();
+    apply_bodies(&mut node, authority, &blocks[ROOT as usize..]).unwrap();
     assert_eq!(node.tip_height(), TIP);
 }
 
 /// I1: with the root block's own verified terminal, the same suffix is
 /// authorized and applied; a root terminal of another block at the root
-/// height (another branch) stops the suffix at that body, and one at
+/// height (another branch) refuses the suffix at that body, and one at
 /// another height is refused outright.
 #[test]
 fn with_its_roots_terminal_a_suffix_below_the_root_is_authorized() {
@@ -135,11 +138,10 @@ fn with_its_roots_terminal_a_suffix_below_the_root_is_authorized() {
     let mut node = node_at(directory.path(), &blocks, ROOT - 2);
     let tip = verified(&node, &blocks[(TIP - 1) as usize]);
     let root = verified(&node, &blocks[(ROOT - 1) as usize]);
-    let mut authority = node
-        .begin_preverified_recursive_suffix_with_root(tip, Some(root))
+    let authority = node
+        .authorize_preverified_recursive_suffix_with_root(tip, Some(root))
         .unwrap();
-    apply_bodies(&mut node, &mut authority, &blocks[(ROOT - 2) as usize..]).unwrap();
-    assert!(authority.is_complete());
+    apply_bodies(&mut node, authority, &blocks[(ROOT - 2) as usize..]).unwrap();
     assert_eq!(node.tip_height(), TIP);
 
     // The root terminal of another branch's block at the root height.
@@ -155,21 +157,22 @@ fn with_its_roots_terminal_a_suffix_below_the_root_is_authorized() {
     let mut node = node_at(directory.path(), &blocks, ROOT - 2);
     let tip = verified(&node, &blocks[(TIP - 1) as usize]);
     let foreign_root = verified(&node, &other);
-    let mut authority = node
-        .begin_preverified_recursive_suffix_with_root(tip, Some(foreign_root))
+    let authority = node
+        .authorize_preverified_recursive_suffix_with_root(tip, Some(foreign_root))
         .unwrap();
-    let error = apply_bodies(&mut node, &mut authority, &blocks[(ROOT - 2) as usize..])
+    let error = apply_bodies(&mut node, authority, &blocks[(ROOT - 2) as usize..])
         .expect_err("the suffix's root is not the one its terminal proves");
     assert!(error.to_string().contains("relation root"), "{error}");
-    assert_eq!(node.tip_height(), ROOT - 1, "stopped before the root body");
+    assert_eq!(error.body_index, Some(1), "the root body");
+    assert_eq!(node.tip_height(), ROOT - 2, "nothing stored");
 
     // A "root" terminal at another height.
     let directory = tempfile::tempdir().unwrap();
-    let mut node = node_at(directory.path(), &blocks, ROOT - 2);
+    let node = node_at(directory.path(), &blocks, ROOT - 2);
     let tip = verified(&node, &blocks[(TIP - 1) as usize]);
     let not_the_root = verified(&node, &blocks[(ROOT - 2) as usize]);
     assert!(node
-        .begin_preverified_recursive_suffix_with_root(tip, Some(not_the_root))
+        .authorize_preverified_recursive_suffix_with_root(tip, Some(not_the_root))
         .is_err());
 }
 

@@ -41,7 +41,7 @@ use jetsam_tx::{
 
 const MINER: u8 = 0x61;
 /// The test clock: J = 2.
-const J_T: u64 = 2;
+pub(super) const J_T: u64 = 2;
 
 fn armed() -> DestinationRules {
     DestinationRules {
@@ -63,7 +63,7 @@ fn armed_guardians() -> GuardianRules {
 }
 
 /// Both v1.7 clocks armed at J on this thread.
-fn arm() -> (test_rules::Installed, guardian_rules::Installed) {
+pub(super) fn arm() -> (test_rules::Installed, guardian_rules::Installed) {
     (
         test_rules::install(armed()),
         guardian_rules::install(armed_guardians()),
@@ -71,7 +71,7 @@ fn arm() -> (test_rules::Installed, guardian_rules::Installed) {
 }
 
 /// The next block on `context`'s tip with these user pages.
-fn bundle_with(
+pub(super) fn bundle_with(
     context: &mut MdbxChainContext,
     transactions: Vec<Transaction>,
 ) -> crate::AcceptedBlockBundle {
@@ -133,7 +133,7 @@ fn deposit_page(
 
 /// One page spending the coinbase of `funding` (owned by `MINER`), paying
 /// `outputs`, the rest as fee.
-fn spend_page(
+pub(super) fn spend_page(
     context: &MdbxChainContext,
     funding: &crate::AcceptedBlockBundle,
     outputs: &[(Address, u64)],
@@ -366,7 +366,7 @@ fn assert_untouched(consumer: &MdbxChainContext) {
     assert_eq!(consumer.store.get_guardian_record().unwrap(), None);
 }
 
-fn journal_entry(height: u64, byte: u8) -> GuardianJournalEntry {
+pub(super) fn journal_entry(height: u64, byte: u8) -> GuardianJournalEntry {
     GuardianJournalEntry {
         height,
         kind: GuardianObjectKind::StakeUnlock,

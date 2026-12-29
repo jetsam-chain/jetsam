@@ -77,7 +77,7 @@ use crate::consensus::{
     params::{
         HistoryStepPackGeneration, BLOCK_MAX_DISTINCT_SEGMENTS, CONSENSUS_FINALITY_DEPTH,
         EXPANSION_HEADER_LOOKBACK, EXPANSION_WINDOW, GENESIS_TARGET, LOG_SEGMENT_SIZE,
-        MEDIAN_TIME_BLOCKS, TX_EPOCH_BLOCKS,
+        MEDIAN_TIME_BLOCKS, RETAINED_BLOCK_SERVING_DEPTH, TX_EPOCH_BLOCKS,
     },
     pow::{block_id, validate_pow},
     slot_expansion::finalized_expansion_window,
@@ -279,10 +279,9 @@ where
 
 /// Non-cloneable authority for one exact linked snapshot suffix.
 ///
-/// Construction verifies the suffix tip's recursive HistoryStep terminal and
-/// persists a crash-recovery record at the current boundary. Each successful
-/// body commit advances this capability exactly once; the final body stores
-/// the complete verified terminal and closes the temporary authority.
+/// Construction takes the suffix tip's verified recursive HistoryStep
+/// terminal. Each successful body advances this capability exactly once; the
+/// final body stores the complete verified terminal and closes it.
 #[derive(Debug)]
 pub struct VerifiedRecursiveSuffix {
     boundary_height: u64,
@@ -359,6 +358,34 @@ impl VerifiedRecursiveSuffix {
     pub fn is_complete(&self) -> bool {
         self.complete
     }
+
+    /// What one transaction stores for the suffix's `bodies`: the verified
+    /// terminal with the last one, a marker naming that tip with the others.
+    fn commits<'a>(
+        &self,
+        bodies: &'a [Vec<u8>],
+        terminal_bytes: &'a [u8],
+    ) -> Vec<AcceptedBlockCommit<'a>> {
+        let (authority_tip_height, authority_tip_hash) = (self.tip_height(), self.tip_hash());
+        bodies
+            .iter()
+            .enumerate()
+            .map(|(index, block_bytes)| {
+                if index + 1 == bodies.len() {
+                    AcceptedBlockCommit::CompleteObjects {
+                        block_bytes,
+                        terminal_bytes,
+                    }
+                } else {
+                    AcceptedBlockCommit::RecursiveSuffix {
+                        block_bytes,
+                        authority_tip_height,
+                        authority_tip_hash,
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 /// Non-cloneable authority for one exact replacement suffix.
@@ -397,6 +424,11 @@ const MAX_REORG_RESIDENT_SEGMENTS: usize = BLOCK_MAX_DISTINCT_SEGMENTS * 2;
 /// non-final ancestor. Larger gaps use snapshot admission rather than holding
 /// an unbounded atomic reorg candidate in RAM.
 const MAX_REORG_REPLACEMENT_BLOCKS: usize = CONSENSUS_FINALITY_DEPTH as usize * 2;
+/// A suffix that extends the canonical tip is at most as long as the window
+/// of bodies a peer serves. The headers kept in RAM hold it whole while it is
+/// staged.
+const MAX_RECURSIVE_SUFFIX_BLOCKS: usize = RETAINED_BLOCK_SERVING_DEPTH as usize;
+const _: () = assert!(RETAINED_BLOCK_SERVING_DEPTH <= EXPANSION_HEADER_LOOKBACK);
 
 /// Compact pre-hydration FRI authority for one block-touched segment.
 /// Raw columns are never retained for rollback: the exact parent commitment
@@ -2092,6 +2124,10 @@ impl MdbxChainContext {
     /// epoch-anchor, transaction and exact post-state checks remain identical
     /// to ordinary block acceptance. Intermediate durable rows carry a compact
     /// local authorization marker; the final row stores the complete terminal.
+    ///
+    /// [`Self::apply_verified_recursive_suffix`] and a reorganization stage
+    /// each of their blocks through here. Called on its own, it stores the
+    /// block at once.
     pub fn apply_verified_recursive_suffix_block<F, E>(
         &mut self,
         authority: &mut VerifiedRecursiveSuffix,
@@ -2325,6 +2361,101 @@ impl MdbxChainContext {
         }
     }
 
+    /// Extend the canonical tip by a verified recursive suffix, stored whole
+    /// or not at all: `bodies` are its blocks, from the first above the tip to
+    /// the one its terminal proves.
+    ///
+    /// Every body passes the native validation and exact State transition of
+    /// [`Self::apply_verified_recursive_suffix_block`]; the commits are
+    /// staged in RAM and installed, with the terminal of the last block, in
+    /// one MDBX transaction. The canonical tip therefore always has its own
+    /// complete terminal. Any failure leaves the durable chain as it was and
+    /// names the body that failed, if one did.
+    pub fn apply_verified_recursive_suffix<F, E>(
+        &mut self,
+        mut authority: VerifiedRecursiveSuffix,
+        bodies: &[Vec<u8>],
+        local_time: u64,
+        mut materialize_state: F,
+    ) -> Result<(), IndexedReorgSuffixError>
+    where
+        F: FnMut(&Block, &mut ChainState) -> Result<[u8; 32], E>,
+        E: std::fmt::Display,
+    {
+        let total_started = Instant::now();
+        if self.reorg_staging.is_some() {
+            return Err(MdbxContextError::Corrupt(
+                "recursive suffix cannot begin during reorg staging",
+            )
+            .into());
+        }
+        // One more check, before any body is read.
+        if authority.next_height != self.tip_height.saturating_add(1)
+            || authority.previous_hash != self.tip_hash
+        {
+            return Err(MdbxContextError::Corrupt(
+                "recursive suffix authority no longer matches the canonical tip",
+            )
+            .into());
+        }
+        if bodies.len() > MAX_RECURSIVE_SUFFIX_BLOCKS {
+            return Err(MdbxContextError::ResourceLimit {
+                resource: "recursive suffix bodies",
+                actual: bodies.len(),
+                maximum: MAX_RECURSIVE_SUFFIX_BLOCKS,
+            }
+            .into());
+        }
+        if bodies.len() as u64 != authority.tip_height() - self.tip_height {
+            return Err(MdbxContextError::Corrupt(
+                "recursive suffix bodies do not end at the verified tip",
+            )
+            .into());
+        }
+
+        let terminal_for_commit = authority.terminal_bytes.clone();
+        let objects = authority.commits(bodies, &terminal_for_commit);
+        let mut failed_body_index = None;
+        let commit_elapsed = self
+            .commit_staged_branch(&objects, &[], |context, index| {
+                context
+                    .apply_verified_recursive_suffix_block(
+                        &mut authority,
+                        &bodies[index],
+                        local_time,
+                        &mut materialize_state,
+                    )
+                    .map(|_| ())
+                    .inspect_err(|_| failed_body_index = Some(index))
+            })
+            .map_err(|error| IndexedReorgSuffixError {
+                body_index: failed_body_index,
+                error,
+            })?;
+        debug_assert!(authority.is_complete());
+        let total_elapsed = total_started.elapsed();
+        if total_elapsed >= RECURSIVE_SUFFIX_SLOW_PATH {
+            tracing::warn!(
+                height = self.tip_height,
+                blocks = bodies.len(),
+                prepare_apply_ms = total_elapsed.saturating_sub(commit_elapsed).as_millis(),
+                commit_ms = commit_elapsed.as_millis(),
+                total_ms = total_elapsed.as_millis(),
+                "atomic recursive suffix slow path"
+            );
+        } else {
+            tracing::debug!(
+                height = self.tip_height,
+                blocks = bodies.len(),
+                prepare_apply_ms = total_elapsed.saturating_sub(commit_elapsed).as_millis(),
+                commit_ms = commit_elapsed.as_millis(),
+                total_ms = total_elapsed.as_millis(),
+                "atomic recursive suffix profile"
+            );
+        }
+        Ok(())
+    }
+
     /// Apply a chain reorganization backed by MDBX undo logs.
     ///
     /// 1. Reverts our chain from tip back to `ancestor_height` using MDBX undo logs.
@@ -2492,27 +2623,7 @@ impl MdbxChainContext {
         // Keep the commit payload independent from the linearly consumed
         // authority. This is one bounded terminal copy, not one per block.
         let terminal_for_commit = authority.suffix.terminal_bytes.clone();
-        let authority_tip_height = authority.suffix.tip_height();
-        let authority_tip_hash = authority.suffix.tip_hash();
-        let last_index = replacement.len() - 1;
-        let replacement_objects: Vec<AcceptedBlockCommit<'_>> = replacement
-            .iter()
-            .enumerate()
-            .map(|(index, block_bytes)| {
-                if index == last_index {
-                    AcceptedBlockCommit::CompleteObjects {
-                        block_bytes,
-                        terminal_bytes: &terminal_for_commit,
-                    }
-                } else {
-                    AcceptedBlockCommit::RecursiveSuffix {
-                        block_bytes,
-                        authority_tip_height,
-                        authority_tip_hash,
-                    }
-                }
-            })
-            .collect();
+        let replacement_objects = authority.suffix.commits(replacement, &terminal_for_commit);
 
         let failed_body_index = std::cell::Cell::new(None);
         let result = self
@@ -2778,29 +2889,76 @@ impl MdbxChainContext {
             }
         }
 
-        // -----------------------------------------------------------------------
-        // Validate the entire fork through the normal terminal-first applier,
-        // but stage every resulting commit in RAM. The old canonical MDBX
-        // branch remains untouched until every replacement block succeeds.
-        // -----------------------------------------------------------------------
-        let mut applied_heights: Vec<u64> = Vec::new();
+        let commit_elapsed = self.commit_staged_branch(
+            replacement_objects,
+            &reclaimed_tx_hashes,
+            |context, index| {
+                let height = context.tip_height.saturating_add(1);
+                apply_block(context, index, local_time)
+                    .inspect(|()| tracing::info!(height, "reorg: applied new block"))
+                    .inspect_err(
+                        |e| tracing::error!(height, err = ?e, "reorg: failed to apply block"),
+                    )
+            },
+        )?;
+        let applied_heights: Vec<u64> = (ancestor_height + 1..=self.tip_height).collect();
+
+        tracing::info!(
+            reverted = reverted_heights.len(),
+            applied = applied_heights.len(),
+            new_tip = self.tip_height,
+            "reorg complete"
+        );
+        let total_elapsed = total_started.elapsed();
+        if total_elapsed >= RECURSIVE_SUFFIX_SLOW_PATH {
+            tracing::warn!(
+                ancestor_height,
+                reverted = reverted_heights.len(),
+                applied = applied_heights.len(),
+                prepare_apply_ms = total_elapsed.saturating_sub(commit_elapsed).as_millis(),
+                commit_ms = commit_elapsed.as_millis(),
+                total_ms = total_elapsed.as_millis(),
+                "atomic reorg slow path"
+            );
+        }
+
+        Ok(ReorgResult {
+            reverted_heights,
+            applied_heights,
+            reclaimed_tx_hashes,
+        })
+    }
+
+    /// Apply `replacement_objects` in order on the tip held in RAM through
+    /// the normal terminal-first applier, every resulting commit staged in
+    /// RAM, then install them in one MDBX transaction. The durable chain is
+    /// untouched until every block has succeeded; any failure reloads it.
+    /// Returns the time the transaction took.
+    fn commit_staged_branch<F>(
+        &mut self,
+        replacement_objects: &[AcceptedBlockCommit<'_>],
+        reclaimed_tx_hashes: &[jetsam_poseidon2b::primitives::TxBodyHash],
+        mut apply_block: F,
+    ) -> Result<Duration, MdbxContextError>
+    where
+        F: FnMut(&mut Self, usize) -> Result<(), MdbxContextError>,
+    {
+        let ancestor_height = self.tip_height;
         self.defer_finality_updates = true;
         self.reorg_staging = Some(Vec::with_capacity(replacement_objects.len()));
 
-        for (index, accepted) in replacement_objects.iter().copied().enumerate() {
-            let candidate = Block::from_bytes(accepted.block_bytes()).map_err(|_| {
-                self.abort_staged_reorg(MdbxContextError::Corrupt(
-                    "validated reorg object became malformed",
-                ))
-            })?;
-            match apply_block(self, index, local_time) {
-                Ok(()) => {
-                    applied_heights.push(candidate.header.height);
-                    tracing::info!(height = candidate.header.height, "reorg: applied new block");
-                }
-                Err(e) => {
-                    tracing::error!(height = candidate.header.height, err = ?e, "reorg: failed to apply block");
-                    return Err(self.abort_staged_reorg(e));
+        for index in 0..replacement_objects.len() {
+            // A panic ends the staging too: the state in RAM would otherwise
+            // stay ahead of the durable chain.
+            let applied =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_block(self, index)));
+            match applied {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(self.abort_staged_reorg(error)),
+                Err(panic) => {
+                    let _ =
+                        self.abort_staged_reorg(MdbxContextError::Corrupt("staged block panicked"));
+                    std::panic::resume_unwind(panic);
                 }
             }
         }
@@ -2857,7 +3015,7 @@ impl MdbxChainContext {
                 &final_hash,
                 &dirty_refs,
                 &dirty_summaries,
-                &reclaimed_tx_hashes,
+                reclaimed_tx_hashes,
                 replacement_objects,
                 &staged,
                 self.state.circulating_supply_micro_jtm,
@@ -2876,31 +3034,7 @@ impl MdbxChainContext {
         self.state.state.evict_all_persisted_segments();
         self.finalized = finalized_after_reorg;
         self.defer_finality_updates = false;
-
-        tracing::info!(
-            reverted = reverted_heights.len(),
-            applied = applied_heights.len(),
-            new_tip = self.tip_height,
-            "reorg complete"
-        );
-        let total_elapsed = total_started.elapsed();
-        if total_elapsed >= RECURSIVE_SUFFIX_SLOW_PATH {
-            tracing::warn!(
-                ancestor_height,
-                reverted = reverted_heights.len(),
-                applied = applied_heights.len(),
-                prepare_apply_ms = total_elapsed.saturating_sub(commit_elapsed).as_millis(),
-                commit_ms = commit_elapsed.as_millis(),
-                total_ms = total_elapsed.as_millis(),
-                "atomic reorg slow path"
-            );
-        }
-
-        Ok(ReorgResult {
-            reverted_heights,
-            applied_heights,
-            reclaimed_tx_hashes,
-        })
+        Ok(commit_elapsed)
     }
 
     fn preload_segments_for_undo_in_state(
@@ -3255,7 +3389,8 @@ impl MdbxChainContext {
     }
 
     /// Consume an already verified terminal under the current canonical base
-    /// and persist its crash-recovery authority before body application.
+    /// and persist its crash-recovery authority before its bodies are stored
+    /// one by one ([`Self::apply_verified_recursive_suffix_block`]).
     pub fn begin_preverified_recursive_suffix(
         &mut self,
         verified: VerifiedHistoryStepTerminal,
@@ -3291,6 +3426,24 @@ impl MdbxChainContext {
             &authority.terminal_bytes,
         )?;
         Ok(authority)
+    }
+
+    /// Bind an already verified terminal to the canonical tip, for
+    /// [`Self::apply_verified_recursive_suffix`]. Writes nothing. As
+    /// everywhere, a suffix that starts below the root of its tip's relation
+    /// needs `relation_root`, the verified terminal of that root block
+    /// (review I1).
+    pub fn authorize_preverified_recursive_suffix_with_root(
+        &self,
+        verified: VerifiedHistoryStepTerminal,
+        relation_root: Option<VerifiedHistoryStepTerminal>,
+    ) -> Result<VerifiedRecursiveSuffix, MdbxContextError> {
+        self.authorize_recursive_terminal_from_boundary(
+            self.tip_height,
+            self.tip_hash,
+            verified,
+            relation_root,
+        )
     }
 
     /// Verify one terminal for a candidate replacement suffix without
@@ -3679,6 +3832,7 @@ mod tests {
     mod relation_root;
     mod segment_tree_equivalence;
     mod snapshot_v17;
+    mod whole_suffix;
 
     /// FIXEXT F-8: an empty undo never passes the tip's guardian state off
     /// as an ancestor's (as `DestinationState::truncate_above` refuses it).
@@ -4717,7 +4871,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_recursive_suffix_rejects_authority_rotation_without_poisoning_reopen() {
+    fn interrupted_recursive_suffix_is_followed_by_a_whole_one_and_reopens() {
         let blocks = block_sequence(3);
         let first = &blocks[0];
         let second = &blocks[1];
@@ -4751,26 +4905,33 @@ mod tests {
                 .unwrap();
 
             let third_block = crate::Block::from_bytes(third.block_bytes()).unwrap();
-            let error = context
-                .verify_recursive_suffix(
-                    third_block.header,
-                    genesis,
-                    third.history_step_terminal_bytes().to_vec(),
-                    |_| Ok(Default::default()),
+            let verified = verify_history_step_terminal_candidate(
+                third_block.header,
+                genesis,
+                third.history_step_terminal_bytes().to_vec(),
+                |_| Ok(Default::default()),
+            )
+            .unwrap();
+            let authority = context
+                .authorize_preverified_recursive_suffix_with_root(verified, None)
+                .unwrap();
+            context
+                .apply_verified_recursive_suffix(
+                    authority,
+                    &[second.block_bytes().to_vec(), third.block_bytes().to_vec()],
+                    third_block.header.timestamp,
+                    |block, state| {
+                        crate::materialize_accepted_block_state(state, block)
+                            .map_err(|error| format!("{error:?}"))
+                    },
                 )
-                .unwrap_err();
-            assert!(matches!(
-                error,
-                MdbxContextError::Store(StoreError::Decode(
-                    "recursive suffix retry target differs from marker authority"
-                ))
-            ));
-            assert_eq!(context.tip_height(), 1);
+                .unwrap();
+            assert_eq!(context.tip_height(), 3);
         }
 
         let reopened = MdbxChainContext::open_or_create(directory.path()).unwrap();
-        assert_eq!(reopened.tip_height(), 1);
-        assert_eq!(reopened.tip_hash(), first.block_hash());
+        assert_eq!(reopened.tip_height(), 3);
+        assert_eq!(reopened.tip_hash(), third.block_hash());
     }
 
     #[test]
